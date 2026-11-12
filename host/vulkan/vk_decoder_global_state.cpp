@@ -5573,12 +5573,77 @@ class VkDecoderGlobalState::Impl {
     VkResult on_vkGetSemaphoreGOOGLE(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                                      Boxed<VkDevice> boxed_device, VkSemaphore semaphore,
                                      uint64_t syncId) {
-        if (!m_vkEmulation->getFeatures().VulkanExternalSync.enabled()) {
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-
         auto vk = dispatch_VkDevice(boxed_device);
         auto device = unbox_VkDevice(boxed_device);
+
+        if (!m_vkEmulation || !m_vkEmulation->getFeatures().VulkanExternalSync.enabled()) {
+            VkFence syncFence = reinterpret_cast<VkFence>(syncId);
+            if (syncFence == VK_NULL_HANDLE) {
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
+
+            const VkSemaphoreCreateInfo semaphoreCi = {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+            };
+            VkSemaphore replacement = VK_NULL_HANDLE;
+            VkResult result = vk->vkCreateSemaphore(device, &semaphoreCi, nullptr, &replacement);
+            if (result != VK_SUCCESS) {
+                return result;
+            }
+
+            std::lock_guard<std::mutex> lock(mMutex);
+            auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+            if (!deviceInfo) {
+                vk->vkDestroySemaphore(device, replacement, nullptr);
+                return VK_ERROR_DEVICE_LOST;
+            }
+
+            auto semaphoreInfoIt = mSemaphoreInfo.find(semaphore);
+            if (semaphoreInfoIt == mSemaphoreInfo.end()) {
+                vk->vkDestroySemaphore(device, replacement, nullptr);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            auto& semaphoreInfo = semaphoreInfoIt->second;
+            if (semaphoreInfo.isTimelineSemaphore) {
+                vk->vkDestroySemaphore(device, replacement, nullptr);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (mFenceInfo.find(syncFence) != mFenceInfo.end()) {
+                vk->vkDestroySemaphore(device, replacement, nullptr);
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
+
+            if (semaphoreInfo.latestUse && !IsDone(*semaphoreInfo.latestUse) &&
+                semaphoreInfo.latestFence != VK_NULL_HANDLE) {
+                std::shared_ptr<void> fenceLifetime = semaphoreInfo.latestFenceLifetime.lock();
+                auto* origFenceInfo = gfxstream::base::find(mFenceInfo, semaphoreInfo.latestFence);
+                if (origFenceInfo) {
+                    origFenceInfo->external = true;
+                }
+                if (fenceLifetime || origFenceInfo) {
+                    auto& syncFenceInfo = mFenceInfo[syncFence];
+                    syncFenceInfo.device = device;
+                    syncFenceInfo.vk = vk;
+                    syncFenceInfo.state = FenceInfo::State::kWaitable;
+                    syncFenceInfo.underlying = semaphoreInfo.latestFence;
+                    syncFenceInfo.fenceLifetime = std::move(fenceLifetime);
+                }
+            }
+
+            Boxed<VkSemaphore> boxedSemaphore = semaphoreInfo.boxed;
+
+            set_boxed_non_dispatchable_VkSemaphore(boxedSemaphore, replacement);
+
+            destroySemaphoreWithExclusiveInfo(device, vk, semaphore, *deviceInfo, semaphoreInfo);
+            mSemaphoreInfo.erase(semaphoreInfoIt);
+
+            auto& newSemInfo = mSemaphoreInfo[replacement];
+            newSemInfo.device = device;
+            newSemInfo.boxed = boxedSemaphore;
+            return VK_SUCCESS;
+        }
 
         uint32_t virtioGpuContextId = 0;
         VkExternalSemaphoreHandleTypeFlagBits flagBits =
@@ -5905,6 +5970,11 @@ class VkDecoderGlobalState::Impl {
                                                      bool allowExternalFenceRecycling) {
         const Boxed<VkFence> boxed = fenceInfo.boxed;
         fenceInfo.boxed = {};
+
+        if (fenceInfo.underlying != VK_NULL_HANDLE) {
+            fenceInfo.fenceLifetime.reset();
+            return DestroyFenceStatus::kDestroyed;
+        }
 
         // External fences are just slated for recycling. This addresses known
         // behavior where the guest might destroy the fence prematurely. b/228221208
@@ -9378,19 +9448,22 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
 
+        std::weak_ptr<void> aniFenceLifetime = builder.GetCreatedFenceLifetime();
         DeviceOpWaitable aniCompletedWaitable = builder.OnQueueSubmittedWithFence(usedFence);
 
         if (semaphore != VK_NULL_HANDLE) {
             auto semaphoreInfo = gfxstream::base::find(mSemaphoreInfo, semaphore);
             if (semaphoreInfo != nullptr) {
                 semaphoreInfo->latestUse = aniCompletedWaitable;
-		// From https://source.android.com/docs/core/graphics/implement-vulkan#acquire_image
-		//
-		//    vkAcquireImageANDROID() is called during vkAcquireNextImageKHR to import a
-		//    native fence into the VkSemaphore and VkFence objects ...
-		//
-		//    This call puts the VkSemaphore and VkFence into the same pending state as if
-		// signaled by vkQueueSubmit ...
+                semaphoreInfo->latestFence = usedFence;
+                semaphoreInfo->latestFenceLifetime = aniFenceLifetime;
+                // From https://source.android.com/docs/core/graphics/implement-vulkan#acquire_image
+                //
+                //    vkAcquireImageANDROID() is called during vkAcquireNextImageKHR to import a
+                //    native fence into the VkSemaphore and VkFence objects ...
+                //
+                //    This call puts the VkSemaphore and VkFence into the same pending state as if
+                // signaled by vkQueueSubmit ...
                 semaphoreInfo->onQueueSubmissionSignal();
             }
         }
@@ -10228,6 +10301,7 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
+        std::weak_ptr<void> queueFenceLifetime = builder.GetCreatedFenceLifetime();
         DeviceOpWaitable queueCompletedWaitable = builder.OnQueueSubmittedWithFence(usedFence);
 
         {
@@ -10276,6 +10350,8 @@ class VkDecoderGlobalState::Impl {
                         gfxstream::base::find(mSemaphoreInfo, getSignalSemaphore(pSubmits[i], j));
                     if (semaphoreInfo) {
                         semaphoreInfo->latestUse = queueCompletedWaitable;
+                        semaphoreInfo->latestFence = usedFence;
+                        semaphoreInfo->latestFenceLifetime = queueFenceLifetime;
                     }
                 }
             }

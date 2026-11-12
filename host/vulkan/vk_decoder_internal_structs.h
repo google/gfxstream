@@ -593,6 +593,12 @@ struct FenceInfo {
     // upon before destruction (e.g. as part of a vkAcquireImageANDROID() call),
     // the waitable that tracking that host operation.
     std::optional<DeviceOpWaitable> latestUse;
+
+    // When registered by vkGetSemaphoreGOOGLE (for VirtioGpuNativeSync export),
+    // points to the signaling submission's underlying VkFence and holds a shared
+    // lifetime reference so DeviceOpTracker does not destroy it while SyncThread waits.
+    VkFence underlying = VK_NULL_HANDLE;
+    std::shared_ptr<void> fenceLifetime;
 };
 
 struct SemaphoreInfo {
@@ -604,6 +610,8 @@ struct SemaphoreInfo {
     // upon before destruction (e.g. as part of a vkAcquireImageANDROID() call),
     // the waitable that tracking that host operation.
     std::optional<DeviceOpWaitable> latestUse;
+    VkFence latestFence = VK_NULL_HANDLE;
+    std::weak_ptr<void> latestFenceLifetime;
 
     bool isSignaled{false};        // only valid for binary semaphore
     uint64_t lastSignalValue = 0;  // Only valid when the virtual queue feature is enabled

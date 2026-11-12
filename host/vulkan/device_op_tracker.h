@@ -119,10 +119,13 @@ class DeviceOpBuilder {
     // due to errors.
     void OnQueueSubmissionAborted(VkFence fence);
 
+    std::weak_ptr<void> GetCreatedFenceLifetime() const { return mCreatedFenceLifetime; }
+
    private:
     DeviceOpTracker& mTracker;
 
     std::optional<VkFence> mCreatedFence;
+    std::shared_ptr<void> mCreatedFenceLifetime;
     std::optional<VkFence> mSubmittedFence;
 };
 
