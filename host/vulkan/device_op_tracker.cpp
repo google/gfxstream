@@ -202,6 +202,11 @@ VkFence DeviceOpBuilder::CreateFenceForOp() {
         GFXSTREAM_ERROR("DeviceOpBuilder failed to create VkFence!");
         return VK_NULL_HANDLE;
     }
+    mCreatedFenceLifetime = std::shared_ptr<void>(
+        reinterpret_cast<void*>(fence),
+        [device = mTracker.mDevice, deviceDispatch = mTracker.mDeviceDispatch, fence](void*) {
+            deviceDispatch->vkDestroyFence(device, fence, nullptr);
+        });
     return fence;
 }
 
@@ -213,30 +218,26 @@ DeviceOpWaitable DeviceOpBuilder::OnQueueSubmittedWithFence(VkFence fence) {
     }
     mSubmittedFence = fence;
 
-    const bool destroyFenceOnCompletion = mCreatedFence.has_value();
-
     std::shared_ptr<std::promise<void>> promise = std::make_shared<std::promise<void>>();
     DeviceOpWaitable future = promise->get_future().share();
 
-    mTracker.AddPendingDeviceOp([device = mTracker.mDevice,
-                                 deviceDispatch = mTracker.mDeviceDispatch, fence,
-                                 promise = std::move(promise), destroyFenceOnCompletion] {
-        if (fence == VK_NULL_HANDLE) {
-            return DeviceOpStatus::kDone;
-        }
+    mTracker.AddPendingDeviceOp(
+        [device = mTracker.mDevice, deviceDispatch = mTracker.mDeviceDispatch, fence,
+         promise = std::move(promise), fenceLifetime = std::move(mCreatedFenceLifetime)]() mutable {
+            if (fence == VK_NULL_HANDLE) {
+                return DeviceOpStatus::kDone;
+            }
 
-        VkResult result = deviceDispatch->vkGetFenceStatus(device, fence);
-        if (result == VK_NOT_READY) {
-            return DeviceOpStatus::kPending;
-        }
+            VkResult result = deviceDispatch->vkGetFenceStatus(device, fence);
+            if (result == VK_NOT_READY) {
+                return DeviceOpStatus::kPending;
+            }
 
-        if (destroyFenceOnCompletion) {
-            deviceDispatch->vkDestroyFence(device, fence, nullptr);
-        }
-        promise->set_value();
+            fenceLifetime.reset();
+            promise->set_value();
 
-        return result == VK_SUCCESS ? DeviceOpStatus::kDone : DeviceOpStatus::kFailure;
-    });
+            return result == VK_SUCCESS ? DeviceOpStatus::kDone : DeviceOpStatus::kFailure;
+        });
 
     return future;
 }
@@ -251,13 +252,8 @@ void DeviceOpBuilder::OnQueueSubmissionAborted(VkFence fence) {
     mSubmittedFence = fence;
 
     // Can be destroyed immediately as it's not used
-    const bool destroyFenceOnCompletion = mCreatedFence.has_value();
-    mTracker.AddPendingDeviceOp([device = mTracker.mDevice,
-                                 deviceDispatch = mTracker.mDeviceDispatch, fence,
-                                 destroyFenceOnCompletion] {
-        if (destroyFenceOnCompletion) {
-            deviceDispatch->vkDestroyFence(device, fence, nullptr);
-        }
+    mTracker.AddPendingDeviceOp([fenceLifetime = std::move(mCreatedFenceLifetime)]() mutable {
+        fenceLifetime.reset();
         return DeviceOpStatus::kDone;
     });
 }
