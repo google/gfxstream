@@ -149,6 +149,14 @@ class VkReconstruction {
     std::vector<uint8_t> mLoadedTrace;
 
     DependencyGraph mGraph;
+
+    // When setApiTrace() records an OP_vkBindImageMemory packet, it attaches the
+    // created Tag_VkBindMemory handle to the authoritative boxed VkImage from the
+    // wire packet. Remember that bind handle so the subsequent
+    // unboxed_to_boxed_non_dispatchable_VkImage() call in generated
+    // VkDecoderSnapshot::vkBindImageMemory cannot attach a stale/reused VkImage
+    // handle from another thread as a second image parent.
+    uint64_t mAuthoritativeBindImageHandle = 0;
 };
 
 }  // namespace vk

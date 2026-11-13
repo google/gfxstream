@@ -81,6 +81,7 @@ class AndroidNativeBufferInfo {
     AsyncResult registerQsriCallback(VkImage image, VkQsriTimeline::Callback callback);
 
    private:
+    friend struct VkDecoderGlobalStateTestPeer;
     AndroidNativeBufferInfo() = default;
 
     VulkanDispatch* mDeviceDispatch = nullptr;

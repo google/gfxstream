@@ -74,6 +74,10 @@ class VkDecoderGlobalState {
     // Note: currently not thread-safe
     static VkDecoderGlobalState* get();
 
+    // Like get(), but returns nullptr instead of aborting when Vulkan emulation
+    // was never initialized.
+    static VkDecoderGlobalState* tryGet();
+
     // For testing only - destroys the global instance of VkDecoderGlobalState.
     static void reset();
 

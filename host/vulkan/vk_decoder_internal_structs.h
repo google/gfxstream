@@ -387,6 +387,9 @@ struct ImageInfo {
     VkDevice device;
     Boxed<VkImage> boxed;
     VkImageCreateInfo imageCreateInfoShallow;
+    // Usage requested before snapshot transfer usage (`kSnapshotTransferUsage`) was injected on
+    // the original optimal-tiling image.
+    std::optional<VkImageUsageFlags> preSnapshotUsage;
     std::unique_ptr<AndroidNativeBufferInfo> anbInfo;
     // Compression info, only valid if texture needs emulated decompression
     std::unique_ptr<CompressedImageInfo> compressInfo;
