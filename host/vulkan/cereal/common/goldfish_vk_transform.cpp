@@ -216,13 +216,10 @@ void transform_tohost_VkDeviceCreateInfo(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pQueueCreateInfos) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->queueCreateInfoCount; ++i) {
-                transform_tohost_VkDeviceQueueCreateInfo(
-                    resourceTracker,
-                    (VkDeviceQueueCreateInfo*)(toTransform->pQueueCreateInfos + i));
-            }
+    if (toTransform->pQueueCreateInfos) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->queueCreateInfoCount; ++i) {
+            transform_tohost_VkDeviceQueueCreateInfo(
+                resourceTracker, (VkDeviceQueueCreateInfo*)(toTransform->pQueueCreateInfos + i));
         }
     }
 }
@@ -232,13 +229,10 @@ void transform_fromhost_VkDeviceCreateInfo(VkDecoderGlobalState* resourceTracker
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pQueueCreateInfos) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->queueCreateInfoCount; ++i) {
-                transform_fromhost_VkDeviceQueueCreateInfo(
-                    resourceTracker,
-                    (VkDeviceQueueCreateInfo*)(toTransform->pQueueCreateInfos + i));
-            }
+    if (toTransform->pQueueCreateInfos) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->queueCreateInfoCount; ++i) {
+            transform_fromhost_VkDeviceQueueCreateInfo(
+                resourceTracker, (VkDeviceQueueCreateInfo*)(toTransform->pQueueCreateInfos + i));
         }
     }
 }
@@ -351,24 +345,20 @@ void transform_fromhost_VkSparseImageMemoryBind(VkDecoderGlobalState* resourceTr
 
 void transform_tohost_VkSparseImageMemoryBindInfo(VkDecoderGlobalState* resourceTracker,
                                                   VkSparseImageMemoryBindInfo* toTransform) {
-    if (toTransform) {
-        if (toTransform->pBinds) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->bindCount; ++i) {
-                transform_tohost_VkSparseImageMemoryBind(
-                    resourceTracker, (VkSparseImageMemoryBind*)(toTransform->pBinds + i));
-            }
+    if (toTransform->pBinds) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->bindCount; ++i) {
+            transform_tohost_VkSparseImageMemoryBind(
+                resourceTracker, (VkSparseImageMemoryBind*)(toTransform->pBinds + i));
         }
     }
 }
 
 void transform_fromhost_VkSparseImageMemoryBindInfo(VkDecoderGlobalState* resourceTracker,
                                                     VkSparseImageMemoryBindInfo* toTransform) {
-    if (toTransform) {
-        if (toTransform->pBinds) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->bindCount; ++i) {
-                transform_fromhost_VkSparseImageMemoryBind(
-                    resourceTracker, (VkSparseImageMemoryBind*)(toTransform->pBinds + i));
-            }
+    if (toTransform->pBinds) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->bindCount; ++i) {
+            transform_fromhost_VkSparseImageMemoryBind(
+                resourceTracker, (VkSparseImageMemoryBind*)(toTransform->pBinds + i));
         }
     }
 }
@@ -395,48 +385,40 @@ void transform_fromhost_VkSparseMemoryBind(VkDecoderGlobalState* resourceTracker
 
 void transform_tohost_VkSparseBufferMemoryBindInfo(VkDecoderGlobalState* resourceTracker,
                                                    VkSparseBufferMemoryBindInfo* toTransform) {
-    if (toTransform) {
-        if (toTransform->pBinds) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->bindCount; ++i) {
-                transform_tohost_VkSparseMemoryBind(resourceTracker,
-                                                    (VkSparseMemoryBind*)(toTransform->pBinds + i));
-            }
+    if (toTransform->pBinds) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->bindCount; ++i) {
+            transform_tohost_VkSparseMemoryBind(resourceTracker,
+                                                (VkSparseMemoryBind*)(toTransform->pBinds + i));
         }
     }
 }
 
 void transform_fromhost_VkSparseBufferMemoryBindInfo(VkDecoderGlobalState* resourceTracker,
                                                      VkSparseBufferMemoryBindInfo* toTransform) {
-    if (toTransform) {
-        if (toTransform->pBinds) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->bindCount; ++i) {
-                transform_fromhost_VkSparseMemoryBind(
-                    resourceTracker, (VkSparseMemoryBind*)(toTransform->pBinds + i));
-            }
+    if (toTransform->pBinds) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->bindCount; ++i) {
+            transform_fromhost_VkSparseMemoryBind(resourceTracker,
+                                                  (VkSparseMemoryBind*)(toTransform->pBinds + i));
         }
     }
 }
 
 void transform_tohost_VkSparseImageOpaqueMemoryBindInfo(
     VkDecoderGlobalState* resourceTracker, VkSparseImageOpaqueMemoryBindInfo* toTransform) {
-    if (toTransform) {
-        if (toTransform->pBinds) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->bindCount; ++i) {
-                transform_tohost_VkSparseMemoryBind(resourceTracker,
-                                                    (VkSparseMemoryBind*)(toTransform->pBinds + i));
-            }
+    if (toTransform->pBinds) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->bindCount; ++i) {
+            transform_tohost_VkSparseMemoryBind(resourceTracker,
+                                                (VkSparseMemoryBind*)(toTransform->pBinds + i));
         }
     }
 }
 
 void transform_fromhost_VkSparseImageOpaqueMemoryBindInfo(
     VkDecoderGlobalState* resourceTracker, VkSparseImageOpaqueMemoryBindInfo* toTransform) {
-    if (toTransform) {
-        if (toTransform->pBinds) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->bindCount; ++i) {
-                transform_fromhost_VkSparseMemoryBind(
-                    resourceTracker, (VkSparseMemoryBind*)(toTransform->pBinds + i));
-            }
+    if (toTransform->pBinds) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->bindCount; ++i) {
+            transform_fromhost_VkSparseMemoryBind(resourceTracker,
+                                                  (VkSparseMemoryBind*)(toTransform->pBinds + i));
         }
     }
 }
@@ -446,30 +428,23 @@ void transform_tohost_VkBindSparseInfo(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pBufferBinds) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->bufferBindCount; ++i) {
-                transform_tohost_VkSparseBufferMemoryBindInfo(
-                    resourceTracker,
-                    (VkSparseBufferMemoryBindInfo*)(toTransform->pBufferBinds + i));
-            }
+    if (toTransform->pBufferBinds) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->bufferBindCount; ++i) {
+            transform_tohost_VkSparseBufferMemoryBindInfo(
+                resourceTracker, (VkSparseBufferMemoryBindInfo*)(toTransform->pBufferBinds + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pImageOpaqueBinds) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->imageOpaqueBindCount; ++i) {
-                transform_tohost_VkSparseImageOpaqueMemoryBindInfo(
-                    resourceTracker,
-                    (VkSparseImageOpaqueMemoryBindInfo*)(toTransform->pImageOpaqueBinds + i));
-            }
+    if (toTransform->pImageOpaqueBinds) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->imageOpaqueBindCount; ++i) {
+            transform_tohost_VkSparseImageOpaqueMemoryBindInfo(
+                resourceTracker,
+                (VkSparseImageOpaqueMemoryBindInfo*)(toTransform->pImageOpaqueBinds + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pImageBinds) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->imageBindCount; ++i) {
-                transform_tohost_VkSparseImageMemoryBindInfo(
-                    resourceTracker, (VkSparseImageMemoryBindInfo*)(toTransform->pImageBinds + i));
-            }
+    if (toTransform->pImageBinds) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->imageBindCount; ++i) {
+            transform_tohost_VkSparseImageMemoryBindInfo(
+                resourceTracker, (VkSparseImageMemoryBindInfo*)(toTransform->pImageBinds + i));
         }
     }
 }
@@ -479,30 +454,23 @@ void transform_fromhost_VkBindSparseInfo(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pBufferBinds) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->bufferBindCount; ++i) {
-                transform_fromhost_VkSparseBufferMemoryBindInfo(
-                    resourceTracker,
-                    (VkSparseBufferMemoryBindInfo*)(toTransform->pBufferBinds + i));
-            }
+    if (toTransform->pBufferBinds) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->bufferBindCount; ++i) {
+            transform_fromhost_VkSparseBufferMemoryBindInfo(
+                resourceTracker, (VkSparseBufferMemoryBindInfo*)(toTransform->pBufferBinds + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pImageOpaqueBinds) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->imageOpaqueBindCount; ++i) {
-                transform_fromhost_VkSparseImageOpaqueMemoryBindInfo(
-                    resourceTracker,
-                    (VkSparseImageOpaqueMemoryBindInfo*)(toTransform->pImageOpaqueBinds + i));
-            }
+    if (toTransform->pImageOpaqueBinds) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->imageOpaqueBindCount; ++i) {
+            transform_fromhost_VkSparseImageOpaqueMemoryBindInfo(
+                resourceTracker,
+                (VkSparseImageOpaqueMemoryBindInfo*)(toTransform->pImageOpaqueBinds + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pImageBinds) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->imageBindCount; ++i) {
-                transform_fromhost_VkSparseImageMemoryBindInfo(
-                    resourceTracker, (VkSparseImageMemoryBindInfo*)(toTransform->pImageBinds + i));
-            }
+    if (toTransform->pImageBinds) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->imageBindCount; ++i) {
+            transform_fromhost_VkSparseImageMemoryBindInfo(
+                resourceTracker, (VkSparseImageMemoryBindInfo*)(toTransform->pImageBinds + i));
         }
     }
 }
@@ -1161,12 +1129,10 @@ void transform_tohost_VkGraphicsPipelineCreateInfo(VkDecoderGlobalState* resourc
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pStages) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->stageCount; ++i) {
-                transform_tohost_VkPipelineShaderStageCreateInfo(
-                    resourceTracker, (VkPipelineShaderStageCreateInfo*)(toTransform->pStages + i));
-            }
+    if (toTransform->pStages) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->stageCount; ++i) {
+            transform_tohost_VkPipelineShaderStageCreateInfo(
+                resourceTracker, (VkPipelineShaderStageCreateInfo*)(toTransform->pStages + i));
         }
     }
     if (toTransform->pVertexInputState) {
@@ -1218,12 +1184,10 @@ void transform_fromhost_VkGraphicsPipelineCreateInfo(VkDecoderGlobalState* resou
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pStages) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->stageCount; ++i) {
-                transform_fromhost_VkPipelineShaderStageCreateInfo(
-                    resourceTracker, (VkPipelineShaderStageCreateInfo*)(toTransform->pStages + i));
-            }
+    if (toTransform->pStages) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->stageCount; ++i) {
+            transform_fromhost_VkPipelineShaderStageCreateInfo(
+                resourceTracker, (VkPipelineShaderStageCreateInfo*)(toTransform->pStages + i));
         }
     }
     if (toTransform->pVertexInputState) {
@@ -2881,29 +2845,22 @@ void transform_tohost_VkSubpassDescription2(VkDecoderGlobalState* resourceTracke
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pInputAttachments) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->inputAttachmentCount; ++i) {
-                transform_tohost_VkAttachmentReference2(
-                    resourceTracker, (VkAttachmentReference2*)(toTransform->pInputAttachments + i));
-            }
+    if (toTransform->pInputAttachments) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->inputAttachmentCount; ++i) {
+            transform_tohost_VkAttachmentReference2(
+                resourceTracker, (VkAttachmentReference2*)(toTransform->pInputAttachments + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pColorAttachments) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->colorAttachmentCount; ++i) {
-                transform_tohost_VkAttachmentReference2(
-                    resourceTracker, (VkAttachmentReference2*)(toTransform->pColorAttachments + i));
-            }
+    if (toTransform->pColorAttachments) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->colorAttachmentCount; ++i) {
+            transform_tohost_VkAttachmentReference2(
+                resourceTracker, (VkAttachmentReference2*)(toTransform->pColorAttachments + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pResolveAttachments) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->colorAttachmentCount; ++i) {
-                transform_tohost_VkAttachmentReference2(
-                    resourceTracker,
-                    (VkAttachmentReference2*)(toTransform->pResolveAttachments + i));
-            }
+    if (toTransform->pResolveAttachments) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->colorAttachmentCount; ++i) {
+            transform_tohost_VkAttachmentReference2(
+                resourceTracker, (VkAttachmentReference2*)(toTransform->pResolveAttachments + i));
         }
     }
     if (toTransform->pDepthStencilAttachment) {
@@ -2917,29 +2874,22 @@ void transform_fromhost_VkSubpassDescription2(VkDecoderGlobalState* resourceTrac
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pInputAttachments) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->inputAttachmentCount; ++i) {
-                transform_fromhost_VkAttachmentReference2(
-                    resourceTracker, (VkAttachmentReference2*)(toTransform->pInputAttachments + i));
-            }
+    if (toTransform->pInputAttachments) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->inputAttachmentCount; ++i) {
+            transform_fromhost_VkAttachmentReference2(
+                resourceTracker, (VkAttachmentReference2*)(toTransform->pInputAttachments + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pColorAttachments) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->colorAttachmentCount; ++i) {
-                transform_fromhost_VkAttachmentReference2(
-                    resourceTracker, (VkAttachmentReference2*)(toTransform->pColorAttachments + i));
-            }
+    if (toTransform->pColorAttachments) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->colorAttachmentCount; ++i) {
+            transform_fromhost_VkAttachmentReference2(
+                resourceTracker, (VkAttachmentReference2*)(toTransform->pColorAttachments + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pResolveAttachments) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->colorAttachmentCount; ++i) {
-                transform_fromhost_VkAttachmentReference2(
-                    resourceTracker,
-                    (VkAttachmentReference2*)(toTransform->pResolveAttachments + i));
-            }
+    if (toTransform->pResolveAttachments) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->colorAttachmentCount; ++i) {
+            transform_fromhost_VkAttachmentReference2(
+                resourceTracker, (VkAttachmentReference2*)(toTransform->pResolveAttachments + i));
         }
     }
     if (toTransform->pDepthStencilAttachment) {
@@ -2995,28 +2945,22 @@ void transform_tohost_VkRenderPassCreateInfo2(VkDecoderGlobalState* resourceTrac
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pAttachments) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->attachmentCount; ++i) {
-                transform_tohost_VkAttachmentDescription2(
-                    resourceTracker, (VkAttachmentDescription2*)(toTransform->pAttachments + i));
-            }
+    if (toTransform->pAttachments) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->attachmentCount; ++i) {
+            transform_tohost_VkAttachmentDescription2(
+                resourceTracker, (VkAttachmentDescription2*)(toTransform->pAttachments + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pSubpasses) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->subpassCount; ++i) {
-                transform_tohost_VkSubpassDescription2(
-                    resourceTracker, (VkSubpassDescription2*)(toTransform->pSubpasses + i));
-            }
+    if (toTransform->pSubpasses) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->subpassCount; ++i) {
+            transform_tohost_VkSubpassDescription2(
+                resourceTracker, (VkSubpassDescription2*)(toTransform->pSubpasses + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pDependencies) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->dependencyCount; ++i) {
-                transform_tohost_VkSubpassDependency2(
-                    resourceTracker, (VkSubpassDependency2*)(toTransform->pDependencies + i));
-            }
+    if (toTransform->pDependencies) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->dependencyCount; ++i) {
+            transform_tohost_VkSubpassDependency2(
+                resourceTracker, (VkSubpassDependency2*)(toTransform->pDependencies + i));
         }
     }
 }
@@ -3026,28 +2970,22 @@ void transform_fromhost_VkRenderPassCreateInfo2(VkDecoderGlobalState* resourceTr
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pAttachments) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->attachmentCount; ++i) {
-                transform_fromhost_VkAttachmentDescription2(
-                    resourceTracker, (VkAttachmentDescription2*)(toTransform->pAttachments + i));
-            }
+    if (toTransform->pAttachments) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->attachmentCount; ++i) {
+            transform_fromhost_VkAttachmentDescription2(
+                resourceTracker, (VkAttachmentDescription2*)(toTransform->pAttachments + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pSubpasses) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->subpassCount; ++i) {
-                transform_fromhost_VkSubpassDescription2(
-                    resourceTracker, (VkSubpassDescription2*)(toTransform->pSubpasses + i));
-            }
+    if (toTransform->pSubpasses) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->subpassCount; ++i) {
+            transform_fromhost_VkSubpassDescription2(
+                resourceTracker, (VkSubpassDescription2*)(toTransform->pSubpasses + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pDependencies) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->dependencyCount; ++i) {
-                transform_fromhost_VkSubpassDependency2(
-                    resourceTracker, (VkSubpassDependency2*)(toTransform->pDependencies + i));
-            }
+    if (toTransform->pDependencies) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->dependencyCount; ++i) {
+            transform_fromhost_VkSubpassDependency2(
+                resourceTracker, (VkSubpassDependency2*)(toTransform->pDependencies + i));
         }
     }
 }
@@ -3155,13 +3093,11 @@ void transform_tohost_VkFramebufferAttachmentsCreateInfo(
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pAttachmentImageInfos) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->attachmentImageInfoCount; ++i) {
-                transform_tohost_VkFramebufferAttachmentImageInfo(
-                    resourceTracker,
-                    (VkFramebufferAttachmentImageInfo*)(toTransform->pAttachmentImageInfos + i));
-            }
+    if (toTransform->pAttachmentImageInfos) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->attachmentImageInfoCount; ++i) {
+            transform_tohost_VkFramebufferAttachmentImageInfo(
+                resourceTracker,
+                (VkFramebufferAttachmentImageInfo*)(toTransform->pAttachmentImageInfos + i));
         }
     }
 }
@@ -3171,13 +3107,11 @@ void transform_fromhost_VkFramebufferAttachmentsCreateInfo(
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pAttachmentImageInfos) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->attachmentImageInfoCount; ++i) {
-                transform_fromhost_VkFramebufferAttachmentImageInfo(
-                    resourceTracker,
-                    (VkFramebufferAttachmentImageInfo*)(toTransform->pAttachmentImageInfos + i));
-            }
+    if (toTransform->pAttachmentImageInfos) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->attachmentImageInfoCount; ++i) {
+            transform_fromhost_VkFramebufferAttachmentImageInfo(
+                resourceTracker,
+                (VkFramebufferAttachmentImageInfo*)(toTransform->pAttachmentImageInfos + i));
         }
     }
 }
@@ -3359,30 +3293,22 @@ void transform_tohost_VkDependencyInfo(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pMemoryBarriers) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->memoryBarrierCount; ++i) {
-                transform_tohost_VkMemoryBarrier2(
-                    resourceTracker, (VkMemoryBarrier2*)(toTransform->pMemoryBarriers + i));
-            }
+    if (toTransform->pMemoryBarriers) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->memoryBarrierCount; ++i) {
+            transform_tohost_VkMemoryBarrier2(
+                resourceTracker, (VkMemoryBarrier2*)(toTransform->pMemoryBarriers + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pBufferMemoryBarriers) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->bufferMemoryBarrierCount; ++i) {
-                transform_tohost_VkBufferMemoryBarrier2(
-                    resourceTracker,
-                    (VkBufferMemoryBarrier2*)(toTransform->pBufferMemoryBarriers + i));
-            }
+    if (toTransform->pBufferMemoryBarriers) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->bufferMemoryBarrierCount; ++i) {
+            transform_tohost_VkBufferMemoryBarrier2(
+                resourceTracker, (VkBufferMemoryBarrier2*)(toTransform->pBufferMemoryBarriers + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pImageMemoryBarriers) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->imageMemoryBarrierCount; ++i) {
-                transform_tohost_VkImageMemoryBarrier2(
-                    resourceTracker,
-                    (VkImageMemoryBarrier2*)(toTransform->pImageMemoryBarriers + i));
-            }
+    if (toTransform->pImageMemoryBarriers) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->imageMemoryBarrierCount; ++i) {
+            transform_tohost_VkImageMemoryBarrier2(
+                resourceTracker, (VkImageMemoryBarrier2*)(toTransform->pImageMemoryBarriers + i));
         }
     }
 }
@@ -3392,30 +3318,22 @@ void transform_fromhost_VkDependencyInfo(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pMemoryBarriers) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->memoryBarrierCount; ++i) {
-                transform_fromhost_VkMemoryBarrier2(
-                    resourceTracker, (VkMemoryBarrier2*)(toTransform->pMemoryBarriers + i));
-            }
+    if (toTransform->pMemoryBarriers) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->memoryBarrierCount; ++i) {
+            transform_fromhost_VkMemoryBarrier2(
+                resourceTracker, (VkMemoryBarrier2*)(toTransform->pMemoryBarriers + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pBufferMemoryBarriers) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->bufferMemoryBarrierCount; ++i) {
-                transform_fromhost_VkBufferMemoryBarrier2(
-                    resourceTracker,
-                    (VkBufferMemoryBarrier2*)(toTransform->pBufferMemoryBarriers + i));
-            }
+    if (toTransform->pBufferMemoryBarriers) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->bufferMemoryBarrierCount; ++i) {
+            transform_fromhost_VkBufferMemoryBarrier2(
+                resourceTracker, (VkBufferMemoryBarrier2*)(toTransform->pBufferMemoryBarriers + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pImageMemoryBarriers) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->imageMemoryBarrierCount; ++i) {
-                transform_fromhost_VkImageMemoryBarrier2(
-                    resourceTracker,
-                    (VkImageMemoryBarrier2*)(toTransform->pImageMemoryBarriers + i));
-            }
+    if (toTransform->pImageMemoryBarriers) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->imageMemoryBarrierCount; ++i) {
+            transform_fromhost_VkImageMemoryBarrier2(
+                resourceTracker, (VkImageMemoryBarrier2*)(toTransform->pImageMemoryBarriers + i));
         }
     }
 }
@@ -3453,31 +3371,23 @@ void transform_tohost_VkSubmitInfo2(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pWaitSemaphoreInfos) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->waitSemaphoreInfoCount; ++i) {
-                transform_tohost_VkSemaphoreSubmitInfo(
-                    resourceTracker,
-                    (VkSemaphoreSubmitInfo*)(toTransform->pWaitSemaphoreInfos + i));
-            }
+    if (toTransform->pWaitSemaphoreInfos) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->waitSemaphoreInfoCount; ++i) {
+            transform_tohost_VkSemaphoreSubmitInfo(
+                resourceTracker, (VkSemaphoreSubmitInfo*)(toTransform->pWaitSemaphoreInfos + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pCommandBufferInfos) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->commandBufferInfoCount; ++i) {
-                transform_tohost_VkCommandBufferSubmitInfo(
-                    resourceTracker,
-                    (VkCommandBufferSubmitInfo*)(toTransform->pCommandBufferInfos + i));
-            }
+    if (toTransform->pCommandBufferInfos) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->commandBufferInfoCount; ++i) {
+            transform_tohost_VkCommandBufferSubmitInfo(
+                resourceTracker,
+                (VkCommandBufferSubmitInfo*)(toTransform->pCommandBufferInfos + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pSignalSemaphoreInfos) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->signalSemaphoreInfoCount; ++i) {
-                transform_tohost_VkSemaphoreSubmitInfo(
-                    resourceTracker,
-                    (VkSemaphoreSubmitInfo*)(toTransform->pSignalSemaphoreInfos + i));
-            }
+    if (toTransform->pSignalSemaphoreInfos) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->signalSemaphoreInfoCount; ++i) {
+            transform_tohost_VkSemaphoreSubmitInfo(
+                resourceTracker, (VkSemaphoreSubmitInfo*)(toTransform->pSignalSemaphoreInfos + i));
         }
     }
 }
@@ -3487,31 +3397,23 @@ void transform_fromhost_VkSubmitInfo2(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pWaitSemaphoreInfos) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->waitSemaphoreInfoCount; ++i) {
-                transform_fromhost_VkSemaphoreSubmitInfo(
-                    resourceTracker,
-                    (VkSemaphoreSubmitInfo*)(toTransform->pWaitSemaphoreInfos + i));
-            }
+    if (toTransform->pWaitSemaphoreInfos) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->waitSemaphoreInfoCount; ++i) {
+            transform_fromhost_VkSemaphoreSubmitInfo(
+                resourceTracker, (VkSemaphoreSubmitInfo*)(toTransform->pWaitSemaphoreInfos + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pCommandBufferInfos) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->commandBufferInfoCount; ++i) {
-                transform_fromhost_VkCommandBufferSubmitInfo(
-                    resourceTracker,
-                    (VkCommandBufferSubmitInfo*)(toTransform->pCommandBufferInfos + i));
-            }
+    if (toTransform->pCommandBufferInfos) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->commandBufferInfoCount; ++i) {
+            transform_fromhost_VkCommandBufferSubmitInfo(
+                resourceTracker,
+                (VkCommandBufferSubmitInfo*)(toTransform->pCommandBufferInfos + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pSignalSemaphoreInfos) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->signalSemaphoreInfoCount; ++i) {
-                transform_fromhost_VkSemaphoreSubmitInfo(
-                    resourceTracker,
-                    (VkSemaphoreSubmitInfo*)(toTransform->pSignalSemaphoreInfos + i));
-            }
+    if (toTransform->pSignalSemaphoreInfos) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->signalSemaphoreInfoCount; ++i) {
+            transform_fromhost_VkSemaphoreSubmitInfo(
+                resourceTracker, (VkSemaphoreSubmitInfo*)(toTransform->pSignalSemaphoreInfos + i));
         }
     }
 }
@@ -3549,12 +3451,10 @@ void transform_tohost_VkCopyBufferInfo2(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_tohost_VkBufferCopy2(resourceTracker,
-                                               (VkBufferCopy2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_tohost_VkBufferCopy2(resourceTracker,
+                                           (VkBufferCopy2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -3564,12 +3464,10 @@ void transform_fromhost_VkCopyBufferInfo2(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_fromhost_VkBufferCopy2(resourceTracker,
-                                                 (VkBufferCopy2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_fromhost_VkBufferCopy2(resourceTracker,
+                                             (VkBufferCopy2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -3593,12 +3491,10 @@ void transform_tohost_VkCopyImageInfo2(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_tohost_VkImageCopy2(resourceTracker,
-                                              (VkImageCopy2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_tohost_VkImageCopy2(resourceTracker,
+                                          (VkImageCopy2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -3608,12 +3504,10 @@ void transform_fromhost_VkCopyImageInfo2(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_fromhost_VkImageCopy2(resourceTracker,
-                                                (VkImageCopy2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_fromhost_VkImageCopy2(resourceTracker,
+                                            (VkImageCopy2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -3637,12 +3531,10 @@ void transform_tohost_VkCopyBufferToImageInfo2(VkDecoderGlobalState* resourceTra
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_tohost_VkBufferImageCopy2(
-                    resourceTracker, (VkBufferImageCopy2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_tohost_VkBufferImageCopy2(resourceTracker,
+                                                (VkBufferImageCopy2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -3652,12 +3544,10 @@ void transform_fromhost_VkCopyBufferToImageInfo2(VkDecoderGlobalState* resourceT
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_fromhost_VkBufferImageCopy2(
-                    resourceTracker, (VkBufferImageCopy2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_fromhost_VkBufferImageCopy2(resourceTracker,
+                                                  (VkBufferImageCopy2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -3667,12 +3557,10 @@ void transform_tohost_VkCopyImageToBufferInfo2(VkDecoderGlobalState* resourceTra
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_tohost_VkBufferImageCopy2(
-                    resourceTracker, (VkBufferImageCopy2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_tohost_VkBufferImageCopy2(resourceTracker,
+                                                (VkBufferImageCopy2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -3682,12 +3570,10 @@ void transform_fromhost_VkCopyImageToBufferInfo2(VkDecoderGlobalState* resourceT
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_fromhost_VkBufferImageCopy2(
-                    resourceTracker, (VkBufferImageCopy2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_fromhost_VkBufferImageCopy2(resourceTracker,
+                                                  (VkBufferImageCopy2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -4075,12 +3961,10 @@ void transform_tohost_VkBlitImageInfo2(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_tohost_VkImageBlit2(resourceTracker,
-                                              (VkImageBlit2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_tohost_VkImageBlit2(resourceTracker,
+                                          (VkImageBlit2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -4090,12 +3974,10 @@ void transform_fromhost_VkBlitImageInfo2(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_fromhost_VkImageBlit2(resourceTracker,
-                                                (VkImageBlit2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_fromhost_VkImageBlit2(resourceTracker,
+                                            (VkImageBlit2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -4119,12 +4001,10 @@ void transform_tohost_VkResolveImageInfo2(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_tohost_VkImageResolve2(resourceTracker,
-                                                 (VkImageResolve2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_tohost_VkImageResolve2(resourceTracker,
+                                             (VkImageResolve2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -4134,12 +4014,10 @@ void transform_fromhost_VkResolveImageInfo2(VkDecoderGlobalState* resourceTracke
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_fromhost_VkImageResolve2(resourceTracker,
-                                                   (VkImageResolve2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_fromhost_VkImageResolve2(resourceTracker,
+                                               (VkImageResolve2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -4163,13 +4041,10 @@ void transform_tohost_VkRenderingInfo(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pColorAttachments) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->colorAttachmentCount; ++i) {
-                transform_tohost_VkRenderingAttachmentInfo(
-                    resourceTracker,
-                    (VkRenderingAttachmentInfo*)(toTransform->pColorAttachments + i));
-            }
+    if (toTransform->pColorAttachments) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->colorAttachmentCount; ++i) {
+            transform_tohost_VkRenderingAttachmentInfo(
+                resourceTracker, (VkRenderingAttachmentInfo*)(toTransform->pColorAttachments + i));
         }
     }
     if (toTransform->pDepthAttachment) {
@@ -4187,13 +4062,10 @@ void transform_fromhost_VkRenderingInfo(VkDecoderGlobalState* resourceTracker,
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pColorAttachments) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->colorAttachmentCount; ++i) {
-                transform_fromhost_VkRenderingAttachmentInfo(
-                    resourceTracker,
-                    (VkRenderingAttachmentInfo*)(toTransform->pColorAttachments + i));
-            }
+    if (toTransform->pColorAttachments) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->colorAttachmentCount; ++i) {
+            transform_fromhost_VkRenderingAttachmentInfo(
+                resourceTracker, (VkRenderingAttachmentInfo*)(toTransform->pColorAttachments + i));
         }
     }
     if (toTransform->pDepthAttachment) {
@@ -4569,14 +4441,12 @@ void transform_tohost_VkCopyMemoryToImageInfo(VkDecoderGlobalState* resourceTrac
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            resourceTracker->transformImpl_VkMemoryToImageCopy_tohost(toTransform->pRegions,
-                                                                      toTransform->regionCount);
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_tohost_VkMemoryToImageCopy(
-                    resourceTracker, (VkMemoryToImageCopy*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        resourceTracker->transformImpl_VkMemoryToImageCopy_tohost(toTransform->pRegions,
+                                                                  toTransform->regionCount);
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_tohost_VkMemoryToImageCopy(resourceTracker,
+                                                 (VkMemoryToImageCopy*)(toTransform->pRegions + i));
         }
     }
 }
@@ -4586,14 +4456,12 @@ void transform_fromhost_VkCopyMemoryToImageInfo(VkDecoderGlobalState* resourceTr
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            resourceTracker->transformImpl_VkMemoryToImageCopy_fromhost(toTransform->pRegions,
-                                                                        toTransform->regionCount);
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_fromhost_VkMemoryToImageCopy(
-                    resourceTracker, (VkMemoryToImageCopy*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        resourceTracker->transformImpl_VkMemoryToImageCopy_fromhost(toTransform->pRegions,
+                                                                    toTransform->regionCount);
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_fromhost_VkMemoryToImageCopy(
+                resourceTracker, (VkMemoryToImageCopy*)(toTransform->pRegions + i));
         }
     }
 }
@@ -4603,14 +4471,12 @@ void transform_tohost_VkCopyImageToMemoryInfo(VkDecoderGlobalState* resourceTrac
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            resourceTracker->transformImpl_VkImageToMemoryCopy_tohost(toTransform->pRegions,
-                                                                      toTransform->regionCount);
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_tohost_VkImageToMemoryCopy(
-                    resourceTracker, (VkImageToMemoryCopy*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        resourceTracker->transformImpl_VkImageToMemoryCopy_tohost(toTransform->pRegions,
+                                                                  toTransform->regionCount);
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_tohost_VkImageToMemoryCopy(resourceTracker,
+                                                 (VkImageToMemoryCopy*)(toTransform->pRegions + i));
         }
     }
 }
@@ -4620,14 +4486,12 @@ void transform_fromhost_VkCopyImageToMemoryInfo(VkDecoderGlobalState* resourceTr
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            resourceTracker->transformImpl_VkImageToMemoryCopy_fromhost(toTransform->pRegions,
-                                                                        toTransform->regionCount);
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_fromhost_VkImageToMemoryCopy(
-                    resourceTracker, (VkImageToMemoryCopy*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        resourceTracker->transformImpl_VkImageToMemoryCopy_fromhost(toTransform->pRegions,
+                                                                    toTransform->regionCount);
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_fromhost_VkImageToMemoryCopy(
+                resourceTracker, (VkImageToMemoryCopy*)(toTransform->pRegions + i));
         }
     }
 }
@@ -4637,12 +4501,10 @@ void transform_tohost_VkCopyImageToImageInfo(VkDecoderGlobalState* resourceTrack
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_tohost_VkImageCopy2(resourceTracker,
-                                              (VkImageCopy2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_tohost_VkImageCopy2(resourceTracker,
+                                          (VkImageCopy2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -4652,12 +4514,10 @@ void transform_fromhost_VkCopyImageToImageInfo(VkDecoderGlobalState* resourceTra
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pRegions) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
-                transform_fromhost_VkImageCopy2(resourceTracker,
-                                                (VkImageCopy2*)(toTransform->pRegions + i));
-            }
+    if (toTransform->pRegions) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->regionCount; ++i) {
+            transform_fromhost_VkImageCopy2(resourceTracker,
+                                            (VkImageCopy2*)(toTransform->pRegions + i));
         }
     }
 }
@@ -4815,12 +4675,10 @@ void transform_tohost_VkPushDescriptorSetInfo(VkDecoderGlobalState* resourceTrac
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pDescriptorWrites) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->descriptorWriteCount; ++i) {
-                transform_tohost_VkWriteDescriptorSet(
-                    resourceTracker, (VkWriteDescriptorSet*)(toTransform->pDescriptorWrites + i));
-            }
+    if (toTransform->pDescriptorWrites) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->descriptorWriteCount; ++i) {
+            transform_tohost_VkWriteDescriptorSet(
+                resourceTracker, (VkWriteDescriptorSet*)(toTransform->pDescriptorWrites + i));
         }
     }
 }
@@ -4830,12 +4688,10 @@ void transform_fromhost_VkPushDescriptorSetInfo(VkDecoderGlobalState* resourceTr
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pDescriptorWrites) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->descriptorWriteCount; ++i) {
-                transform_fromhost_VkWriteDescriptorSet(
-                    resourceTracker, (VkWriteDescriptorSet*)(toTransform->pDescriptorWrites + i));
-            }
+    if (toTransform->pDescriptorWrites) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->descriptorWriteCount; ++i) {
+            transform_fromhost_VkWriteDescriptorSet(
+                resourceTracker, (VkWriteDescriptorSet*)(toTransform->pDescriptorWrites + i));
         }
     }
 }
@@ -5560,13 +5416,11 @@ void transform_tohost_VkPhysicalDeviceLayeredApiPropertiesListKHR(
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pLayeredApis) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->layeredApiCount; ++i) {
-                transform_tohost_VkPhysicalDeviceLayeredApiPropertiesKHR(
-                    resourceTracker,
-                    (VkPhysicalDeviceLayeredApiPropertiesKHR*)(toTransform->pLayeredApis + i));
-            }
+    if (toTransform->pLayeredApis) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->layeredApiCount; ++i) {
+            transform_tohost_VkPhysicalDeviceLayeredApiPropertiesKHR(
+                resourceTracker,
+                (VkPhysicalDeviceLayeredApiPropertiesKHR*)(toTransform->pLayeredApis + i));
         }
     }
 }
@@ -5577,13 +5431,11 @@ void transform_fromhost_VkPhysicalDeviceLayeredApiPropertiesListKHR(
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pLayeredApis) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->layeredApiCount; ++i) {
-                transform_fromhost_VkPhysicalDeviceLayeredApiPropertiesKHR(
-                    resourceTracker,
-                    (VkPhysicalDeviceLayeredApiPropertiesKHR*)(toTransform->pLayeredApis + i));
-            }
+    if (toTransform->pLayeredApis) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->layeredApiCount; ++i) {
+            transform_fromhost_VkPhysicalDeviceLayeredApiPropertiesKHR(
+                resourceTracker,
+                (VkPhysicalDeviceLayeredApiPropertiesKHR*)(toTransform->pLayeredApis + i));
         }
     }
 }
@@ -5871,28 +5723,22 @@ void transform_tohost_VkDebugUtilsMessengerCallbackDataEXT(
     if (toTransform->pNext) {
         transform_tohost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pQueueLabels) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->queueLabelCount; ++i) {
-                transform_tohost_VkDebugUtilsLabelEXT(
-                    resourceTracker, (VkDebugUtilsLabelEXT*)(toTransform->pQueueLabels + i));
-            }
+    if (toTransform->pQueueLabels) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->queueLabelCount; ++i) {
+            transform_tohost_VkDebugUtilsLabelEXT(
+                resourceTracker, (VkDebugUtilsLabelEXT*)(toTransform->pQueueLabels + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pCmdBufLabels) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->cmdBufLabelCount; ++i) {
-                transform_tohost_VkDebugUtilsLabelEXT(
-                    resourceTracker, (VkDebugUtilsLabelEXT*)(toTransform->pCmdBufLabels + i));
-            }
+    if (toTransform->pCmdBufLabels) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->cmdBufLabelCount; ++i) {
+            transform_tohost_VkDebugUtilsLabelEXT(
+                resourceTracker, (VkDebugUtilsLabelEXT*)(toTransform->pCmdBufLabels + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pObjects) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->objectCount; ++i) {
-                transform_tohost_VkDebugUtilsObjectNameInfoEXT(
-                    resourceTracker, (VkDebugUtilsObjectNameInfoEXT*)(toTransform->pObjects + i));
-            }
+    if (toTransform->pObjects) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->objectCount; ++i) {
+            transform_tohost_VkDebugUtilsObjectNameInfoEXT(
+                resourceTracker, (VkDebugUtilsObjectNameInfoEXT*)(toTransform->pObjects + i));
         }
     }
 }
@@ -5902,28 +5748,22 @@ void transform_fromhost_VkDebugUtilsMessengerCallbackDataEXT(
     if (toTransform->pNext) {
         transform_fromhost_extension_struct(resourceTracker, (void*)(toTransform->pNext));
     }
-    if (toTransform) {
-        if (toTransform->pQueueLabels) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->queueLabelCount; ++i) {
-                transform_fromhost_VkDebugUtilsLabelEXT(
-                    resourceTracker, (VkDebugUtilsLabelEXT*)(toTransform->pQueueLabels + i));
-            }
+    if (toTransform->pQueueLabels) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->queueLabelCount; ++i) {
+            transform_fromhost_VkDebugUtilsLabelEXT(
+                resourceTracker, (VkDebugUtilsLabelEXT*)(toTransform->pQueueLabels + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pCmdBufLabels) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->cmdBufLabelCount; ++i) {
-                transform_fromhost_VkDebugUtilsLabelEXT(
-                    resourceTracker, (VkDebugUtilsLabelEXT*)(toTransform->pCmdBufLabels + i));
-            }
+    if (toTransform->pCmdBufLabels) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->cmdBufLabelCount; ++i) {
+            transform_fromhost_VkDebugUtilsLabelEXT(
+                resourceTracker, (VkDebugUtilsLabelEXT*)(toTransform->pCmdBufLabels + i));
         }
     }
-    if (toTransform) {
-        if (toTransform->pObjects) {
-            for (uint32_t i = 0; i < (uint32_t)toTransform->objectCount; ++i) {
-                transform_fromhost_VkDebugUtilsObjectNameInfoEXT(
-                    resourceTracker, (VkDebugUtilsObjectNameInfoEXT*)(toTransform->pObjects + i));
-            }
+    if (toTransform->pObjects) {
+        for (uint32_t i = 0; i < (uint32_t)toTransform->objectCount; ++i) {
+            transform_fromhost_VkDebugUtilsObjectNameInfoEXT(
+                resourceTracker, (VkDebugUtilsObjectNameInfoEXT*)(toTransform->pObjects + i));
         }
     }
 }

@@ -978,12 +978,10 @@ void marshal_VkDeviceCreateInfo(VulkanStream* vkStream, VkStructureType rootType
     marshal_extension_struct(vkStream, rootType, forMarshaling->pNext);
     vkStream->write((VkDeviceCreateFlags*)&forMarshaling->flags, sizeof(VkDeviceCreateFlags));
     vkStream->write((uint32_t*)&forMarshaling->queueCreateInfoCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->queueCreateInfoCount; ++i) {
-            marshal_VkDeviceQueueCreateInfo(
-                vkStream, rootType,
-                (const VkDeviceQueueCreateInfo*)(forMarshaling->pQueueCreateInfos + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->queueCreateInfoCount; ++i) {
+        marshal_VkDeviceQueueCreateInfo(
+            vkStream, rootType,
+            (const VkDeviceQueueCreateInfo*)(forMarshaling->pQueueCreateInfos + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->enabledLayerCount, sizeof(uint32_t));
     saveStringArray(vkStream, forMarshaling->ppEnabledLayerNames, forMarshaling->enabledLayerCount);
@@ -1021,12 +1019,9 @@ void unmarshal_VkDeviceCreateInfo(VulkanStream* vkStream, VkStructureType rootTy
     vkStream->read((uint32_t*)&forUnmarshaling->queueCreateInfoCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pQueueCreateInfos,
                     forUnmarshaling->queueCreateInfoCount * sizeof(const VkDeviceQueueCreateInfo));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->queueCreateInfoCount; ++i) {
-            unmarshal_VkDeviceQueueCreateInfo(
-                vkStream, rootType,
-                (VkDeviceQueueCreateInfo*)(forUnmarshaling->pQueueCreateInfos + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->queueCreateInfoCount; ++i) {
+        unmarshal_VkDeviceQueueCreateInfo(
+            vkStream, rootType, (VkDeviceQueueCreateInfo*)(forUnmarshaling->pQueueCreateInfos + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->enabledLayerCount, sizeof(uint32_t));
     vkStream->loadStringArrayInPlace((char***)&forUnmarshaling->ppEnabledLayerNames);
@@ -1328,11 +1323,9 @@ void marshal_VkSparseImageMemoryBindInfo(VulkanStream* vkStream, VkStructureType
     vkStream->handleMapping()->mapHandles_VkImage_u64(&forMarshaling->image, &cgen_var_0, 1);
     vkStream->write((uint64_t*)&cgen_var_0, 8);
     vkStream->write((uint32_t*)&forMarshaling->bindCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->bindCount; ++i) {
-            marshal_VkSparseImageMemoryBind(
-                vkStream, rootType, (const VkSparseImageMemoryBind*)(forMarshaling->pBinds + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->bindCount; ++i) {
+        marshal_VkSparseImageMemoryBind(
+            vkStream, rootType, (const VkSparseImageMemoryBind*)(forMarshaling->pBinds + i));
     }
 }
 
@@ -1345,11 +1338,9 @@ void unmarshal_VkSparseImageMemoryBindInfo(VulkanStream* vkStream, VkStructureTy
     vkStream->read((uint32_t*)&forUnmarshaling->bindCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pBinds,
                     forUnmarshaling->bindCount * sizeof(const VkSparseImageMemoryBind));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->bindCount; ++i) {
-            unmarshal_VkSparseImageMemoryBind(
-                vkStream, rootType, (VkSparseImageMemoryBind*)(forUnmarshaling->pBinds + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->bindCount; ++i) {
+        unmarshal_VkSparseImageMemoryBind(vkStream, rootType,
+                                          (VkSparseImageMemoryBind*)(forUnmarshaling->pBinds + i));
     }
 }
 
@@ -1407,11 +1398,9 @@ void marshal_VkSparseBufferMemoryBindInfo(VulkanStream* vkStream, VkStructureTyp
     vkStream->handleMapping()->mapHandles_VkBuffer_u64(&forMarshaling->buffer, &cgen_var_0, 1);
     vkStream->write((uint64_t*)&cgen_var_0, 8);
     vkStream->write((uint32_t*)&forMarshaling->bindCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->bindCount; ++i) {
-            marshal_VkSparseMemoryBind(vkStream, rootType,
-                                       (const VkSparseMemoryBind*)(forMarshaling->pBinds + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->bindCount; ++i) {
+        marshal_VkSparseMemoryBind(vkStream, rootType,
+                                   (const VkSparseMemoryBind*)(forMarshaling->pBinds + i));
     }
 }
 
@@ -1424,11 +1413,9 @@ void unmarshal_VkSparseBufferMemoryBindInfo(VulkanStream* vkStream, VkStructureT
     vkStream->read((uint32_t*)&forUnmarshaling->bindCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pBinds,
                     forUnmarshaling->bindCount * sizeof(const VkSparseMemoryBind));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->bindCount; ++i) {
-            unmarshal_VkSparseMemoryBind(vkStream, rootType,
-                                         (VkSparseMemoryBind*)(forUnmarshaling->pBinds + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->bindCount; ++i) {
+        unmarshal_VkSparseMemoryBind(vkStream, rootType,
+                                     (VkSparseMemoryBind*)(forUnmarshaling->pBinds + i));
     }
 }
 
@@ -1439,11 +1426,9 @@ void marshal_VkSparseImageOpaqueMemoryBindInfo(
     vkStream->handleMapping()->mapHandles_VkImage_u64(&forMarshaling->image, &cgen_var_0, 1);
     vkStream->write((uint64_t*)&cgen_var_0, 8);
     vkStream->write((uint32_t*)&forMarshaling->bindCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->bindCount; ++i) {
-            marshal_VkSparseMemoryBind(vkStream, rootType,
-                                       (const VkSparseMemoryBind*)(forMarshaling->pBinds + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->bindCount; ++i) {
+        marshal_VkSparseMemoryBind(vkStream, rootType,
+                                   (const VkSparseMemoryBind*)(forMarshaling->pBinds + i));
     }
 }
 
@@ -1457,11 +1442,9 @@ void unmarshal_VkSparseImageOpaqueMemoryBindInfo(
     vkStream->read((uint32_t*)&forUnmarshaling->bindCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pBinds,
                     forUnmarshaling->bindCount * sizeof(const VkSparseMemoryBind));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->bindCount; ++i) {
-            unmarshal_VkSparseMemoryBind(vkStream, rootType,
-                                         (VkSparseMemoryBind*)(forUnmarshaling->pBinds + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->bindCount; ++i) {
+        unmarshal_VkSparseMemoryBind(vkStream, rootType,
+                                     (VkSparseMemoryBind*)(forUnmarshaling->pBinds + i));
     }
 }
 
@@ -1481,28 +1464,22 @@ void marshal_VkBindSparseInfo(VulkanStream* vkStream, VkStructureType rootType,
         vkStream->write((uint64_t*)cgen_var_0, forMarshaling->waitSemaphoreCount * 8);
     }
     vkStream->write((uint32_t*)&forMarshaling->bufferBindCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->bufferBindCount; ++i) {
-            marshal_VkSparseBufferMemoryBindInfo(
-                vkStream, rootType,
-                (const VkSparseBufferMemoryBindInfo*)(forMarshaling->pBufferBinds + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->bufferBindCount; ++i) {
+        marshal_VkSparseBufferMemoryBindInfo(
+            vkStream, rootType,
+            (const VkSparseBufferMemoryBindInfo*)(forMarshaling->pBufferBinds + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->imageOpaqueBindCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->imageOpaqueBindCount; ++i) {
-            marshal_VkSparseImageOpaqueMemoryBindInfo(
-                vkStream, rootType,
-                (const VkSparseImageOpaqueMemoryBindInfo*)(forMarshaling->pImageOpaqueBinds + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->imageOpaqueBindCount; ++i) {
+        marshal_VkSparseImageOpaqueMemoryBindInfo(
+            vkStream, rootType,
+            (const VkSparseImageOpaqueMemoryBindInfo*)(forMarshaling->pImageOpaqueBinds + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->imageBindCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->imageBindCount; ++i) {
-            marshal_VkSparseImageMemoryBindInfo(
-                vkStream, rootType,
-                (const VkSparseImageMemoryBindInfo*)(forMarshaling->pImageBinds + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->imageBindCount; ++i) {
+        marshal_VkSparseImageMemoryBindInfo(
+            vkStream, rootType,
+            (const VkSparseImageMemoryBindInfo*)(forMarshaling->pImageBinds + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->signalSemaphoreCount, sizeof(uint32_t));
     if (forMarshaling->signalSemaphoreCount) {
@@ -1547,33 +1524,25 @@ void unmarshal_VkBindSparseInfo(VulkanStream* vkStream, VkStructureType rootType
     vkStream->read((uint32_t*)&forUnmarshaling->bufferBindCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pBufferBinds,
                     forUnmarshaling->bufferBindCount * sizeof(const VkSparseBufferMemoryBindInfo));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->bufferBindCount; ++i) {
-            unmarshal_VkSparseBufferMemoryBindInfo(
-                vkStream, rootType,
-                (VkSparseBufferMemoryBindInfo*)(forUnmarshaling->pBufferBinds + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->bufferBindCount; ++i) {
+        unmarshal_VkSparseBufferMemoryBindInfo(
+            vkStream, rootType, (VkSparseBufferMemoryBindInfo*)(forUnmarshaling->pBufferBinds + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->imageOpaqueBindCount, sizeof(uint32_t));
     vkStream->alloc(
         (void**)&forUnmarshaling->pImageOpaqueBinds,
         forUnmarshaling->imageOpaqueBindCount * sizeof(const VkSparseImageOpaqueMemoryBindInfo));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->imageOpaqueBindCount; ++i) {
-            unmarshal_VkSparseImageOpaqueMemoryBindInfo(
-                vkStream, rootType,
-                (VkSparseImageOpaqueMemoryBindInfo*)(forUnmarshaling->pImageOpaqueBinds + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->imageOpaqueBindCount; ++i) {
+        unmarshal_VkSparseImageOpaqueMemoryBindInfo(
+            vkStream, rootType,
+            (VkSparseImageOpaqueMemoryBindInfo*)(forUnmarshaling->pImageOpaqueBinds + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->imageBindCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pImageBinds,
                     forUnmarshaling->imageBindCount * sizeof(const VkSparseImageMemoryBindInfo));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->imageBindCount; ++i) {
-            unmarshal_VkSparseImageMemoryBindInfo(
-                vkStream, rootType,
-                (VkSparseImageMemoryBindInfo*)(forUnmarshaling->pImageBinds + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->imageBindCount; ++i) {
+        unmarshal_VkSparseImageMemoryBindInfo(
+            vkStream, rootType, (VkSparseImageMemoryBindInfo*)(forUnmarshaling->pImageBinds + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->signalSemaphoreCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pSignalSemaphores,
@@ -2548,12 +2517,9 @@ void unmarshal_VkSpecializationMapEntry(VulkanStream* vkStream, VkStructureType 
 void marshal_VkSpecializationInfo(VulkanStream* vkStream, VkStructureType rootType,
                                   const VkSpecializationInfo* forMarshaling) {
     vkStream->write((uint32_t*)&forMarshaling->mapEntryCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->mapEntryCount; ++i) {
-            marshal_VkSpecializationMapEntry(
-                vkStream, rootType,
-                (const VkSpecializationMapEntry*)(forMarshaling->pMapEntries + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->mapEntryCount; ++i) {
+        marshal_VkSpecializationMapEntry(
+            vkStream, rootType, (const VkSpecializationMapEntry*)(forMarshaling->pMapEntries + i));
     }
     uint64_t cgen_var_0 = (uint64_t)forMarshaling->dataSize;
     vkStream->putBe64(cgen_var_0);
@@ -2566,11 +2532,9 @@ void unmarshal_VkSpecializationInfo(VulkanStream* vkStream, VkStructureType root
     vkStream->read((uint32_t*)&forUnmarshaling->mapEntryCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pMapEntries,
                     forUnmarshaling->mapEntryCount * sizeof(const VkSpecializationMapEntry));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->mapEntryCount; ++i) {
-            unmarshal_VkSpecializationMapEntry(
-                vkStream, rootType, (VkSpecializationMapEntry*)(forUnmarshaling->pMapEntries + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->mapEntryCount; ++i) {
+        unmarshal_VkSpecializationMapEntry(
+            vkStream, rootType, (VkSpecializationMapEntry*)(forUnmarshaling->pMapEntries + i));
     }
     forUnmarshaling->dataSize = (size_t)vkStream->getBe64();
     vkStream->alloc((void**)&forUnmarshaling->pData,
@@ -2727,12 +2691,10 @@ void marshal_VkPipelineLayoutCreateInfo(VulkanStream* vkStream, VkStructureType 
         vkStream->write((uint64_t*)cgen_var_0, forMarshaling->setLayoutCount * 8);
     }
     vkStream->write((uint32_t*)&forMarshaling->pushConstantRangeCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->pushConstantRangeCount; ++i) {
-            marshal_VkPushConstantRange(
-                vkStream, rootType,
-                (const VkPushConstantRange*)(forMarshaling->pPushConstantRanges + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->pushConstantRangeCount; ++i) {
+        marshal_VkPushConstantRange(
+            vkStream, rootType,
+            (const VkPushConstantRange*)(forMarshaling->pPushConstantRanges + i));
     }
 }
 
@@ -2771,12 +2733,9 @@ void unmarshal_VkPipelineLayoutCreateInfo(VulkanStream* vkStream, VkStructureTyp
     vkStream->read((uint32_t*)&forUnmarshaling->pushConstantRangeCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pPushConstantRanges,
                     forUnmarshaling->pushConstantRangeCount * sizeof(const VkPushConstantRange));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->pushConstantRangeCount; ++i) {
-            unmarshal_VkPushConstantRange(
-                vkStream, rootType,
-                (VkPushConstantRange*)(forUnmarshaling->pPushConstantRanges + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->pushConstantRangeCount; ++i) {
+        unmarshal_VkPushConstantRange(
+            vkStream, rootType, (VkPushConstantRange*)(forUnmarshaling->pPushConstantRanges + i));
     }
 }
 
@@ -2977,11 +2936,9 @@ void marshal_VkDescriptorPoolCreateInfo(VulkanStream* vkStream, VkStructureType 
                     sizeof(VkDescriptorPoolCreateFlags));
     vkStream->write((uint32_t*)&forMarshaling->maxSets, sizeof(uint32_t));
     vkStream->write((uint32_t*)&forMarshaling->poolSizeCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->poolSizeCount; ++i) {
-            marshal_VkDescriptorPoolSize(
-                vkStream, rootType, (const VkDescriptorPoolSize*)(forMarshaling->pPoolSizes + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->poolSizeCount; ++i) {
+        marshal_VkDescriptorPoolSize(vkStream, rootType,
+                                     (const VkDescriptorPoolSize*)(forMarshaling->pPoolSizes + i));
     }
 }
 
@@ -3010,11 +2967,9 @@ void unmarshal_VkDescriptorPoolCreateInfo(VulkanStream* vkStream, VkStructureTyp
     vkStream->read((uint32_t*)&forUnmarshaling->poolSizeCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pPoolSizes,
                     forUnmarshaling->poolSizeCount * sizeof(const VkDescriptorPoolSize));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->poolSizeCount; ++i) {
-            unmarshal_VkDescriptorPoolSize(
-                vkStream, rootType, (VkDescriptorPoolSize*)(forUnmarshaling->pPoolSizes + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->poolSizeCount; ++i) {
+        unmarshal_VkDescriptorPoolSize(vkStream, rootType,
+                                       (VkDescriptorPoolSize*)(forUnmarshaling->pPoolSizes + i));
     }
 }
 
@@ -3127,12 +3082,10 @@ void marshal_VkDescriptorSetLayoutCreateInfo(VulkanStream* vkStream, VkStructure
     vkStream->write((VkDescriptorSetLayoutCreateFlags*)&forMarshaling->flags,
                     sizeof(VkDescriptorSetLayoutCreateFlags));
     vkStream->write((uint32_t*)&forMarshaling->bindingCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->bindingCount; ++i) {
-            marshal_VkDescriptorSetLayoutBinding(
-                vkStream, rootType,
-                (const VkDescriptorSetLayoutBinding*)(forMarshaling->pBindings + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->bindingCount; ++i) {
+        marshal_VkDescriptorSetLayoutBinding(
+            vkStream, rootType,
+            (const VkDescriptorSetLayoutBinding*)(forMarshaling->pBindings + i));
     }
 }
 
@@ -3160,12 +3113,9 @@ void unmarshal_VkDescriptorSetLayoutCreateInfo(VulkanStream* vkStream, VkStructu
     vkStream->read((uint32_t*)&forUnmarshaling->bindingCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pBindings,
                     forUnmarshaling->bindingCount * sizeof(const VkDescriptorSetLayoutBinding));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->bindingCount; ++i) {
-            unmarshal_VkDescriptorSetLayoutBinding(
-                vkStream, rootType,
-                (VkDescriptorSetLayoutBinding*)(forUnmarshaling->pBindings + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->bindingCount; ++i) {
+        unmarshal_VkDescriptorSetLayoutBinding(
+            vkStream, rootType, (VkDescriptorSetLayoutBinding*)(forUnmarshaling->pBindings + i));
     }
 }
 
@@ -3193,12 +3143,10 @@ void marshal_VkWriteDescriptorSet(VulkanStream* vkStream, VkStructureType rootTy
               (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE == forMarshaling->descriptorType) ||
               (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE == forMarshaling->descriptorType) ||
               (VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT == forMarshaling->descriptorType)))) {
-            if (forMarshaling) {
-                for (uint32_t i = 0; i < (uint32_t)forMarshaling->descriptorCount; ++i) {
-                    marshal_VkDescriptorImageInfo(
-                        vkStream, rootType,
-                        (const VkDescriptorImageInfo*)(forMarshaling->pImageInfo + i));
-                }
+            for (uint32_t i = 0; i < (uint32_t)forMarshaling->descriptorCount; ++i) {
+                marshal_VkDescriptorImageInfo(
+                    vkStream, rootType,
+                    (const VkDescriptorImageInfo*)(forMarshaling->pImageInfo + i));
             }
         }
     }
@@ -3210,12 +3158,10 @@ void marshal_VkWriteDescriptorSet(VulkanStream* vkStream, VkStructureType rootTy
               (VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC == forMarshaling->descriptorType) ||
               (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER == forMarshaling->descriptorType) ||
               (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC == forMarshaling->descriptorType)))) {
-            if (forMarshaling) {
-                for (uint32_t i = 0; i < (uint32_t)forMarshaling->descriptorCount; ++i) {
-                    marshal_VkDescriptorBufferInfo(
-                        vkStream, rootType,
-                        (const VkDescriptorBufferInfo*)(forMarshaling->pBufferInfo + i));
-                }
+            for (uint32_t i = 0; i < (uint32_t)forMarshaling->descriptorCount; ++i) {
+                marshal_VkDescriptorBufferInfo(
+                    vkStream, rootType,
+                    (const VkDescriptorBufferInfo*)(forMarshaling->pBufferInfo + i));
             }
         }
     }
@@ -3273,12 +3219,9 @@ void unmarshal_VkWriteDescriptorSet(VulkanStream* vkStream, VkStructureType root
               (VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT == forUnmarshaling->descriptorType)))) {
             vkStream->alloc((void**)&forUnmarshaling->pImageInfo,
                             forUnmarshaling->descriptorCount * sizeof(const VkDescriptorImageInfo));
-            if (forUnmarshaling) {
-                for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->descriptorCount; ++i) {
-                    unmarshal_VkDescriptorImageInfo(
-                        vkStream, rootType,
-                        (VkDescriptorImageInfo*)(forUnmarshaling->pImageInfo + i));
-                }
+            for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->descriptorCount; ++i) {
+                unmarshal_VkDescriptorImageInfo(
+                    vkStream, rootType, (VkDescriptorImageInfo*)(forUnmarshaling->pImageInfo + i));
             }
         } else {
             forUnmarshaling->pImageInfo = 0;
@@ -3294,12 +3237,10 @@ void unmarshal_VkWriteDescriptorSet(VulkanStream* vkStream, VkStructureType root
             vkStream->alloc(
                 (void**)&forUnmarshaling->pBufferInfo,
                 forUnmarshaling->descriptorCount * sizeof(const VkDescriptorBufferInfo));
-            if (forUnmarshaling) {
-                for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->descriptorCount; ++i) {
-                    unmarshal_VkDescriptorBufferInfo(
-                        vkStream, rootType,
-                        (VkDescriptorBufferInfo*)(forUnmarshaling->pBufferInfo + i));
-                }
+            for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->descriptorCount; ++i) {
+                unmarshal_VkDescriptorBufferInfo(
+                    vkStream, rootType,
+                    (VkDescriptorBufferInfo*)(forUnmarshaling->pBufferInfo + i));
             }
         } else {
             forUnmarshaling->pBufferInfo = 0;
@@ -3503,12 +3444,10 @@ void marshal_VkPipelineColorBlendStateCreateInfo(
     vkStream->write((VkBool32*)&forMarshaling->logicOpEnable, sizeof(VkBool32));
     vkStream->write((VkLogicOp*)&forMarshaling->logicOp, sizeof(VkLogicOp));
     vkStream->write((uint32_t*)&forMarshaling->attachmentCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->attachmentCount; ++i) {
-            marshal_VkPipelineColorBlendAttachmentState(
-                vkStream, rootType,
-                (const VkPipelineColorBlendAttachmentState*)(forMarshaling->pAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->attachmentCount; ++i) {
+        marshal_VkPipelineColorBlendAttachmentState(
+            vkStream, rootType,
+            (const VkPipelineColorBlendAttachmentState*)(forMarshaling->pAttachments + i));
     }
     vkStream->write((float*)forMarshaling->blendConstants, 4 * sizeof(float));
 }
@@ -3541,12 +3480,10 @@ void unmarshal_VkPipelineColorBlendStateCreateInfo(
     vkStream->alloc(
         (void**)&forUnmarshaling->pAttachments,
         forUnmarshaling->attachmentCount * sizeof(const VkPipelineColorBlendAttachmentState));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->attachmentCount; ++i) {
-            unmarshal_VkPipelineColorBlendAttachmentState(
-                vkStream, rootType,
-                (VkPipelineColorBlendAttachmentState*)(forUnmarshaling->pAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->attachmentCount; ++i) {
+        unmarshal_VkPipelineColorBlendAttachmentState(
+            vkStream, rootType,
+            (VkPipelineColorBlendAttachmentState*)(forUnmarshaling->pAttachments + i));
     }
     vkStream->read((float*)forUnmarshaling->blendConstants, 4 * sizeof(float));
 }
@@ -3857,23 +3794,18 @@ void marshal_VkPipelineVertexInputStateCreateInfo(
     vkStream->write((VkPipelineVertexInputStateCreateFlags*)&forMarshaling->flags,
                     sizeof(VkPipelineVertexInputStateCreateFlags));
     vkStream->write((uint32_t*)&forMarshaling->vertexBindingDescriptionCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->vertexBindingDescriptionCount; ++i) {
-            marshal_VkVertexInputBindingDescription(
-                vkStream, rootType,
-                (const VkVertexInputBindingDescription*)(forMarshaling->pVertexBindingDescriptions +
-                                                         i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->vertexBindingDescriptionCount; ++i) {
+        marshal_VkVertexInputBindingDescription(
+            vkStream, rootType,
+            (const VkVertexInputBindingDescription*)(forMarshaling->pVertexBindingDescriptions +
+                                                     i));
     }
     vkStream->write((uint32_t*)&forMarshaling->vertexAttributeDescriptionCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->vertexAttributeDescriptionCount; ++i) {
-            marshal_VkVertexInputAttributeDescription(
-                vkStream, rootType,
-                (const VkVertexInputAttributeDescription*)(forMarshaling
-                                                               ->pVertexAttributeDescriptions +
-                                                           i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->vertexAttributeDescriptionCount; ++i) {
+        marshal_VkVertexInputAttributeDescription(
+            vkStream, rootType,
+            (const VkVertexInputAttributeDescription*)(forMarshaling->pVertexAttributeDescriptions +
+                                                       i));
     }
 }
 
@@ -3903,25 +3835,20 @@ void unmarshal_VkPipelineVertexInputStateCreateInfo(
     vkStream->alloc((void**)&forUnmarshaling->pVertexBindingDescriptions,
                     forUnmarshaling->vertexBindingDescriptionCount *
                         sizeof(const VkVertexInputBindingDescription));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->vertexBindingDescriptionCount; ++i) {
-            unmarshal_VkVertexInputBindingDescription(
-                vkStream, rootType,
-                (VkVertexInputBindingDescription*)(forUnmarshaling->pVertexBindingDescriptions +
-                                                   i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->vertexBindingDescriptionCount; ++i) {
+        unmarshal_VkVertexInputBindingDescription(
+            vkStream, rootType,
+            (VkVertexInputBindingDescription*)(forUnmarshaling->pVertexBindingDescriptions + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->vertexAttributeDescriptionCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pVertexAttributeDescriptions,
                     forUnmarshaling->vertexAttributeDescriptionCount *
                         sizeof(const VkVertexInputAttributeDescription));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->vertexAttributeDescriptionCount; ++i) {
-            unmarshal_VkVertexInputAttributeDescription(
-                vkStream, rootType,
-                (VkVertexInputAttributeDescription*)(forUnmarshaling->pVertexAttributeDescriptions +
-                                                     i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->vertexAttributeDescriptionCount; ++i) {
+        unmarshal_VkVertexInputAttributeDescription(
+            vkStream, rootType,
+            (VkVertexInputAttributeDescription*)(forUnmarshaling->pVertexAttributeDescriptions +
+                                                 i));
     }
 }
 
@@ -3939,22 +3866,17 @@ void marshal_VkPipelineViewportStateCreateInfo(
     uint64_t cgen_var_0 = (uint64_t)(uintptr_t)forMarshaling->pViewports;
     vkStream->putBe64(cgen_var_0);
     if (forMarshaling->pViewports) {
-        if (forMarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forMarshaling->viewportCount; ++i) {
-                marshal_VkViewport(vkStream, rootType,
-                                   (const VkViewport*)(forMarshaling->pViewports + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forMarshaling->viewportCount; ++i) {
+            marshal_VkViewport(vkStream, rootType,
+                               (const VkViewport*)(forMarshaling->pViewports + i));
         }
     }
     vkStream->write((uint32_t*)&forMarshaling->scissorCount, sizeof(uint32_t));
     uint64_t cgen_var_1 = (uint64_t)(uintptr_t)forMarshaling->pScissors;
     vkStream->putBe64(cgen_var_1);
     if (forMarshaling->pScissors) {
-        if (forMarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forMarshaling->scissorCount; ++i) {
-                marshal_VkRect2D(vkStream, rootType,
-                                 (const VkRect2D*)(forMarshaling->pScissors + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forMarshaling->scissorCount; ++i) {
+            marshal_VkRect2D(vkStream, rootType, (const VkRect2D*)(forMarshaling->pScissors + i));
         }
     }
 }
@@ -3986,11 +3908,9 @@ void unmarshal_VkPipelineViewportStateCreateInfo(
     if (forUnmarshaling->pViewports) {
         vkStream->alloc((void**)&forUnmarshaling->pViewports,
                         forUnmarshaling->viewportCount * sizeof(const VkViewport));
-        if (forUnmarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->viewportCount; ++i) {
-                unmarshal_VkViewport(vkStream, rootType,
-                                     (VkViewport*)(forUnmarshaling->pViewports + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->viewportCount; ++i) {
+            unmarshal_VkViewport(vkStream, rootType,
+                                 (VkViewport*)(forUnmarshaling->pViewports + i));
         }
     }
     vkStream->read((uint32_t*)&forUnmarshaling->scissorCount, sizeof(uint32_t));
@@ -3998,10 +3918,8 @@ void unmarshal_VkPipelineViewportStateCreateInfo(
     if (forUnmarshaling->pScissors) {
         vkStream->alloc((void**)&forUnmarshaling->pScissors,
                         forUnmarshaling->scissorCount * sizeof(const VkRect2D));
-        if (forUnmarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->scissorCount; ++i) {
-                unmarshal_VkRect2D(vkStream, rootType, (VkRect2D*)(forUnmarshaling->pScissors + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->scissorCount; ++i) {
+            unmarshal_VkRect2D(vkStream, rootType, (VkRect2D*)(forUnmarshaling->pScissors + i));
         }
     }
 }
@@ -4042,12 +3960,10 @@ void marshal_VkGraphicsPipelineCreateInfo(VulkanStream* vkStream, VkStructureTyp
     marshal_extension_struct(vkStream, rootType, forMarshaling->pNext);
     vkStream->write((VkPipelineCreateFlags*)&forMarshaling->flags, sizeof(VkPipelineCreateFlags));
     vkStream->write((uint32_t*)&forMarshaling->stageCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->stageCount; ++i) {
-            marshal_VkPipelineShaderStageCreateInfo(
-                vkStream, rootType,
-                (const VkPipelineShaderStageCreateInfo*)(forMarshaling->pStages + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->stageCount; ++i) {
+        marshal_VkPipelineShaderStageCreateInfo(
+            vkStream, rootType,
+            (const VkPipelineShaderStageCreateInfo*)(forMarshaling->pStages + i));
     }
     if (vkStream->getFeatureBits() & VULKAN_STREAM_FEATURE_IGNORED_HANDLES_BIT) {
         uint64_t cgen_var_0 = (uint64_t)(uintptr_t)forMarshaling->pVertexInputState;
@@ -4178,12 +4094,9 @@ void unmarshal_VkGraphicsPipelineCreateInfo(VulkanStream* vkStream, VkStructureT
     vkStream->read((uint32_t*)&forUnmarshaling->stageCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pStages,
                     forUnmarshaling->stageCount * sizeof(const VkPipelineShaderStageCreateInfo));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->stageCount; ++i) {
-            unmarshal_VkPipelineShaderStageCreateInfo(
-                vkStream, rootType,
-                (VkPipelineShaderStageCreateInfo*)(forUnmarshaling->pStages + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->stageCount; ++i) {
+        unmarshal_VkPipelineShaderStageCreateInfo(
+            vkStream, rootType, (VkPipelineShaderStageCreateInfo*)(forUnmarshaling->pStages + i));
     }
     if (vkStream->getFeatureBits() & VULKAN_STREAM_FEATURE_IGNORED_HANDLES_BIT) {
         forUnmarshaling->pVertexInputState =
@@ -4470,30 +4383,24 @@ void marshal_VkSubpassDescription(VulkanStream* vkStream, VkStructureType rootTy
     vkStream->write((VkPipelineBindPoint*)&forMarshaling->pipelineBindPoint,
                     sizeof(VkPipelineBindPoint));
     vkStream->write((uint32_t*)&forMarshaling->inputAttachmentCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->inputAttachmentCount; ++i) {
-            marshal_VkAttachmentReference(
-                vkStream, rootType,
-                (const VkAttachmentReference*)(forMarshaling->pInputAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->inputAttachmentCount; ++i) {
+        marshal_VkAttachmentReference(
+            vkStream, rootType,
+            (const VkAttachmentReference*)(forMarshaling->pInputAttachments + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->colorAttachmentCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->colorAttachmentCount; ++i) {
-            marshal_VkAttachmentReference(
-                vkStream, rootType,
-                (const VkAttachmentReference*)(forMarshaling->pColorAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->colorAttachmentCount; ++i) {
+        marshal_VkAttachmentReference(
+            vkStream, rootType,
+            (const VkAttachmentReference*)(forMarshaling->pColorAttachments + i));
     }
     uint64_t cgen_var_0 = (uint64_t)(uintptr_t)forMarshaling->pResolveAttachments;
     vkStream->putBe64(cgen_var_0);
     if (forMarshaling->pResolveAttachments) {
-        if (forMarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forMarshaling->colorAttachmentCount; ++i) {
-                marshal_VkAttachmentReference(
-                    vkStream, rootType,
-                    (const VkAttachmentReference*)(forMarshaling->pResolveAttachments + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forMarshaling->colorAttachmentCount; ++i) {
+            marshal_VkAttachmentReference(
+                vkStream, rootType,
+                (const VkAttachmentReference*)(forMarshaling->pResolveAttachments + i));
         }
     }
     uint64_t cgen_var_1 = (uint64_t)(uintptr_t)forMarshaling->pDepthStencilAttachment;
@@ -4517,22 +4424,16 @@ void unmarshal_VkSubpassDescription(VulkanStream* vkStream, VkStructureType root
     vkStream->read((uint32_t*)&forUnmarshaling->inputAttachmentCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pInputAttachments,
                     forUnmarshaling->inputAttachmentCount * sizeof(const VkAttachmentReference));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->inputAttachmentCount; ++i) {
-            unmarshal_VkAttachmentReference(
-                vkStream, rootType,
-                (VkAttachmentReference*)(forUnmarshaling->pInputAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->inputAttachmentCount; ++i) {
+        unmarshal_VkAttachmentReference(
+            vkStream, rootType, (VkAttachmentReference*)(forUnmarshaling->pInputAttachments + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->colorAttachmentCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pColorAttachments,
                     forUnmarshaling->colorAttachmentCount * sizeof(const VkAttachmentReference));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->colorAttachmentCount; ++i) {
-            unmarshal_VkAttachmentReference(
-                vkStream, rootType,
-                (VkAttachmentReference*)(forUnmarshaling->pColorAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->colorAttachmentCount; ++i) {
+        unmarshal_VkAttachmentReference(
+            vkStream, rootType, (VkAttachmentReference*)(forUnmarshaling->pColorAttachments + i));
     }
     forUnmarshaling->pResolveAttachments =
         (const VkAttachmentReference*)(uintptr_t)vkStream->getBe64();
@@ -4540,12 +4441,10 @@ void unmarshal_VkSubpassDescription(VulkanStream* vkStream, VkStructureType root
         vkStream->alloc(
             (void**)&forUnmarshaling->pResolveAttachments,
             forUnmarshaling->colorAttachmentCount * sizeof(const VkAttachmentReference));
-        if (forUnmarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->colorAttachmentCount; ++i) {
-                unmarshal_VkAttachmentReference(
-                    vkStream, rootType,
-                    (VkAttachmentReference*)(forUnmarshaling->pResolveAttachments + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->colorAttachmentCount; ++i) {
+            unmarshal_VkAttachmentReference(
+                vkStream, rootType,
+                (VkAttachmentReference*)(forUnmarshaling->pResolveAttachments + i));
         }
     }
     forUnmarshaling->pDepthStencilAttachment =
@@ -4573,26 +4472,19 @@ void marshal_VkRenderPassCreateInfo(VulkanStream* vkStream, VkStructureType root
     vkStream->write((VkRenderPassCreateFlags*)&forMarshaling->flags,
                     sizeof(VkRenderPassCreateFlags));
     vkStream->write((uint32_t*)&forMarshaling->attachmentCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->attachmentCount; ++i) {
-            marshal_VkAttachmentDescription(
-                vkStream, rootType,
-                (const VkAttachmentDescription*)(forMarshaling->pAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->attachmentCount; ++i) {
+        marshal_VkAttachmentDescription(
+            vkStream, rootType, (const VkAttachmentDescription*)(forMarshaling->pAttachments + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->subpassCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->subpassCount; ++i) {
-            marshal_VkSubpassDescription(
-                vkStream, rootType, (const VkSubpassDescription*)(forMarshaling->pSubpasses + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->subpassCount; ++i) {
+        marshal_VkSubpassDescription(vkStream, rootType,
+                                     (const VkSubpassDescription*)(forMarshaling->pSubpasses + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->dependencyCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->dependencyCount; ++i) {
-            marshal_VkSubpassDependency(
-                vkStream, rootType, (const VkSubpassDependency*)(forMarshaling->pDependencies + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->dependencyCount; ++i) {
+        marshal_VkSubpassDependency(vkStream, rootType,
+                                    (const VkSubpassDependency*)(forMarshaling->pDependencies + i));
     }
 }
 
@@ -4620,29 +4512,23 @@ void unmarshal_VkRenderPassCreateInfo(VulkanStream* vkStream, VkStructureType ro
     vkStream->read((uint32_t*)&forUnmarshaling->attachmentCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pAttachments,
                     forUnmarshaling->attachmentCount * sizeof(const VkAttachmentDescription));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->attachmentCount; ++i) {
-            unmarshal_VkAttachmentDescription(
-                vkStream, rootType, (VkAttachmentDescription*)(forUnmarshaling->pAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->attachmentCount; ++i) {
+        unmarshal_VkAttachmentDescription(
+            vkStream, rootType, (VkAttachmentDescription*)(forUnmarshaling->pAttachments + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->subpassCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pSubpasses,
                     forUnmarshaling->subpassCount * sizeof(const VkSubpassDescription));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->subpassCount; ++i) {
-            unmarshal_VkSubpassDescription(
-                vkStream, rootType, (VkSubpassDescription*)(forUnmarshaling->pSubpasses + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->subpassCount; ++i) {
+        unmarshal_VkSubpassDescription(vkStream, rootType,
+                                       (VkSubpassDescription*)(forUnmarshaling->pSubpasses + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->dependencyCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pDependencies,
                     forUnmarshaling->dependencyCount * sizeof(const VkSubpassDependency));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->dependencyCount; ++i) {
-            unmarshal_VkSubpassDependency(
-                vkStream, rootType, (VkSubpassDependency*)(forUnmarshaling->pDependencies + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->dependencyCount; ++i) {
+        unmarshal_VkSubpassDependency(vkStream, rootType,
+                                      (VkSubpassDependency*)(forUnmarshaling->pDependencies + i));
     }
 }
 
@@ -4768,11 +4654,9 @@ void marshal_VkRenderPassBeginInfo(VulkanStream* vkStream, VkStructureType rootT
     uint64_t cgen_var_2 = (uint64_t)(uintptr_t)forMarshaling->pClearValues;
     vkStream->putBe64(cgen_var_2);
     if (forMarshaling->pClearValues) {
-        if (forMarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forMarshaling->clearValueCount; ++i) {
-                marshal_VkClearValue(vkStream, rootType,
-                                     (const VkClearValue*)(forMarshaling->pClearValues + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forMarshaling->clearValueCount; ++i) {
+            marshal_VkClearValue(vkStream, rootType,
+                                 (const VkClearValue*)(forMarshaling->pClearValues + i));
         }
     }
 }
@@ -4810,11 +4694,9 @@ void unmarshal_VkRenderPassBeginInfo(VulkanStream* vkStream, VkStructureType roo
     if (forUnmarshaling->pClearValues) {
         vkStream->alloc((void**)&forUnmarshaling->pClearValues,
                         forUnmarshaling->clearValueCount * sizeof(const VkClearValue));
-        if (forUnmarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->clearValueCount; ++i) {
-                unmarshal_VkClearValue(vkStream, rootType,
-                                       (VkClearValue*)(forUnmarshaling->pClearValues + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->clearValueCount; ++i) {
+            unmarshal_VkClearValue(vkStream, rootType,
+                                   (VkClearValue*)(forUnmarshaling->pClearValues + i));
         }
     }
 }
@@ -5201,11 +5083,9 @@ void marshal_VkBindImageMemoryDeviceGroupInfo(
     vkStream->write((const uint32_t*)forMarshaling->pDeviceIndices,
                     forMarshaling->deviceIndexCount * sizeof(const uint32_t));
     vkStream->write((uint32_t*)&forMarshaling->splitInstanceBindRegionCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->splitInstanceBindRegionCount; ++i) {
-            marshal_VkRect2D(vkStream, rootType,
-                             (const VkRect2D*)(forMarshaling->pSplitInstanceBindRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->splitInstanceBindRegionCount; ++i) {
+        marshal_VkRect2D(vkStream, rootType,
+                         (const VkRect2D*)(forMarshaling->pSplitInstanceBindRegions + i));
     }
 }
 
@@ -5236,11 +5116,9 @@ void unmarshal_VkBindImageMemoryDeviceGroupInfo(VulkanStream* vkStream, VkStruct
     vkStream->read((uint32_t*)&forUnmarshaling->splitInstanceBindRegionCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pSplitInstanceBindRegions,
                     forUnmarshaling->splitInstanceBindRegionCount * sizeof(const VkRect2D));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->splitInstanceBindRegionCount; ++i) {
-            unmarshal_VkRect2D(vkStream, rootType,
-                               (VkRect2D*)(forUnmarshaling->pSplitInstanceBindRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->splitInstanceBindRegionCount; ++i) {
+        unmarshal_VkRect2D(vkStream, rootType,
+                           (VkRect2D*)(forUnmarshaling->pSplitInstanceBindRegions + i));
     }
 }
 
@@ -6778,13 +6656,10 @@ void marshal_VkDescriptorUpdateTemplateCreateInfo(
     vkStream->write((VkDescriptorUpdateTemplateCreateFlags*)&forMarshaling->flags,
                     sizeof(VkDescriptorUpdateTemplateCreateFlags));
     vkStream->write((uint32_t*)&forMarshaling->descriptorUpdateEntryCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->descriptorUpdateEntryCount; ++i) {
-            marshal_VkDescriptorUpdateTemplateEntry(
-                vkStream, rootType,
-                (const VkDescriptorUpdateTemplateEntry*)(forMarshaling->pDescriptorUpdateEntries +
-                                                         i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->descriptorUpdateEntryCount; ++i) {
+        marshal_VkDescriptorUpdateTemplateEntry(
+            vkStream, rootType,
+            (const VkDescriptorUpdateTemplateEntry*)(forMarshaling->pDescriptorUpdateEntries + i));
     }
     vkStream->write((VkDescriptorUpdateTemplateType*)&forMarshaling->templateType,
                     sizeof(VkDescriptorUpdateTemplateType));
@@ -6827,12 +6702,10 @@ void unmarshal_VkDescriptorUpdateTemplateCreateInfo(
     vkStream->alloc((void**)&forUnmarshaling->pDescriptorUpdateEntries,
                     forUnmarshaling->descriptorUpdateEntryCount *
                         sizeof(const VkDescriptorUpdateTemplateEntry));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->descriptorUpdateEntryCount; ++i) {
-            unmarshal_VkDescriptorUpdateTemplateEntry(
-                vkStream, rootType,
-                (VkDescriptorUpdateTemplateEntry*)(forUnmarshaling->pDescriptorUpdateEntries + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->descriptorUpdateEntryCount; ++i) {
+        unmarshal_VkDescriptorUpdateTemplateEntry(
+            vkStream, rootType,
+            (VkDescriptorUpdateTemplateEntry*)(forUnmarshaling->pDescriptorUpdateEntries + i));
     }
     vkStream->read((VkDescriptorUpdateTemplateType*)&forUnmarshaling->templateType,
                    sizeof(VkDescriptorUpdateTemplateType));
@@ -7089,11 +6962,9 @@ void marshal_VkDeviceGroupRenderPassBeginInfo(
     marshal_extension_struct(vkStream, rootType, forMarshaling->pNext);
     vkStream->write((uint32_t*)&forMarshaling->deviceMask, sizeof(uint32_t));
     vkStream->write((uint32_t*)&forMarshaling->deviceRenderAreaCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->deviceRenderAreaCount; ++i) {
-            marshal_VkRect2D(vkStream, rootType,
-                             (const VkRect2D*)(forMarshaling->pDeviceRenderAreas + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->deviceRenderAreaCount; ++i) {
+        marshal_VkRect2D(vkStream, rootType,
+                         (const VkRect2D*)(forMarshaling->pDeviceRenderAreas + i));
     }
 }
 
@@ -7120,11 +6991,9 @@ void unmarshal_VkDeviceGroupRenderPassBeginInfo(VulkanStream* vkStream, VkStruct
     vkStream->read((uint32_t*)&forUnmarshaling->deviceRenderAreaCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pDeviceRenderAreas,
                     forUnmarshaling->deviceRenderAreaCount * sizeof(const VkRect2D));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->deviceRenderAreaCount; ++i) {
-            unmarshal_VkRect2D(vkStream, rootType,
-                               (VkRect2D*)(forUnmarshaling->pDeviceRenderAreas + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->deviceRenderAreaCount; ++i) {
+        unmarshal_VkRect2D(vkStream, rootType,
+                           (VkRect2D*)(forUnmarshaling->pDeviceRenderAreas + i));
     }
 }
 
@@ -7190,12 +7059,10 @@ void marshal_VkRenderPassInputAttachmentAspectCreateInfo(
     }
     marshal_extension_struct(vkStream, rootType, forMarshaling->pNext);
     vkStream->write((uint32_t*)&forMarshaling->aspectReferenceCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->aspectReferenceCount; ++i) {
-            marshal_VkInputAttachmentAspectReference(
-                vkStream, rootType,
-                (const VkInputAttachmentAspectReference*)(forMarshaling->pAspectReferences + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->aspectReferenceCount; ++i) {
+        marshal_VkInputAttachmentAspectReference(
+            vkStream, rootType,
+            (const VkInputAttachmentAspectReference*)(forMarshaling->pAspectReferences + i));
     }
 }
 
@@ -7223,12 +7090,10 @@ void unmarshal_VkRenderPassInputAttachmentAspectCreateInfo(
     vkStream->alloc(
         (void**)&forUnmarshaling->pAspectReferences,
         forUnmarshaling->aspectReferenceCount * sizeof(const VkInputAttachmentAspectReference));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->aspectReferenceCount; ++i) {
-            unmarshal_VkInputAttachmentAspectReference(
-                vkStream, rootType,
-                (VkInputAttachmentAspectReference*)(forUnmarshaling->pAspectReferences + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->aspectReferenceCount; ++i) {
+        unmarshal_VkInputAttachmentAspectReference(
+            vkStream, rootType,
+            (VkInputAttachmentAspectReference*)(forUnmarshaling->pAspectReferences + i));
     }
 }
 
@@ -9366,30 +9231,24 @@ void marshal_VkSubpassDescription2(VulkanStream* vkStream, VkStructureType rootT
                     sizeof(VkPipelineBindPoint));
     vkStream->write((uint32_t*)&forMarshaling->viewMask, sizeof(uint32_t));
     vkStream->write((uint32_t*)&forMarshaling->inputAttachmentCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->inputAttachmentCount; ++i) {
-            marshal_VkAttachmentReference2(
-                vkStream, rootType,
-                (const VkAttachmentReference2*)(forMarshaling->pInputAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->inputAttachmentCount; ++i) {
+        marshal_VkAttachmentReference2(
+            vkStream, rootType,
+            (const VkAttachmentReference2*)(forMarshaling->pInputAttachments + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->colorAttachmentCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->colorAttachmentCount; ++i) {
-            marshal_VkAttachmentReference2(
-                vkStream, rootType,
-                (const VkAttachmentReference2*)(forMarshaling->pColorAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->colorAttachmentCount; ++i) {
+        marshal_VkAttachmentReference2(
+            vkStream, rootType,
+            (const VkAttachmentReference2*)(forMarshaling->pColorAttachments + i));
     }
     uint64_t cgen_var_0 = (uint64_t)(uintptr_t)forMarshaling->pResolveAttachments;
     vkStream->putBe64(cgen_var_0);
     if (forMarshaling->pResolveAttachments) {
-        if (forMarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forMarshaling->colorAttachmentCount; ++i) {
-                marshal_VkAttachmentReference2(
-                    vkStream, rootType,
-                    (const VkAttachmentReference2*)(forMarshaling->pResolveAttachments + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forMarshaling->colorAttachmentCount; ++i) {
+            marshal_VkAttachmentReference2(
+                vkStream, rootType,
+                (const VkAttachmentReference2*)(forMarshaling->pResolveAttachments + i));
         }
     }
     uint64_t cgen_var_1 = (uint64_t)(uintptr_t)forMarshaling->pDepthStencilAttachment;
@@ -9431,22 +9290,16 @@ void unmarshal_VkSubpassDescription2(VulkanStream* vkStream, VkStructureType roo
     vkStream->read((uint32_t*)&forUnmarshaling->inputAttachmentCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pInputAttachments,
                     forUnmarshaling->inputAttachmentCount * sizeof(const VkAttachmentReference2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->inputAttachmentCount; ++i) {
-            unmarshal_VkAttachmentReference2(
-                vkStream, rootType,
-                (VkAttachmentReference2*)(forUnmarshaling->pInputAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->inputAttachmentCount; ++i) {
+        unmarshal_VkAttachmentReference2(
+            vkStream, rootType, (VkAttachmentReference2*)(forUnmarshaling->pInputAttachments + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->colorAttachmentCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pColorAttachments,
                     forUnmarshaling->colorAttachmentCount * sizeof(const VkAttachmentReference2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->colorAttachmentCount; ++i) {
-            unmarshal_VkAttachmentReference2(
-                vkStream, rootType,
-                (VkAttachmentReference2*)(forUnmarshaling->pColorAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->colorAttachmentCount; ++i) {
+        unmarshal_VkAttachmentReference2(
+            vkStream, rootType, (VkAttachmentReference2*)(forUnmarshaling->pColorAttachments + i));
     }
     forUnmarshaling->pResolveAttachments =
         (const VkAttachmentReference2*)(uintptr_t)vkStream->getBe64();
@@ -9454,12 +9307,10 @@ void unmarshal_VkSubpassDescription2(VulkanStream* vkStream, VkStructureType roo
         vkStream->alloc(
             (void**)&forUnmarshaling->pResolveAttachments,
             forUnmarshaling->colorAttachmentCount * sizeof(const VkAttachmentReference2));
-        if (forUnmarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->colorAttachmentCount; ++i) {
-                unmarshal_VkAttachmentReference2(
-                    vkStream, rootType,
-                    (VkAttachmentReference2*)(forUnmarshaling->pResolveAttachments + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->colorAttachmentCount; ++i) {
+            unmarshal_VkAttachmentReference2(
+                vkStream, rootType,
+                (VkAttachmentReference2*)(forUnmarshaling->pResolveAttachments + i));
         }
     }
     forUnmarshaling->pDepthStencilAttachment =
@@ -9601,27 +9452,19 @@ void marshal_VkRenderPassCreateInfo2(VulkanStream* vkStream, VkStructureType roo
     vkStream->write((VkRenderPassCreateFlags*)&forMarshaling->flags,
                     sizeof(VkRenderPassCreateFlags));
     vkStream->write((uint32_t*)&forMarshaling->attachmentCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->attachmentCount; ++i) {
-            marshal_VkAttachmentDescription2(
-                vkStream, rootType,
-                (const VkAttachmentDescription2*)(forMarshaling->pAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->attachmentCount; ++i) {
+        marshal_VkAttachmentDescription2(
+            vkStream, rootType, (const VkAttachmentDescription2*)(forMarshaling->pAttachments + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->subpassCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->subpassCount; ++i) {
-            marshal_VkSubpassDescription2(
-                vkStream, rootType, (const VkSubpassDescription2*)(forMarshaling->pSubpasses + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->subpassCount; ++i) {
+        marshal_VkSubpassDescription2(
+            vkStream, rootType, (const VkSubpassDescription2*)(forMarshaling->pSubpasses + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->dependencyCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->dependencyCount; ++i) {
-            marshal_VkSubpassDependency2(
-                vkStream, rootType,
-                (const VkSubpassDependency2*)(forMarshaling->pDependencies + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->dependencyCount; ++i) {
+        marshal_VkSubpassDependency2(
+            vkStream, rootType, (const VkSubpassDependency2*)(forMarshaling->pDependencies + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->correlatedViewMaskCount, sizeof(uint32_t));
     vkStream->write((const uint32_t*)forMarshaling->pCorrelatedViewMasks,
@@ -9652,29 +9495,23 @@ void unmarshal_VkRenderPassCreateInfo2(VulkanStream* vkStream, VkStructureType r
     vkStream->read((uint32_t*)&forUnmarshaling->attachmentCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pAttachments,
                     forUnmarshaling->attachmentCount * sizeof(const VkAttachmentDescription2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->attachmentCount; ++i) {
-            unmarshal_VkAttachmentDescription2(
-                vkStream, rootType, (VkAttachmentDescription2*)(forUnmarshaling->pAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->attachmentCount; ++i) {
+        unmarshal_VkAttachmentDescription2(
+            vkStream, rootType, (VkAttachmentDescription2*)(forUnmarshaling->pAttachments + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->subpassCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pSubpasses,
                     forUnmarshaling->subpassCount * sizeof(const VkSubpassDescription2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->subpassCount; ++i) {
-            unmarshal_VkSubpassDescription2(
-                vkStream, rootType, (VkSubpassDescription2*)(forUnmarshaling->pSubpasses + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->subpassCount; ++i) {
+        unmarshal_VkSubpassDescription2(vkStream, rootType,
+                                        (VkSubpassDescription2*)(forUnmarshaling->pSubpasses + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->dependencyCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pDependencies,
                     forUnmarshaling->dependencyCount * sizeof(const VkSubpassDependency2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->dependencyCount; ++i) {
-            unmarshal_VkSubpassDependency2(
-                vkStream, rootType, (VkSubpassDependency2*)(forUnmarshaling->pDependencies + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->dependencyCount; ++i) {
+        unmarshal_VkSubpassDependency2(vkStream, rootType,
+                                       (VkSubpassDependency2*)(forUnmarshaling->pDependencies + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->correlatedViewMaskCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pCorrelatedViewMasks,
@@ -9956,13 +9793,10 @@ void marshal_VkFramebufferAttachmentsCreateInfo(
     }
     marshal_extension_struct(vkStream, rootType, forMarshaling->pNext);
     vkStream->write((uint32_t*)&forMarshaling->attachmentImageInfoCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->attachmentImageInfoCount; ++i) {
-            marshal_VkFramebufferAttachmentImageInfo(
-                vkStream, rootType,
-                (const VkFramebufferAttachmentImageInfo*)(forMarshaling->pAttachmentImageInfos +
-                                                          i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->attachmentImageInfoCount; ++i) {
+        marshal_VkFramebufferAttachmentImageInfo(
+            vkStream, rootType,
+            (const VkFramebufferAttachmentImageInfo*)(forMarshaling->pAttachmentImageInfos + i));
     }
 }
 
@@ -9990,12 +9824,10 @@ void unmarshal_VkFramebufferAttachmentsCreateInfo(
     vkStream->alloc(
         (void**)&forUnmarshaling->pAttachmentImageInfos,
         forUnmarshaling->attachmentImageInfoCount * sizeof(const VkFramebufferAttachmentImageInfo));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->attachmentImageInfoCount; ++i) {
-            unmarshal_VkFramebufferAttachmentImageInfo(
-                vkStream, rootType,
-                (VkFramebufferAttachmentImageInfo*)(forUnmarshaling->pAttachmentImageInfos + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->attachmentImageInfoCount; ++i) {
+        unmarshal_VkFramebufferAttachmentImageInfo(
+            vkStream, rootType,
+            (VkFramebufferAttachmentImageInfo*)(forUnmarshaling->pAttachmentImageInfos + i));
     }
 }
 
@@ -10715,27 +10547,21 @@ void marshal_VkDependencyInfo(VulkanStream* vkStream, VkStructureType rootType,
     marshal_extension_struct(vkStream, rootType, forMarshaling->pNext);
     vkStream->write((VkDependencyFlags*)&forMarshaling->dependencyFlags, sizeof(VkDependencyFlags));
     vkStream->write((uint32_t*)&forMarshaling->memoryBarrierCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->memoryBarrierCount; ++i) {
-            marshal_VkMemoryBarrier2(vkStream, rootType,
-                                     (const VkMemoryBarrier2*)(forMarshaling->pMemoryBarriers + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->memoryBarrierCount; ++i) {
+        marshal_VkMemoryBarrier2(vkStream, rootType,
+                                 (const VkMemoryBarrier2*)(forMarshaling->pMemoryBarriers + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->bufferMemoryBarrierCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->bufferMemoryBarrierCount; ++i) {
-            marshal_VkBufferMemoryBarrier2(
-                vkStream, rootType,
-                (const VkBufferMemoryBarrier2*)(forMarshaling->pBufferMemoryBarriers + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->bufferMemoryBarrierCount; ++i) {
+        marshal_VkBufferMemoryBarrier2(
+            vkStream, rootType,
+            (const VkBufferMemoryBarrier2*)(forMarshaling->pBufferMemoryBarriers + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->imageMemoryBarrierCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->imageMemoryBarrierCount; ++i) {
-            marshal_VkImageMemoryBarrier2(
-                vkStream, rootType,
-                (const VkImageMemoryBarrier2*)(forMarshaling->pImageMemoryBarriers + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->imageMemoryBarrierCount; ++i) {
+        marshal_VkImageMemoryBarrier2(
+            vkStream, rootType,
+            (const VkImageMemoryBarrier2*)(forMarshaling->pImageMemoryBarriers + i));
     }
 }
 
@@ -10763,32 +10589,26 @@ void unmarshal_VkDependencyInfo(VulkanStream* vkStream, VkStructureType rootType
     vkStream->read((uint32_t*)&forUnmarshaling->memoryBarrierCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pMemoryBarriers,
                     forUnmarshaling->memoryBarrierCount * sizeof(const VkMemoryBarrier2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->memoryBarrierCount; ++i) {
-            unmarshal_VkMemoryBarrier2(vkStream, rootType,
-                                       (VkMemoryBarrier2*)(forUnmarshaling->pMemoryBarriers + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->memoryBarrierCount; ++i) {
+        unmarshal_VkMemoryBarrier2(vkStream, rootType,
+                                   (VkMemoryBarrier2*)(forUnmarshaling->pMemoryBarriers + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->bufferMemoryBarrierCount, sizeof(uint32_t));
     vkStream->alloc(
         (void**)&forUnmarshaling->pBufferMemoryBarriers,
         forUnmarshaling->bufferMemoryBarrierCount * sizeof(const VkBufferMemoryBarrier2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->bufferMemoryBarrierCount; ++i) {
-            unmarshal_VkBufferMemoryBarrier2(
-                vkStream, rootType,
-                (VkBufferMemoryBarrier2*)(forUnmarshaling->pBufferMemoryBarriers + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->bufferMemoryBarrierCount; ++i) {
+        unmarshal_VkBufferMemoryBarrier2(
+            vkStream, rootType,
+            (VkBufferMemoryBarrier2*)(forUnmarshaling->pBufferMemoryBarriers + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->imageMemoryBarrierCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pImageMemoryBarriers,
                     forUnmarshaling->imageMemoryBarrierCount * sizeof(const VkImageMemoryBarrier2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->imageMemoryBarrierCount; ++i) {
-            unmarshal_VkImageMemoryBarrier2(
-                vkStream, rootType,
-                (VkImageMemoryBarrier2*)(forUnmarshaling->pImageMemoryBarriers + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->imageMemoryBarrierCount; ++i) {
+        unmarshal_VkImageMemoryBarrier2(
+            vkStream, rootType,
+            (VkImageMemoryBarrier2*)(forUnmarshaling->pImageMemoryBarriers + i));
     }
 }
 
@@ -10887,28 +10707,22 @@ void marshal_VkSubmitInfo2(VulkanStream* vkStream, VkStructureType rootType,
     marshal_extension_struct(vkStream, rootType, forMarshaling->pNext);
     vkStream->write((VkSubmitFlags*)&forMarshaling->flags, sizeof(VkSubmitFlags));
     vkStream->write((uint32_t*)&forMarshaling->waitSemaphoreInfoCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->waitSemaphoreInfoCount; ++i) {
-            marshal_VkSemaphoreSubmitInfo(
-                vkStream, rootType,
-                (const VkSemaphoreSubmitInfo*)(forMarshaling->pWaitSemaphoreInfos + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->waitSemaphoreInfoCount; ++i) {
+        marshal_VkSemaphoreSubmitInfo(
+            vkStream, rootType,
+            (const VkSemaphoreSubmitInfo*)(forMarshaling->pWaitSemaphoreInfos + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->commandBufferInfoCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->commandBufferInfoCount; ++i) {
-            marshal_VkCommandBufferSubmitInfo(
-                vkStream, rootType,
-                (const VkCommandBufferSubmitInfo*)(forMarshaling->pCommandBufferInfos + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->commandBufferInfoCount; ++i) {
+        marshal_VkCommandBufferSubmitInfo(
+            vkStream, rootType,
+            (const VkCommandBufferSubmitInfo*)(forMarshaling->pCommandBufferInfos + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->signalSemaphoreInfoCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->signalSemaphoreInfoCount; ++i) {
-            marshal_VkSemaphoreSubmitInfo(
-                vkStream, rootType,
-                (const VkSemaphoreSubmitInfo*)(forMarshaling->pSignalSemaphoreInfos + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->signalSemaphoreInfoCount; ++i) {
+        marshal_VkSemaphoreSubmitInfo(
+            vkStream, rootType,
+            (const VkSemaphoreSubmitInfo*)(forMarshaling->pSignalSemaphoreInfos + i));
     }
 }
 
@@ -10935,34 +10749,27 @@ void unmarshal_VkSubmitInfo2(VulkanStream* vkStream, VkStructureType rootType,
     vkStream->read((uint32_t*)&forUnmarshaling->waitSemaphoreInfoCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pWaitSemaphoreInfos,
                     forUnmarshaling->waitSemaphoreInfoCount * sizeof(const VkSemaphoreSubmitInfo));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->waitSemaphoreInfoCount; ++i) {
-            unmarshal_VkSemaphoreSubmitInfo(
-                vkStream, rootType,
-                (VkSemaphoreSubmitInfo*)(forUnmarshaling->pWaitSemaphoreInfos + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->waitSemaphoreInfoCount; ++i) {
+        unmarshal_VkSemaphoreSubmitInfo(
+            vkStream, rootType, (VkSemaphoreSubmitInfo*)(forUnmarshaling->pWaitSemaphoreInfos + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->commandBufferInfoCount, sizeof(uint32_t));
     vkStream->alloc(
         (void**)&forUnmarshaling->pCommandBufferInfos,
         forUnmarshaling->commandBufferInfoCount * sizeof(const VkCommandBufferSubmitInfo));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->commandBufferInfoCount; ++i) {
-            unmarshal_VkCommandBufferSubmitInfo(
-                vkStream, rootType,
-                (VkCommandBufferSubmitInfo*)(forUnmarshaling->pCommandBufferInfos + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->commandBufferInfoCount; ++i) {
+        unmarshal_VkCommandBufferSubmitInfo(
+            vkStream, rootType,
+            (VkCommandBufferSubmitInfo*)(forUnmarshaling->pCommandBufferInfos + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->signalSemaphoreInfoCount, sizeof(uint32_t));
     vkStream->alloc(
         (void**)&forUnmarshaling->pSignalSemaphoreInfos,
         forUnmarshaling->signalSemaphoreInfoCount * sizeof(const VkSemaphoreSubmitInfo));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->signalSemaphoreInfoCount; ++i) {
-            unmarshal_VkSemaphoreSubmitInfo(
-                vkStream, rootType,
-                (VkSemaphoreSubmitInfo*)(forUnmarshaling->pSignalSemaphoreInfos + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->signalSemaphoreInfoCount; ++i) {
+        unmarshal_VkSemaphoreSubmitInfo(
+            vkStream, rootType,
+            (VkSemaphoreSubmitInfo*)(forUnmarshaling->pSignalSemaphoreInfos + i));
     }
 }
 
@@ -11050,11 +10857,9 @@ void marshal_VkCopyBufferInfo2(VulkanStream* vkStream, VkStructureType rootType,
     vkStream->handleMapping()->mapHandles_VkBuffer_u64(&forMarshaling->dstBuffer, &cgen_var_1, 1);
     vkStream->write((uint64_t*)&cgen_var_1, 8);
     vkStream->write((uint32_t*)&forMarshaling->regionCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
-            marshal_VkBufferCopy2(vkStream, rootType,
-                                  (const VkBufferCopy2*)(forMarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
+        marshal_VkBufferCopy2(vkStream, rootType,
+                              (const VkBufferCopy2*)(forMarshaling->pRegions + i));
     }
 }
 
@@ -11088,11 +10893,9 @@ void unmarshal_VkCopyBufferInfo2(VulkanStream* vkStream, VkStructureType rootTyp
     vkStream->read((uint32_t*)&forUnmarshaling->regionCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pRegions,
                     forUnmarshaling->regionCount * sizeof(const VkBufferCopy2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
-            unmarshal_VkBufferCopy2(vkStream, rootType,
-                                    (VkBufferCopy2*)(forUnmarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
+        unmarshal_VkBufferCopy2(vkStream, rootType,
+                                (VkBufferCopy2*)(forUnmarshaling->pRegions + i));
     }
 }
 
@@ -11156,11 +10959,9 @@ void marshal_VkCopyImageInfo2(VulkanStream* vkStream, VkStructureType rootType,
     vkStream->write((uint64_t*)&cgen_var_1, 8);
     vkStream->write((VkImageLayout*)&forMarshaling->dstImageLayout, sizeof(VkImageLayout));
     vkStream->write((uint32_t*)&forMarshaling->regionCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
-            marshal_VkImageCopy2(vkStream, rootType,
-                                 (const VkImageCopy2*)(forMarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
+        marshal_VkImageCopy2(vkStream, rootType,
+                             (const VkImageCopy2*)(forMarshaling->pRegions + i));
     }
 }
 
@@ -11196,11 +10997,8 @@ void unmarshal_VkCopyImageInfo2(VulkanStream* vkStream, VkStructureType rootType
     vkStream->read((uint32_t*)&forUnmarshaling->regionCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pRegions,
                     forUnmarshaling->regionCount * sizeof(const VkImageCopy2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
-            unmarshal_VkImageCopy2(vkStream, rootType,
-                                   (VkImageCopy2*)(forUnmarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
+        unmarshal_VkImageCopy2(vkStream, rootType, (VkImageCopy2*)(forUnmarshaling->pRegions + i));
     }
 }
 
@@ -11263,11 +11061,9 @@ void marshal_VkCopyBufferToImageInfo2(VulkanStream* vkStream, VkStructureType ro
     vkStream->write((uint64_t*)&cgen_var_1, 8);
     vkStream->write((VkImageLayout*)&forMarshaling->dstImageLayout, sizeof(VkImageLayout));
     vkStream->write((uint32_t*)&forMarshaling->regionCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
-            marshal_VkBufferImageCopy2(vkStream, rootType,
-                                       (const VkBufferImageCopy2*)(forMarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
+        marshal_VkBufferImageCopy2(vkStream, rootType,
+                                   (const VkBufferImageCopy2*)(forMarshaling->pRegions + i));
     }
 }
 
@@ -11302,11 +11098,9 @@ void unmarshal_VkCopyBufferToImageInfo2(VulkanStream* vkStream, VkStructureType 
     vkStream->read((uint32_t*)&forUnmarshaling->regionCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pRegions,
                     forUnmarshaling->regionCount * sizeof(const VkBufferImageCopy2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
-            unmarshal_VkBufferImageCopy2(vkStream, rootType,
-                                         (VkBufferImageCopy2*)(forUnmarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
+        unmarshal_VkBufferImageCopy2(vkStream, rootType,
+                                     (VkBufferImageCopy2*)(forUnmarshaling->pRegions + i));
     }
 }
 
@@ -11325,11 +11119,9 @@ void marshal_VkCopyImageToBufferInfo2(VulkanStream* vkStream, VkStructureType ro
     vkStream->handleMapping()->mapHandles_VkBuffer_u64(&forMarshaling->dstBuffer, &cgen_var_1, 1);
     vkStream->write((uint64_t*)&cgen_var_1, 8);
     vkStream->write((uint32_t*)&forMarshaling->regionCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
-            marshal_VkBufferImageCopy2(vkStream, rootType,
-                                       (const VkBufferImageCopy2*)(forMarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
+        marshal_VkBufferImageCopy2(vkStream, rootType,
+                                   (const VkBufferImageCopy2*)(forMarshaling->pRegions + i));
     }
 }
 
@@ -11364,11 +11156,9 @@ void unmarshal_VkCopyImageToBufferInfo2(VulkanStream* vkStream, VkStructureType 
     vkStream->read((uint32_t*)&forUnmarshaling->regionCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pRegions,
                     forUnmarshaling->regionCount * sizeof(const VkBufferImageCopy2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
-            unmarshal_VkBufferImageCopy2(vkStream, rootType,
-                                         (VkBufferImageCopy2*)(forUnmarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
+        unmarshal_VkBufferImageCopy2(vkStream, rootType,
+                                     (VkBufferImageCopy2*)(forUnmarshaling->pRegions + i));
     }
 }
 
@@ -11622,12 +11412,10 @@ void marshal_VkPipelineCreationFeedbackCreateInfo(
         (VkPipelineCreationFeedback*)(forMarshaling->pPipelineCreationFeedback));
     vkStream->write((uint32_t*)&forMarshaling->pipelineStageCreationFeedbackCount,
                     sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->pipelineStageCreationFeedbackCount; ++i) {
-            marshal_VkPipelineCreationFeedback(
-                vkStream, rootType,
-                (VkPipelineCreationFeedback*)(forMarshaling->pPipelineStageCreationFeedbacks + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->pipelineStageCreationFeedbackCount; ++i) {
+        marshal_VkPipelineCreationFeedback(
+            vkStream, rootType,
+            (VkPipelineCreationFeedback*)(forMarshaling->pPipelineStageCreationFeedbacks + i));
     }
 }
 
@@ -11661,14 +11449,10 @@ void unmarshal_VkPipelineCreationFeedbackCreateInfo(
     vkStream->alloc(
         (void**)&forUnmarshaling->pPipelineStageCreationFeedbacks,
         forUnmarshaling->pipelineStageCreationFeedbackCount * sizeof(VkPipelineCreationFeedback));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->pipelineStageCreationFeedbackCount;
-             ++i) {
-            unmarshal_VkPipelineCreationFeedback(
-                vkStream, rootType,
-                (VkPipelineCreationFeedback*)(forUnmarshaling->pPipelineStageCreationFeedbacks +
-                                              i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->pipelineStageCreationFeedbackCount; ++i) {
+        unmarshal_VkPipelineCreationFeedback(
+            vkStream, rootType,
+            (VkPipelineCreationFeedback*)(forUnmarshaling->pPipelineStageCreationFeedbacks + i));
     }
 }
 
@@ -12456,11 +12240,9 @@ void marshal_VkBlitImageInfo2(VulkanStream* vkStream, VkStructureType rootType,
     vkStream->write((uint64_t*)&cgen_var_1, 8);
     vkStream->write((VkImageLayout*)&forMarshaling->dstImageLayout, sizeof(VkImageLayout));
     vkStream->write((uint32_t*)&forMarshaling->regionCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
-            marshal_VkImageBlit2(vkStream, rootType,
-                                 (const VkImageBlit2*)(forMarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
+        marshal_VkImageBlit2(vkStream, rootType,
+                             (const VkImageBlit2*)(forMarshaling->pRegions + i));
     }
     vkStream->write((VkFilter*)&forMarshaling->filter, sizeof(VkFilter));
 }
@@ -12497,11 +12279,8 @@ void unmarshal_VkBlitImageInfo2(VulkanStream* vkStream, VkStructureType rootType
     vkStream->read((uint32_t*)&forUnmarshaling->regionCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pRegions,
                     forUnmarshaling->regionCount * sizeof(const VkImageBlit2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
-            unmarshal_VkImageBlit2(vkStream, rootType,
-                                   (VkImageBlit2*)(forUnmarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
+        unmarshal_VkImageBlit2(vkStream, rootType, (VkImageBlit2*)(forUnmarshaling->pRegions + i));
     }
     vkStream->read((VkFilter*)&forUnmarshaling->filter, sizeof(VkFilter));
 }
@@ -12566,11 +12345,9 @@ void marshal_VkResolveImageInfo2(VulkanStream* vkStream, VkStructureType rootTyp
     vkStream->write((uint64_t*)&cgen_var_1, 8);
     vkStream->write((VkImageLayout*)&forMarshaling->dstImageLayout, sizeof(VkImageLayout));
     vkStream->write((uint32_t*)&forMarshaling->regionCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
-            marshal_VkImageResolve2(vkStream, rootType,
-                                    (const VkImageResolve2*)(forMarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
+        marshal_VkImageResolve2(vkStream, rootType,
+                                (const VkImageResolve2*)(forMarshaling->pRegions + i));
     }
 }
 
@@ -12606,11 +12383,9 @@ void unmarshal_VkResolveImageInfo2(VulkanStream* vkStream, VkStructureType rootT
     vkStream->read((uint32_t*)&forUnmarshaling->regionCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pRegions,
                     forUnmarshaling->regionCount * sizeof(const VkImageResolve2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
-            unmarshal_VkImageResolve2(vkStream, rootType,
-                                      (VkImageResolve2*)(forUnmarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
+        unmarshal_VkImageResolve2(vkStream, rootType,
+                                  (VkImageResolve2*)(forUnmarshaling->pRegions + i));
     }
 }
 
@@ -12686,12 +12461,10 @@ void marshal_VkRenderingInfo(VulkanStream* vkStream, VkStructureType rootType,
     vkStream->write((uint32_t*)&forMarshaling->layerCount, sizeof(uint32_t));
     vkStream->write((uint32_t*)&forMarshaling->viewMask, sizeof(uint32_t));
     vkStream->write((uint32_t*)&forMarshaling->colorAttachmentCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->colorAttachmentCount; ++i) {
-            marshal_VkRenderingAttachmentInfo(
-                vkStream, rootType,
-                (const VkRenderingAttachmentInfo*)(forMarshaling->pColorAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->colorAttachmentCount; ++i) {
+        marshal_VkRenderingAttachmentInfo(
+            vkStream, rootType,
+            (const VkRenderingAttachmentInfo*)(forMarshaling->pColorAttachments + i));
     }
     uint64_t cgen_var_0 = (uint64_t)(uintptr_t)forMarshaling->pDepthAttachment;
     vkStream->putBe64(cgen_var_0);
@@ -12736,12 +12509,10 @@ void unmarshal_VkRenderingInfo(VulkanStream* vkStream, VkStructureType rootType,
     vkStream->alloc(
         (void**)&forUnmarshaling->pColorAttachments,
         forUnmarshaling->colorAttachmentCount * sizeof(const VkRenderingAttachmentInfo));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->colorAttachmentCount; ++i) {
-            unmarshal_VkRenderingAttachmentInfo(
-                vkStream, rootType,
-                (VkRenderingAttachmentInfo*)(forUnmarshaling->pColorAttachments + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->colorAttachmentCount; ++i) {
+        unmarshal_VkRenderingAttachmentInfo(
+            vkStream, rootType,
+            (VkRenderingAttachmentInfo*)(forUnmarshaling->pColorAttachments + i));
     }
     forUnmarshaling->pDepthAttachment =
         (const VkRenderingAttachmentInfo*)(uintptr_t)vkStream->getBe64();
@@ -13883,11 +13654,9 @@ void marshal_VkCopyMemoryToImageInfo(VulkanStream* vkStream, VkStructureType roo
     vkStream->write((uint64_t*)&cgen_var_0, 8);
     vkStream->write((VkImageLayout*)&forMarshaling->dstImageLayout, sizeof(VkImageLayout));
     vkStream->write((uint32_t*)&forMarshaling->regionCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
-            marshal_VkMemoryToImageCopy(vkStream, rootType,
-                                        (const VkMemoryToImageCopy*)(forMarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
+        marshal_VkMemoryToImageCopy(vkStream, rootType,
+                                    (const VkMemoryToImageCopy*)(forMarshaling->pRegions + i));
     }
 }
 
@@ -13919,11 +13688,9 @@ void unmarshal_VkCopyMemoryToImageInfo(VulkanStream* vkStream, VkStructureType r
     vkStream->read((uint32_t*)&forUnmarshaling->regionCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pRegions,
                     forUnmarshaling->regionCount * sizeof(const VkMemoryToImageCopy));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
-            unmarshal_VkMemoryToImageCopy(vkStream, rootType,
-                                          (VkMemoryToImageCopy*)(forUnmarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
+        unmarshal_VkMemoryToImageCopy(vkStream, rootType,
+                                      (VkMemoryToImageCopy*)(forUnmarshaling->pRegions + i));
     }
 }
 
@@ -13940,11 +13707,9 @@ void marshal_VkCopyImageToMemoryInfo(VulkanStream* vkStream, VkStructureType roo
     vkStream->write((uint64_t*)&cgen_var_0, 8);
     vkStream->write((VkImageLayout*)&forMarshaling->srcImageLayout, sizeof(VkImageLayout));
     vkStream->write((uint32_t*)&forMarshaling->regionCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
-            marshal_VkImageToMemoryCopy(vkStream, rootType,
-                                        (const VkImageToMemoryCopy*)(forMarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
+        marshal_VkImageToMemoryCopy(vkStream, rootType,
+                                    (const VkImageToMemoryCopy*)(forMarshaling->pRegions + i));
     }
 }
 
@@ -13976,11 +13741,9 @@ void unmarshal_VkCopyImageToMemoryInfo(VulkanStream* vkStream, VkStructureType r
     vkStream->read((uint32_t*)&forUnmarshaling->regionCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pRegions,
                     forUnmarshaling->regionCount * sizeof(const VkImageToMemoryCopy));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
-            unmarshal_VkImageToMemoryCopy(vkStream, rootType,
-                                          (VkImageToMemoryCopy*)(forUnmarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
+        unmarshal_VkImageToMemoryCopy(vkStream, rootType,
+                                      (VkImageToMemoryCopy*)(forUnmarshaling->pRegions + i));
     }
 }
 
@@ -14001,11 +13764,9 @@ void marshal_VkCopyImageToImageInfo(VulkanStream* vkStream, VkStructureType root
     vkStream->write((uint64_t*)&cgen_var_1, 8);
     vkStream->write((VkImageLayout*)&forMarshaling->dstImageLayout, sizeof(VkImageLayout));
     vkStream->write((uint32_t*)&forMarshaling->regionCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
-            marshal_VkImageCopy2(vkStream, rootType,
-                                 (const VkImageCopy2*)(forMarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->regionCount; ++i) {
+        marshal_VkImageCopy2(vkStream, rootType,
+                             (const VkImageCopy2*)(forMarshaling->pRegions + i));
     }
 }
 
@@ -14042,11 +13803,8 @@ void unmarshal_VkCopyImageToImageInfo(VulkanStream* vkStream, VkStructureType ro
     vkStream->read((uint32_t*)&forUnmarshaling->regionCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pRegions,
                     forUnmarshaling->regionCount * sizeof(const VkImageCopy2));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
-            unmarshal_VkImageCopy2(vkStream, rootType,
-                                   (VkImageCopy2*)(forUnmarshaling->pRegions + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->regionCount; ++i) {
+        unmarshal_VkImageCopy2(vkStream, rootType, (VkImageCopy2*)(forUnmarshaling->pRegions + i));
     }
 }
 
@@ -14476,12 +14234,10 @@ void marshal_VkPushDescriptorSetInfo(VulkanStream* vkStream, VkStructureType roo
     vkStream->write((uint64_t*)&cgen_var_0, 8);
     vkStream->write((uint32_t*)&forMarshaling->set, sizeof(uint32_t));
     vkStream->write((uint32_t*)&forMarshaling->descriptorWriteCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->descriptorWriteCount; ++i) {
-            marshal_VkWriteDescriptorSet(
-                vkStream, rootType,
-                (const VkWriteDescriptorSet*)(forMarshaling->pDescriptorWrites + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->descriptorWriteCount; ++i) {
+        marshal_VkWriteDescriptorSet(
+            vkStream, rootType,
+            (const VkWriteDescriptorSet*)(forMarshaling->pDescriptorWrites + i));
     }
 }
 
@@ -14513,12 +14269,9 @@ void unmarshal_VkPushDescriptorSetInfo(VulkanStream* vkStream, VkStructureType r
     vkStream->read((uint32_t*)&forUnmarshaling->descriptorWriteCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pDescriptorWrites,
                     forUnmarshaling->descriptorWriteCount * sizeof(const VkWriteDescriptorSet));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->descriptorWriteCount; ++i) {
-            unmarshal_VkWriteDescriptorSet(
-                vkStream, rootType,
-                (VkWriteDescriptorSet*)(forUnmarshaling->pDescriptorWrites + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->descriptorWriteCount; ++i) {
+        unmarshal_VkWriteDescriptorSet(
+            vkStream, rootType, (VkWriteDescriptorSet*)(forUnmarshaling->pDescriptorWrites + i));
     }
 }
 
@@ -14926,14 +14679,11 @@ void marshal_VkPipelineVertexInputDivisorStateCreateInfo(
     }
     marshal_extension_struct(vkStream, rootType, forMarshaling->pNext);
     vkStream->write((uint32_t*)&forMarshaling->vertexBindingDivisorCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->vertexBindingDivisorCount; ++i) {
-            marshal_VkVertexInputBindingDivisorDescription(
-                vkStream, rootType,
-                (const VkVertexInputBindingDivisorDescription*)(forMarshaling
-                                                                    ->pVertexBindingDivisors +
-                                                                i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->vertexBindingDivisorCount; ++i) {
+        marshal_VkVertexInputBindingDivisorDescription(
+            vkStream, rootType,
+            (const VkVertexInputBindingDivisorDescription*)(forMarshaling->pVertexBindingDivisors +
+                                                            i));
     }
 }
 
@@ -14961,13 +14711,10 @@ void unmarshal_VkPipelineVertexInputDivisorStateCreateInfo(
     vkStream->alloc((void**)&forUnmarshaling->pVertexBindingDivisors,
                     forUnmarshaling->vertexBindingDivisorCount *
                         sizeof(const VkVertexInputBindingDivisorDescription));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->vertexBindingDivisorCount; ++i) {
-            unmarshal_VkVertexInputBindingDivisorDescription(
-                vkStream, rootType,
-                (VkVertexInputBindingDivisorDescription*)(forUnmarshaling->pVertexBindingDivisors +
-                                                          i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->vertexBindingDivisorCount; ++i) {
+        unmarshal_VkVertexInputBindingDivisorDescription(
+            vkStream, rootType,
+            (VkVertexInputBindingDivisorDescription*)(forUnmarshaling->pVertexBindingDivisors + i));
     }
 }
 
@@ -15763,11 +15510,9 @@ void marshal_VkPresentRegionKHR(VulkanStream* vkStream, VkStructureType rootType
     uint64_t cgen_var_0 = (uint64_t)(uintptr_t)forMarshaling->pRectangles;
     vkStream->putBe64(cgen_var_0);
     if (forMarshaling->pRectangles) {
-        if (forMarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forMarshaling->rectangleCount; ++i) {
-                marshal_VkRectLayerKHR(vkStream, rootType,
-                                       (const VkRectLayerKHR*)(forMarshaling->pRectangles + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forMarshaling->rectangleCount; ++i) {
+            marshal_VkRectLayerKHR(vkStream, rootType,
+                                   (const VkRectLayerKHR*)(forMarshaling->pRectangles + i));
         }
     }
 }
@@ -15779,11 +15524,9 @@ void unmarshal_VkPresentRegionKHR(VulkanStream* vkStream, VkStructureType rootTy
     if (forUnmarshaling->pRectangles) {
         vkStream->alloc((void**)&forUnmarshaling->pRectangles,
                         forUnmarshaling->rectangleCount * sizeof(const VkRectLayerKHR));
-        if (forUnmarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->rectangleCount; ++i) {
-                unmarshal_VkRectLayerKHR(vkStream, rootType,
-                                         (VkRectLayerKHR*)(forUnmarshaling->pRectangles + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->rectangleCount; ++i) {
+            unmarshal_VkRectLayerKHR(vkStream, rootType,
+                                     (VkRectLayerKHR*)(forUnmarshaling->pRectangles + i));
         }
     }
 }
@@ -15799,11 +15542,9 @@ void marshal_VkPresentRegionsKHR(VulkanStream* vkStream, VkStructureType rootTyp
     uint64_t cgen_var_0 = (uint64_t)(uintptr_t)forMarshaling->pRegions;
     vkStream->putBe64(cgen_var_0);
     if (forMarshaling->pRegions) {
-        if (forMarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forMarshaling->swapchainCount; ++i) {
-                marshal_VkPresentRegionKHR(
-                    vkStream, rootType, (const VkPresentRegionKHR*)(forMarshaling->pRegions + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forMarshaling->swapchainCount; ++i) {
+            marshal_VkPresentRegionKHR(vkStream, rootType,
+                                       (const VkPresentRegionKHR*)(forMarshaling->pRegions + i));
         }
     }
 }
@@ -15832,11 +15573,9 @@ void unmarshal_VkPresentRegionsKHR(VulkanStream* vkStream, VkStructureType rootT
     if (forUnmarshaling->pRegions) {
         vkStream->alloc((void**)&forUnmarshaling->pRegions,
                         forUnmarshaling->swapchainCount * sizeof(const VkPresentRegionKHR));
-        if (forUnmarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->swapchainCount; ++i) {
-                unmarshal_VkPresentRegionKHR(vkStream, rootType,
-                                             (VkPresentRegionKHR*)(forUnmarshaling->pRegions + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->swapchainCount; ++i) {
+            unmarshal_VkPresentRegionKHR(vkStream, rootType,
+                                         (VkPresentRegionKHR*)(forUnmarshaling->pRegions + i));
         }
     }
 }
@@ -16763,12 +16502,10 @@ void marshal_VkPhysicalDeviceLayeredApiPropertiesListKHR(
     uint64_t cgen_var_0 = (uint64_t)(uintptr_t)forMarshaling->pLayeredApis;
     vkStream->putBe64(cgen_var_0);
     if (forMarshaling->pLayeredApis) {
-        if (forMarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forMarshaling->layeredApiCount; ++i) {
-                marshal_VkPhysicalDeviceLayeredApiPropertiesKHR(
-                    vkStream, rootType,
-                    (VkPhysicalDeviceLayeredApiPropertiesKHR*)(forMarshaling->pLayeredApis + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forMarshaling->layeredApiCount; ++i) {
+            marshal_VkPhysicalDeviceLayeredApiPropertiesKHR(
+                vkStream, rootType,
+                (VkPhysicalDeviceLayeredApiPropertiesKHR*)(forMarshaling->pLayeredApis + i));
         }
     }
 }
@@ -16800,12 +16537,10 @@ void unmarshal_VkPhysicalDeviceLayeredApiPropertiesListKHR(
         vkStream->alloc(
             (void**)&forUnmarshaling->pLayeredApis,
             forUnmarshaling->layeredApiCount * sizeof(VkPhysicalDeviceLayeredApiPropertiesKHR));
-        if (forUnmarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->layeredApiCount; ++i) {
-                unmarshal_VkPhysicalDeviceLayeredApiPropertiesKHR(
-                    vkStream, rootType,
-                    (VkPhysicalDeviceLayeredApiPropertiesKHR*)(forUnmarshaling->pLayeredApis + i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->layeredApiCount; ++i) {
+            unmarshal_VkPhysicalDeviceLayeredApiPropertiesKHR(
+                vkStream, rootType,
+                (VkPhysicalDeviceLayeredApiPropertiesKHR*)(forUnmarshaling->pLayeredApis + i));
         }
     }
 }
@@ -17542,27 +17277,20 @@ void marshal_VkDebugUtilsMessengerCallbackDataEXT(
         vkStream->putString(forMarshaling->pMessage);
     }
     vkStream->write((uint32_t*)&forMarshaling->queueLabelCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->queueLabelCount; ++i) {
-            marshal_VkDebugUtilsLabelEXT(
-                vkStream, rootType, (const VkDebugUtilsLabelEXT*)(forMarshaling->pQueueLabels + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->queueLabelCount; ++i) {
+        marshal_VkDebugUtilsLabelEXT(
+            vkStream, rootType, (const VkDebugUtilsLabelEXT*)(forMarshaling->pQueueLabels + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->cmdBufLabelCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->cmdBufLabelCount; ++i) {
-            marshal_VkDebugUtilsLabelEXT(
-                vkStream, rootType,
-                (const VkDebugUtilsLabelEXT*)(forMarshaling->pCmdBufLabels + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->cmdBufLabelCount; ++i) {
+        marshal_VkDebugUtilsLabelEXT(
+            vkStream, rootType, (const VkDebugUtilsLabelEXT*)(forMarshaling->pCmdBufLabels + i));
     }
     vkStream->write((uint32_t*)&forMarshaling->objectCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->objectCount; ++i) {
-            marshal_VkDebugUtilsObjectNameInfoEXT(
-                vkStream, rootType,
-                (const VkDebugUtilsObjectNameInfoEXT*)(forMarshaling->pObjects + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->objectCount; ++i) {
+        marshal_VkDebugUtilsObjectNameInfoEXT(
+            vkStream, rootType,
+            (const VkDebugUtilsObjectNameInfoEXT*)(forMarshaling->pObjects + i));
     }
 }
 
@@ -17608,30 +17336,23 @@ void unmarshal_VkDebugUtilsMessengerCallbackDataEXT(
     vkStream->read((uint32_t*)&forUnmarshaling->queueLabelCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pQueueLabels,
                     forUnmarshaling->queueLabelCount * sizeof(const VkDebugUtilsLabelEXT));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->queueLabelCount; ++i) {
-            unmarshal_VkDebugUtilsLabelEXT(
-                vkStream, rootType, (VkDebugUtilsLabelEXT*)(forUnmarshaling->pQueueLabels + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->queueLabelCount; ++i) {
+        unmarshal_VkDebugUtilsLabelEXT(vkStream, rootType,
+                                       (VkDebugUtilsLabelEXT*)(forUnmarshaling->pQueueLabels + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->cmdBufLabelCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pCmdBufLabels,
                     forUnmarshaling->cmdBufLabelCount * sizeof(const VkDebugUtilsLabelEXT));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->cmdBufLabelCount; ++i) {
-            unmarshal_VkDebugUtilsLabelEXT(
-                vkStream, rootType, (VkDebugUtilsLabelEXT*)(forUnmarshaling->pCmdBufLabels + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->cmdBufLabelCount; ++i) {
+        unmarshal_VkDebugUtilsLabelEXT(vkStream, rootType,
+                                       (VkDebugUtilsLabelEXT*)(forUnmarshaling->pCmdBufLabels + i));
     }
     vkStream->read((uint32_t*)&forUnmarshaling->objectCount, sizeof(uint32_t));
     vkStream->alloc((void**)&forUnmarshaling->pObjects,
                     forUnmarshaling->objectCount * sizeof(const VkDebugUtilsObjectNameInfoEXT));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->objectCount; ++i) {
-            unmarshal_VkDebugUtilsObjectNameInfoEXT(
-                vkStream, rootType,
-                (VkDebugUtilsObjectNameInfoEXT*)(forUnmarshaling->pObjects + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->objectCount; ++i) {
+        unmarshal_VkDebugUtilsObjectNameInfoEXT(
+            vkStream, rootType, (VkDebugUtilsObjectNameInfoEXT*)(forUnmarshaling->pObjects + i));
     }
 }
 
@@ -17891,14 +17612,11 @@ void marshal_VkDrmFormatModifierPropertiesListEXT(
     uint64_t cgen_var_0 = (uint64_t)(uintptr_t)forMarshaling->pDrmFormatModifierProperties;
     vkStream->putBe64(cgen_var_0);
     if (forMarshaling->pDrmFormatModifierProperties) {
-        if (forMarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forMarshaling->drmFormatModifierCount; ++i) {
-                marshal_VkDrmFormatModifierPropertiesEXT(
-                    vkStream, rootType,
-                    (VkDrmFormatModifierPropertiesEXT*)(forMarshaling
-                                                            ->pDrmFormatModifierProperties +
-                                                        i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forMarshaling->drmFormatModifierCount; ++i) {
+            marshal_VkDrmFormatModifierPropertiesEXT(
+                vkStream, rootType,
+                (VkDrmFormatModifierPropertiesEXT*)(forMarshaling->pDrmFormatModifierProperties +
+                                                    i));
         }
     }
 }
@@ -17930,14 +17648,11 @@ void unmarshal_VkDrmFormatModifierPropertiesListEXT(
         vkStream->alloc(
             (void**)&forUnmarshaling->pDrmFormatModifierProperties,
             forUnmarshaling->drmFormatModifierCount * sizeof(VkDrmFormatModifierPropertiesEXT));
-        if (forUnmarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->drmFormatModifierCount; ++i) {
-                unmarshal_VkDrmFormatModifierPropertiesEXT(
-                    vkStream, rootType,
-                    (VkDrmFormatModifierPropertiesEXT*)(forUnmarshaling
-                                                            ->pDrmFormatModifierProperties +
-                                                        i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->drmFormatModifierCount; ++i) {
+            unmarshal_VkDrmFormatModifierPropertiesEXT(
+                vkStream, rootType,
+                (VkDrmFormatModifierPropertiesEXT*)(forUnmarshaling->pDrmFormatModifierProperties +
+                                                    i));
         }
     }
 }
@@ -18043,11 +17758,9 @@ void marshal_VkImageDrmFormatModifierExplicitCreateInfoEXT(
     marshal_extension_struct(vkStream, rootType, forMarshaling->pNext);
     vkStream->write((uint64_t*)&forMarshaling->drmFormatModifier, sizeof(uint64_t));
     vkStream->write((uint32_t*)&forMarshaling->drmFormatModifierPlaneCount, sizeof(uint32_t));
-    if (forMarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forMarshaling->drmFormatModifierPlaneCount; ++i) {
-            marshal_VkSubresourceLayout(
-                vkStream, rootType, (const VkSubresourceLayout*)(forMarshaling->pPlaneLayouts + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forMarshaling->drmFormatModifierPlaneCount; ++i) {
+        marshal_VkSubresourceLayout(vkStream, rootType,
+                                    (const VkSubresourceLayout*)(forMarshaling->pPlaneLayouts + i));
     }
 }
 
@@ -18076,11 +17789,9 @@ void unmarshal_VkImageDrmFormatModifierExplicitCreateInfoEXT(
     vkStream->alloc(
         (void**)&forUnmarshaling->pPlaneLayouts,
         forUnmarshaling->drmFormatModifierPlaneCount * sizeof(const VkSubresourceLayout));
-    if (forUnmarshaling) {
-        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->drmFormatModifierPlaneCount; ++i) {
-            unmarshal_VkSubresourceLayout(
-                vkStream, rootType, (VkSubresourceLayout*)(forUnmarshaling->pPlaneLayouts + i));
-        }
+    for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->drmFormatModifierPlaneCount; ++i) {
+        unmarshal_VkSubresourceLayout(vkStream, rootType,
+                                      (VkSubresourceLayout*)(forUnmarshaling->pPlaneLayouts + i));
     }
 }
 
@@ -18150,14 +17861,11 @@ void marshal_VkDrmFormatModifierPropertiesList2EXT(
     uint64_t cgen_var_0 = (uint64_t)(uintptr_t)forMarshaling->pDrmFormatModifierProperties;
     vkStream->putBe64(cgen_var_0);
     if (forMarshaling->pDrmFormatModifierProperties) {
-        if (forMarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forMarshaling->drmFormatModifierCount; ++i) {
-                marshal_VkDrmFormatModifierProperties2EXT(
-                    vkStream, rootType,
-                    (VkDrmFormatModifierProperties2EXT*)(forMarshaling
-                                                             ->pDrmFormatModifierProperties +
-                                                         i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forMarshaling->drmFormatModifierCount; ++i) {
+            marshal_VkDrmFormatModifierProperties2EXT(
+                vkStream, rootType,
+                (VkDrmFormatModifierProperties2EXT*)(forMarshaling->pDrmFormatModifierProperties +
+                                                     i));
         }
     }
 }
@@ -18189,14 +17897,11 @@ void unmarshal_VkDrmFormatModifierPropertiesList2EXT(
         vkStream->alloc(
             (void**)&forUnmarshaling->pDrmFormatModifierProperties,
             forUnmarshaling->drmFormatModifierCount * sizeof(VkDrmFormatModifierProperties2EXT));
-        if (forUnmarshaling) {
-            for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->drmFormatModifierCount; ++i) {
-                unmarshal_VkDrmFormatModifierProperties2EXT(
-                    vkStream, rootType,
-                    (VkDrmFormatModifierProperties2EXT*)(forUnmarshaling
-                                                             ->pDrmFormatModifierProperties +
-                                                         i));
-            }
+        for (uint32_t i = 0; i < (uint32_t)forUnmarshaling->drmFormatModifierCount; ++i) {
+            unmarshal_VkDrmFormatModifierProperties2EXT(
+                vkStream, rootType,
+                (VkDrmFormatModifierProperties2EXT*)(forUnmarshaling->pDrmFormatModifierProperties +
+                                                     i));
         }
     }
 }
