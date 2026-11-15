@@ -40,7 +40,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
     gfxstream::base::BumpPool* pool = readStream->pool();
     unsigned char* ptr = (unsigned char*)pSubDecodeData;
     const unsigned char* const end = (const unsigned char*)buf + subDecodeDataSize;
-    VkDecoderGlobalState* globalstate = VkDecoderGlobalState::get();
     while (end - ptr >= 8) {
         uint32_t opcode = *(uint32_t*)ptr;
         uint32_t packetLen = *(uint32_t*)(ptr + 4);
@@ -66,10 +65,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkCommandBufferBeginInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                            (VkCommandBufferBeginInfo*)(pBeginInfo),
                                                            readStreamPtrPtr);
-                if (pBeginInfo) {
-                    transform_tohost_VkCommandBufferBeginInfo(
-                        globalstate, (VkCommandBufferBeginInfo*)(pBeginInfo));
-                }
                 VkResult vkBeginCommandBuffer_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
                     vkBeginCommandBuffer_VkResult_return = this->on_vkBeginCommandBuffer(
@@ -387,24 +382,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     reservedunmarshal_VkImageMemoryBarrier(
                         readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                         (VkImageMemoryBarrier*)(pImageMemoryBarriers + i), readStreamPtrPtr);
-                }
-                if (pMemoryBarriers) {
-                    for (uint32_t i = 0; i < (uint32_t)memoryBarrierCount; ++i) {
-                        transform_tohost_VkMemoryBarrier(globalstate,
-                                                         (VkMemoryBarrier*)(pMemoryBarriers + i));
-                    }
-                }
-                if (pBufferMemoryBarriers) {
-                    for (uint32_t i = 0; i < (uint32_t)bufferMemoryBarrierCount; ++i) {
-                        transform_tohost_VkBufferMemoryBarrier(
-                            globalstate, (VkBufferMemoryBarrier*)(pBufferMemoryBarriers + i));
-                    }
-                }
-                if (pImageMemoryBarriers) {
-                    for (uint32_t i = 0; i < (uint32_t)imageMemoryBarrierCount; ++i) {
-                        transform_tohost_VkImageMemoryBarrier(
-                            globalstate, (VkImageMemoryBarrier*)(pImageMemoryBarriers + i));
-                    }
                 }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdPipelineBarrier(
@@ -828,24 +805,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     reservedunmarshal_VkImageMemoryBarrier(
                         readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                         (VkImageMemoryBarrier*)(pImageMemoryBarriers + i), readStreamPtrPtr);
-                }
-                if (pMemoryBarriers) {
-                    for (uint32_t i = 0; i < (uint32_t)memoryBarrierCount; ++i) {
-                        transform_tohost_VkMemoryBarrier(globalstate,
-                                                         (VkMemoryBarrier*)(pMemoryBarriers + i));
-                    }
-                }
-                if (pBufferMemoryBarriers) {
-                    for (uint32_t i = 0; i < (uint32_t)bufferMemoryBarrierCount; ++i) {
-                        transform_tohost_VkBufferMemoryBarrier(
-                            globalstate, (VkBufferMemoryBarrier*)(pBufferMemoryBarriers + i));
-                    }
-                }
-                if (pImageMemoryBarriers) {
-                    for (uint32_t i = 0; i < (uint32_t)imageMemoryBarrierCount; ++i) {
-                        transform_tohost_VkImageMemoryBarrier(
-                            globalstate, (VkImageMemoryBarrier*)(pImageMemoryBarriers + i));
-                    }
                 }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdWaitEvents(pool, snapshotApiCallHandle,
@@ -1412,10 +1371,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                                                         (VkRenderPassBeginInfo*)(pRenderPassBegin),
                                                         readStreamPtrPtr);
                 readStreamBytes(readStreamPtrPtr, &contents, sizeof(VkSubpassContents));
-                if (pRenderPassBegin) {
-                    transform_tohost_VkRenderPassBeginInfo(
-                        globalstate, (VkRenderPassBeginInfo*)(pRenderPassBegin));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdBeginRenderPass(
                         pool, snapshotApiCallHandle,
@@ -1579,14 +1534,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkSubpassBeginInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                      (VkSubpassBeginInfo*)(pSubpassBeginInfo),
                                                      readStreamPtrPtr);
-                if (pRenderPassBegin) {
-                    transform_tohost_VkRenderPassBeginInfo(
-                        globalstate, (VkRenderPassBeginInfo*)(pRenderPassBegin));
-                }
-                if (pSubpassBeginInfo) {
-                    transform_tohost_VkSubpassBeginInfo(globalstate,
-                                                        (VkSubpassBeginInfo*)(pSubpassBeginInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdBeginRenderPass2(
                         pool, snapshotApiCallHandle,
@@ -1615,14 +1562,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkSubpassEndInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkSubpassEndInfo*)(pSubpassEndInfo),
                                                    readStreamPtrPtr);
-                if (pSubpassBeginInfo) {
-                    transform_tohost_VkSubpassBeginInfo(globalstate,
-                                                        (VkSubpassBeginInfo*)(pSubpassBeginInfo));
-                }
-                if (pSubpassEndInfo) {
-                    transform_tohost_VkSubpassEndInfo(globalstate,
-                                                      (VkSubpassEndInfo*)(pSubpassEndInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdNextSubpass2((VkCommandBuffer)dispatchHandle, pSubpassBeginInfo,
                                           pSubpassEndInfo);
@@ -1643,10 +1582,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkSubpassEndInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkSubpassEndInfo*)(pSubpassEndInfo),
                                                    readStreamPtrPtr);
-                if (pSubpassEndInfo) {
-                    transform_tohost_VkSubpassEndInfo(globalstate,
-                                                      (VkSubpassEndInfo*)(pSubpassEndInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdEndRenderPass2((VkCommandBuffer)dispatchHandle, pSubpassEndInfo);
                 }
@@ -1668,10 +1603,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkDependencyInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkDependencyInfo*)(pDependencyInfo),
                                                    readStreamPtrPtr);
-                if (pDependencyInfo) {
-                    transform_tohost_VkDependencyInfo(globalstate,
-                                                      (VkDependencyInfo*)(pDependencyInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdPipelineBarrier2(
                         pool, snapshotApiCallHandle,
@@ -1714,10 +1645,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkCopyBufferInfo2(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                     (VkCopyBufferInfo2*)(pCopyBufferInfo),
                                                     readStreamPtrPtr);
-                if (pCopyBufferInfo) {
-                    transform_tohost_VkCopyBufferInfo2(globalstate,
-                                                       (VkCopyBufferInfo2*)(pCopyBufferInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdCopyBuffer2((VkCommandBuffer)dispatchHandle, pCopyBufferInfo);
                 }
@@ -1737,10 +1664,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkCopyImageInfo2(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkCopyImageInfo2*)(pCopyImageInfo),
                                                    readStreamPtrPtr);
-                if (pCopyImageInfo) {
-                    transform_tohost_VkCopyImageInfo2(globalstate,
-                                                      (VkCopyImageInfo2*)(pCopyImageInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdCopyImage2(pool, snapshotApiCallHandle,
                                              Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle),
@@ -1762,10 +1685,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkCopyBufferToImageInfo2(
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkCopyBufferToImageInfo2*)(pCopyBufferToImageInfo), readStreamPtrPtr);
-                if (pCopyBufferToImageInfo) {
-                    transform_tohost_VkCopyBufferToImageInfo2(
-                        globalstate, (VkCopyBufferToImageInfo2*)(pCopyBufferToImageInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdCopyBufferToImage2(
                         pool, snapshotApiCallHandle,
@@ -1788,10 +1707,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkCopyImageToBufferInfo2(
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkCopyImageToBufferInfo2*)(pCopyImageToBufferInfo), readStreamPtrPtr);
-                if (pCopyImageToBufferInfo) {
-                    transform_tohost_VkCopyImageToBufferInfo2(
-                        globalstate, (VkCopyImageToBufferInfo2*)(pCopyImageToBufferInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdCopyImageToBuffer2(
                         pool, snapshotApiCallHandle,
@@ -1819,10 +1734,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkDependencyInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkDependencyInfo*)(pDependencyInfo),
                                                    readStreamPtrPtr);
-                if (pDependencyInfo) {
-                    transform_tohost_VkDependencyInfo(globalstate,
-                                                      (VkDependencyInfo*)(pDependencyInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetEvent2((VkCommandBuffer)dispatchHandle, event, pDependencyInfo);
                 }
@@ -1879,12 +1790,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                                                        (VkDependencyInfo*)(pDependencyInfos + i),
                                                        readStreamPtrPtr);
                 }
-                if (pDependencyInfos) {
-                    for (uint32_t i = 0; i < (uint32_t)eventCount; ++i) {
-                        transform_tohost_VkDependencyInfo(
-                            globalstate, (VkDependencyInfo*)(pDependencyInfos + i));
-                    }
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdWaitEvents2(pool, snapshotApiCallHandle,
                                               Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle),
@@ -1908,10 +1813,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkBlitImageInfo2(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkBlitImageInfo2*)(pBlitImageInfo),
                                                    readStreamPtrPtr);
-                if (pBlitImageInfo) {
-                    transform_tohost_VkBlitImageInfo2(globalstate,
-                                                      (VkBlitImageInfo2*)(pBlitImageInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdBlitImage2((VkCommandBuffer)dispatchHandle, pBlitImageInfo);
                 }
@@ -1931,10 +1832,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkResolveImageInfo2(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                       (VkResolveImageInfo2*)(pResolveImageInfo),
                                                       readStreamPtrPtr);
-                if (pResolveImageInfo) {
-                    transform_tohost_VkResolveImageInfo2(globalstate,
-                                                         (VkResolveImageInfo2*)(pResolveImageInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdResolveImage2((VkCommandBuffer)dispatchHandle, pResolveImageInfo);
                 }
@@ -1954,10 +1851,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkRenderingInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                   (VkRenderingInfo*)(pRenderingInfo),
                                                   readStreamPtrPtr);
-                if (pRenderingInfo) {
-                    transform_tohost_VkRenderingInfo(globalstate,
-                                                     (VkRenderingInfo*)(pRenderingInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdBeginRendering(
                         pool, snapshotApiCallHandle,
@@ -2333,12 +2226,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                         readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                         (VkWriteDescriptorSet*)(pDescriptorWrites + i), readStreamPtrPtr);
                 }
-                if (pDescriptorWrites) {
-                    for (uint32_t i = 0; i < (uint32_t)descriptorWriteCount; ++i) {
-                        transform_tohost_VkWriteDescriptorSet(
-                            globalstate, (VkWriteDescriptorSet*)(pDescriptorWrites + i));
-                    }
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdPushDescriptorSet((VkCommandBuffer)dispatchHandle, pipelineBindPoint,
                                                layout, set, descriptorWriteCount,
@@ -2393,10 +2280,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkBindDescriptorSetsInfo(
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkBindDescriptorSetsInfo*)(pBindDescriptorSetsInfo), readStreamPtrPtr);
-                if (pBindDescriptorSetsInfo) {
-                    transform_tohost_VkBindDescriptorSetsInfo(
-                        globalstate, (VkBindDescriptorSetsInfo*)(pBindDescriptorSetsInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdBindDescriptorSets2((VkCommandBuffer)dispatchHandle,
                                                  pBindDescriptorSetsInfo);
@@ -2417,10 +2300,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkPushConstantsInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                       (VkPushConstantsInfo*)(pPushConstantsInfo),
                                                       readStreamPtrPtr);
-                if (pPushConstantsInfo) {
-                    transform_tohost_VkPushConstantsInfo(
-                        globalstate, (VkPushConstantsInfo*)(pPushConstantsInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdPushConstants2((VkCommandBuffer)dispatchHandle, pPushConstantsInfo);
                 }
@@ -2440,10 +2319,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkPushDescriptorSetInfo(
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPushDescriptorSetInfo*)(pPushDescriptorSetInfo), readStreamPtrPtr);
-                if (pPushDescriptorSetInfo) {
-                    transform_tohost_VkPushDescriptorSetInfo(
-                        globalstate, (VkPushDescriptorSetInfo*)(pPushDescriptorSetInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdPushDescriptorSet2((VkCommandBuffer)dispatchHandle,
                                                 pPushDescriptorSetInfo);
@@ -2466,11 +2341,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPushDescriptorSetWithTemplateInfo*)(pPushDescriptorSetWithTemplateInfo),
                     readStreamPtrPtr);
-                if (pPushDescriptorSetWithTemplateInfo) {
-                    transform_tohost_VkPushDescriptorSetWithTemplateInfo(
-                        globalstate,
-                        (VkPushDescriptorSetWithTemplateInfo*)(pPushDescriptorSetWithTemplateInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdPushDescriptorSetWithTemplate2((VkCommandBuffer)dispatchHandle,
                                                             pPushDescriptorSetWithTemplateInfo);
@@ -2535,10 +2405,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkRenderingAttachmentLocationInfo(
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkRenderingAttachmentLocationInfo*)(pLocationInfo), readStreamPtrPtr);
-                if (pLocationInfo) {
-                    transform_tohost_VkRenderingAttachmentLocationInfo(
-                        globalstate, (VkRenderingAttachmentLocationInfo*)(pLocationInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetRenderingAttachmentLocations((VkCommandBuffer)dispatchHandle,
                                                              pLocationInfo);
@@ -2561,11 +2427,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkRenderingInputAttachmentIndexInfo*)(pInputAttachmentIndexInfo),
                     readStreamPtrPtr);
-                if (pInputAttachmentIndexInfo) {
-                    transform_tohost_VkRenderingInputAttachmentIndexInfo(
-                        globalstate,
-                        (VkRenderingInputAttachmentIndexInfo*)(pInputAttachmentIndexInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetRenderingInputAttachmentIndices((VkCommandBuffer)dispatchHandle,
                                                                 pInputAttachmentIndexInfo);
@@ -2588,10 +2449,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkRenderingInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                   (VkRenderingInfo*)(pRenderingInfo),
                                                   readStreamPtrPtr);
-                if (pRenderingInfo) {
-                    transform_tohost_VkRenderingInfo(globalstate,
-                                                     (VkRenderingInfo*)(pRenderingInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdBeginRenderingKHR(
                         pool, snapshotApiCallHandle,
@@ -2688,12 +2545,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                         readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                         (VkWriteDescriptorSet*)(pDescriptorWrites + i), readStreamPtrPtr);
                 }
-                if (pDescriptorWrites) {
-                    for (uint32_t i = 0; i < (uint32_t)descriptorWriteCount; ++i) {
-                        transform_tohost_VkWriteDescriptorSet(
-                            globalstate, (VkWriteDescriptorSet*)(pDescriptorWrites + i));
-                    }
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdPushDescriptorSetKHR((VkCommandBuffer)dispatchHandle,
                                                   pipelineBindPoint, layout, set,
@@ -2756,14 +2607,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkSubpassBeginInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                      (VkSubpassBeginInfo*)(pSubpassBeginInfo),
                                                      readStreamPtrPtr);
-                if (pRenderPassBegin) {
-                    transform_tohost_VkRenderPassBeginInfo(
-                        globalstate, (VkRenderPassBeginInfo*)(pRenderPassBegin));
-                }
-                if (pSubpassBeginInfo) {
-                    transform_tohost_VkSubpassBeginInfo(globalstate,
-                                                        (VkSubpassBeginInfo*)(pSubpassBeginInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdBeginRenderPass2KHR(
                         pool, snapshotApiCallHandle,
@@ -2793,14 +2636,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkSubpassEndInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkSubpassEndInfo*)(pSubpassEndInfo),
                                                    readStreamPtrPtr);
-                if (pSubpassBeginInfo) {
-                    transform_tohost_VkSubpassBeginInfo(globalstate,
-                                                        (VkSubpassBeginInfo*)(pSubpassBeginInfo));
-                }
-                if (pSubpassEndInfo) {
-                    transform_tohost_VkSubpassEndInfo(globalstate,
-                                                      (VkSubpassEndInfo*)(pSubpassEndInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdNextSubpass2KHR((VkCommandBuffer)dispatchHandle, pSubpassBeginInfo,
                                              pSubpassEndInfo);
@@ -2821,10 +2656,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkSubpassEndInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkSubpassEndInfo*)(pSubpassEndInfo),
                                                    readStreamPtrPtr);
-                if (pSubpassEndInfo) {
-                    transform_tohost_VkSubpassEndInfo(globalstate,
-                                                      (VkSubpassEndInfo*)(pSubpassEndInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdEndRenderPass2KHR((VkCommandBuffer)dispatchHandle, pSubpassEndInfo);
                 }
@@ -2908,10 +2739,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkRenderingAttachmentLocationInfo(
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkRenderingAttachmentLocationInfo*)(pLocationInfo), readStreamPtrPtr);
-                if (pLocationInfo) {
-                    transform_tohost_VkRenderingAttachmentLocationInfo(
-                        globalstate, (VkRenderingAttachmentLocationInfo*)(pLocationInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetRenderingAttachmentLocationsKHR((VkCommandBuffer)dispatchHandle,
                                                                 pLocationInfo);
@@ -2934,11 +2761,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkRenderingInputAttachmentIndexInfo*)(pInputAttachmentIndexInfo),
                     readStreamPtrPtr);
-                if (pInputAttachmentIndexInfo) {
-                    transform_tohost_VkRenderingInputAttachmentIndexInfo(
-                        globalstate,
-                        (VkRenderingInputAttachmentIndexInfo*)(pInputAttachmentIndexInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetRenderingInputAttachmentIndicesKHR((VkCommandBuffer)dispatchHandle,
                                                                    pInputAttachmentIndexInfo);
@@ -2964,10 +2786,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkDependencyInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkDependencyInfo*)(pDependencyInfo),
                                                    readStreamPtrPtr);
-                if (pDependencyInfo) {
-                    transform_tohost_VkDependencyInfo(globalstate,
-                                                      (VkDependencyInfo*)(pDependencyInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetEvent2KHR((VkCommandBuffer)dispatchHandle, event, pDependencyInfo);
                 }
@@ -3024,12 +2842,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                                                        (VkDependencyInfo*)(pDependencyInfos + i),
                                                        readStreamPtrPtr);
                 }
-                if (pDependencyInfos) {
-                    for (uint32_t i = 0; i < (uint32_t)eventCount; ++i) {
-                        transform_tohost_VkDependencyInfo(
-                            globalstate, (VkDependencyInfo*)(pDependencyInfos + i));
-                    }
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdWaitEvents2KHR(
                         pool, snapshotApiCallHandle,
@@ -3052,10 +2864,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkDependencyInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkDependencyInfo*)(pDependencyInfo),
                                                    readStreamPtrPtr);
-                if (pDependencyInfo) {
-                    transform_tohost_VkDependencyInfo(globalstate,
-                                                      (VkDependencyInfo*)(pDependencyInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdPipelineBarrier2KHR(
                         pool, snapshotApiCallHandle,
@@ -3100,10 +2908,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkCopyBufferInfo2(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                     (VkCopyBufferInfo2*)(pCopyBufferInfo),
                                                     readStreamPtrPtr);
-                if (pCopyBufferInfo) {
-                    transform_tohost_VkCopyBufferInfo2(globalstate,
-                                                       (VkCopyBufferInfo2*)(pCopyBufferInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdCopyBuffer2KHR((VkCommandBuffer)dispatchHandle, pCopyBufferInfo);
                 }
@@ -3123,10 +2927,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkCopyImageInfo2(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkCopyImageInfo2*)(pCopyImageInfo),
                                                    readStreamPtrPtr);
-                if (pCopyImageInfo) {
-                    transform_tohost_VkCopyImageInfo2(globalstate,
-                                                      (VkCopyImageInfo2*)(pCopyImageInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdCopyImage2KHR(
                         pool, snapshotApiCallHandle,
@@ -3148,10 +2948,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkCopyBufferToImageInfo2(
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkCopyBufferToImageInfo2*)(pCopyBufferToImageInfo), readStreamPtrPtr);
-                if (pCopyBufferToImageInfo) {
-                    transform_tohost_VkCopyBufferToImageInfo2(
-                        globalstate, (VkCopyBufferToImageInfo2*)(pCopyBufferToImageInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdCopyBufferToImage2KHR(
                         pool, snapshotApiCallHandle,
@@ -3174,10 +2970,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkCopyImageToBufferInfo2(
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkCopyImageToBufferInfo2*)(pCopyImageToBufferInfo), readStreamPtrPtr);
-                if (pCopyImageToBufferInfo) {
-                    transform_tohost_VkCopyImageToBufferInfo2(
-                        globalstate, (VkCopyImageToBufferInfo2*)(pCopyImageToBufferInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkCmdCopyImageToBuffer2KHR(
                         pool, snapshotApiCallHandle,
@@ -3200,10 +2992,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkBlitImageInfo2(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkBlitImageInfo2*)(pBlitImageInfo),
                                                    readStreamPtrPtr);
-                if (pBlitImageInfo) {
-                    transform_tohost_VkBlitImageInfo2(globalstate,
-                                                      (VkBlitImageInfo2*)(pBlitImageInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdBlitImage2KHR((VkCommandBuffer)dispatchHandle, pBlitImageInfo);
                 }
@@ -3223,10 +3011,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkResolveImageInfo2(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                       (VkResolveImageInfo2*)(pResolveImageInfo),
                                                       readStreamPtrPtr);
-                if (pResolveImageInfo) {
-                    transform_tohost_VkResolveImageInfo2(globalstate,
-                                                         (VkResolveImageInfo2*)(pResolveImageInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdResolveImage2KHR((VkCommandBuffer)dispatchHandle, pResolveImageInfo);
                 }
@@ -3294,10 +3078,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkBindDescriptorSetsInfo(
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkBindDescriptorSetsInfo*)(pBindDescriptorSetsInfo), readStreamPtrPtr);
-                if (pBindDescriptorSetsInfo) {
-                    transform_tohost_VkBindDescriptorSetsInfo(
-                        globalstate, (VkBindDescriptorSetsInfo*)(pBindDescriptorSetsInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdBindDescriptorSets2KHR((VkCommandBuffer)dispatchHandle,
                                                     pBindDescriptorSetsInfo);
@@ -3318,10 +3098,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkPushConstantsInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                       (VkPushConstantsInfo*)(pPushConstantsInfo),
                                                       readStreamPtrPtr);
-                if (pPushConstantsInfo) {
-                    transform_tohost_VkPushConstantsInfo(
-                        globalstate, (VkPushConstantsInfo*)(pPushConstantsInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdPushConstants2KHR((VkCommandBuffer)dispatchHandle, pPushConstantsInfo);
                 }
@@ -3341,10 +3117,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkPushDescriptorSetInfo(
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPushDescriptorSetInfo*)(pPushDescriptorSetInfo), readStreamPtrPtr);
-                if (pPushDescriptorSetInfo) {
-                    transform_tohost_VkPushDescriptorSetInfo(
-                        globalstate, (VkPushDescriptorSetInfo*)(pPushDescriptorSetInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdPushDescriptorSet2KHR((VkCommandBuffer)dispatchHandle,
                                                    pPushDescriptorSetInfo);
@@ -3367,11 +3139,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPushDescriptorSetWithTemplateInfo*)(pPushDescriptorSetWithTemplateInfo),
                     readStreamPtrPtr);
-                if (pPushDescriptorSetWithTemplateInfo) {
-                    transform_tohost_VkPushDescriptorSetWithTemplateInfo(
-                        globalstate,
-                        (VkPushDescriptorSetWithTemplateInfo*)(pPushDescriptorSetWithTemplateInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdPushDescriptorSetWithTemplate2KHR((VkCommandBuffer)dispatchHandle,
                                                                pPushDescriptorSetWithTemplateInfo);
@@ -3395,11 +3162,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkSetDescriptorBufferOffsetsInfoEXT*)(pSetDescriptorBufferOffsetsInfo),
                     readStreamPtrPtr);
-                if (pSetDescriptorBufferOffsetsInfo) {
-                    transform_tohost_VkSetDescriptorBufferOffsetsInfoEXT(
-                        globalstate,
-                        (VkSetDescriptorBufferOffsetsInfoEXT*)(pSetDescriptorBufferOffsetsInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDescriptorBufferOffsets2EXT((VkCommandBuffer)dispatchHandle,
                                                             pSetDescriptorBufferOffsetsInfo);
@@ -3425,11 +3187,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkBindDescriptorBufferEmbeddedSamplersInfoEXT*)(pBindDescriptorBufferEmbeddedSamplersInfo),
                     readStreamPtrPtr);
-                if (pBindDescriptorBufferEmbeddedSamplersInfo) {
-                    transform_tohost_VkBindDescriptorBufferEmbeddedSamplersInfoEXT(
-                        globalstate,
-                        (VkBindDescriptorBufferEmbeddedSamplersInfoEXT*)(pBindDescriptorBufferEmbeddedSamplersInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(
                         (VkCommandBuffer)dispatchHandle, pBindDescriptorBufferEmbeddedSamplersInfo);
@@ -3687,10 +3444,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkDebugUtilsLabelEXT(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                        (VkDebugUtilsLabelEXT*)(pLabelInfo),
                                                        readStreamPtrPtr);
-                if (pLabelInfo) {
-                    transform_tohost_VkDebugUtilsLabelEXT(globalstate,
-                                                          (VkDebugUtilsLabelEXT*)(pLabelInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdBeginDebugUtilsLabelEXT((VkCommandBuffer)dispatchHandle, pLabelInfo);
                 }
@@ -3723,10 +3476,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkDebugUtilsLabelEXT(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                        (VkDebugUtilsLabelEXT*)(pLabelInfo),
                                                        readStreamPtrPtr);
-                if (pLabelInfo) {
-                    transform_tohost_VkDebugUtilsLabelEXT(globalstate,
-                                                          (VkDebugUtilsLabelEXT*)(pLabelInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdInsertDebugUtilsLabelEXT((VkCommandBuffer)dispatchHandle, pLabelInfo);
                 }
@@ -4163,10 +3912,6 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 reservedunmarshal_VkCommandBufferBeginInfo(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                            (VkCommandBufferBeginInfo*)(pBeginInfo),
                                                            readStreamPtrPtr);
-                if (pBeginInfo) {
-                    transform_tohost_VkCommandBufferBeginInfo(
-                        globalstate, (VkCommandBufferBeginInfo*)(pBeginInfo));
-                }
                 if (CC_LIKELY(vk)) {
                     this->on_vkBeginCommandBufferAsyncGOOGLE(
                         pool, snapshotApiCallHandle,
