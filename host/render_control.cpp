@@ -1094,24 +1094,28 @@ static void rcTriggerWait(uint64_t eglsync_ptr,
                        thread_ptr, timeline);
         SyncThread::get()->triggerWaitVkQsri(vk::Boxed<VkImage>::fromRaw(eglsync_ptr), timeline);
     } else {
-        EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(eglsync_ptr);
+        // Only the guest handle is carried across the vsync task and SyncThread
+        // hops; the fence itself is looked up again when the wait actually runs.
+        bool isCompositionFence = false;
+        if (auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(eglsync_ptr)) {
+            isCompositionFence = fenceSync->isCompositionFence();
+        }
         FrameBuffer* fb = FrameBuffer::getFB();
-        if (fb && fenceSync && fenceSync->isCompositionFence()) {
-            fb->scheduleVsyncTask([eglsync_ptr, fenceSync, timeline, thread_ptr](uint64_t) {
-                (void)eglsync_ptr;
+        if (fb && isCompositionFence) {
+            fb->scheduleVsyncTask([eglsync_ptr, timeline, thread_ptr](uint64_t) {
                 (void)thread_ptr;
                 EGLSYNC_DPRINT(
-                    "vsync: eglsync=0x%llx fenceSync=%p thread_ptr=0x%llx "
+                    "vsync: eglsync=0x%llx thread_ptr=0x%llx "
                     "timeline=0x%llx",
-                    eglsync_ptr, fenceSync, thread_ptr, timeline);
-                SyncThread::get()->triggerWait(fenceSync, timeline);
+                    eglsync_ptr, thread_ptr, timeline);
+                SyncThread::get()->triggerWait(eglsync_ptr, timeline);
             });
         } else {
             EGLSYNC_DPRINT(
-                    "eglsync=0x%llx fenceSync=%p thread_ptr=0x%llx "
+                    "eglsync=0x%llx thread_ptr=0x%llx "
                     "timeline=0x%llx",
-                    eglsync_ptr, fenceSync, thread_ptr, timeline);
-            SyncThread::get()->triggerWait(fenceSync, timeline);
+                    eglsync_ptr, thread_ptr, timeline);
+            SyncThread::get()->triggerWait(eglsync_ptr, timeline);
         }
     }
 }
@@ -1122,10 +1126,16 @@ static void rcTriggerWait(uint64_t eglsync_ptr,
 // guest off the sync object created here.
 static void rcCreateSyncKHR(EGLenum type,
                             EGLint* attribs,
+                            uint32_t attribsSize,
                             uint32_t num_attribs,
                             int destroyWhenSignaled,
                             uint64_t* outSync,
-                            uint64_t* outSyncThread) {
+                            uint32_t outSyncSize,
+                            uint64_t* outSyncThread,
+                            uint32_t outSyncThreadSize) {
+    (void)attribs;
+    (void)attribsSize;
+    (void)num_attribs;
     // Usually we expect rcTriggerWait to be registered
     // at the beginning in rcGetRendererVersion, called
     // on init for all contexts.
@@ -1134,17 +1144,32 @@ static void rcCreateSyncKHR(EGLenum type,
     // rcTriggerWait is registered.
     gfxstream_sync_register_trigger_wait(rcTriggerWait);
 
+    uint64_t* safeOutSync = (outSync && outSyncSize >= sizeof(uint64_t)) ? outSync : nullptr;
+    uint64_t* safeOutSyncThread =
+        (outSyncThread && outSyncThreadSize >= sizeof(uint64_t)) ? outSyncThread : nullptr;
+
     FrameBuffer* fb = FrameBuffer::getFB();
+    if (!fb) {
+        if (safeOutSync) {
+            *safeOutSync = 0;
+        }
+        if (safeOutSyncThread) {
+            *safeOutSyncThread = 0;
+        }
+        return;
+    }
 
     fb->createEmulatedEglFenceSync(type,
                                    destroyWhenSignaled,
-                                   outSync,
-                                   outSyncThread);
+                                   safeOutSync,
+                                   safeOutSyncThread);
 
     RenderThreadInfo* tInfo = RenderThreadInfo::get();
-    if (fb->hasEmulationGl() && tInfo && outSync && shouldEnableVsyncGatedSyncFences(fb->getFeatures())) {
-        auto fenceSync = reinterpret_cast<EmulatedEglFenceSync*>(outSync);
-        fenceSync->setIsCompositionFence(tInfo->m_isCompositionThread);
+    if (fb->hasEmulationGl() && tInfo && safeOutSync &&
+        shouldEnableVsyncGatedSyncFences(fb->getFeatures())) {
+        if (auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(*safeOutSync)) {
+            fenceSync->setIsCompositionFence(tInfo->m_isCompositionThread);
+        }
     }
 }
 
@@ -1165,7 +1190,7 @@ static EGLint rcClientWaitSyncKHR(uint64_t handle,
     EGLSYNC_DPRINT("handle=0x%lx flags=0x%x timeout=%" PRIu64,
                 handle, flags, timeout);
 
-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(handle);
+    auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(handle);
 
     if (!fenceSync) {
         EGLSYNC_DPRINT("fenceSync null, return condition satisfied");
@@ -1200,7 +1225,7 @@ static void rcWaitSyncKHR(uint64_t handle,
 
     EGLSYNC_DPRINT("handle=0x%lx flags=0x%x", handle, flags);
 
-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(handle);
+    auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(handle);
 
     if (!fenceSync) { return; }
 
@@ -1222,9 +1247,11 @@ static void rcWaitSyncKHR(uint64_t handle,
 }
 
 static int rcDestroySyncKHR(uint64_t handle) {
-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(handle);
+    auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(handle);
     if (!fenceSync) return 0;
-    fenceSync->decRef();
+    // Drops the guest's single creation reference at most once; the lookup
+    // reference held by |fenceSync| is released when it goes out of scope.
+    fenceSync->releaseGuestRef();
     return 0;
 }
 
@@ -1462,7 +1489,7 @@ static void rcReadColorBufferYUV(uint32_t colorBuffer,
 }
 
 static int rcIsSyncSignaled(uint64_t handle) {
-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(handle);
+    auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(handle);
     if (!fenceSync) return 1; // assume destroyed => signaled
     return fenceSync->isSignaled() ? 1 : 0;
 }
@@ -1603,9 +1630,11 @@ static void rcComposeAsyncWithoutPost(uint32_t bufferSize, void* buffer) {
 }
 
 static void rcDestroySyncKHRAsync(uint64_t handle) {
-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(handle);
+    auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(handle);
     if (!fenceSync) return;
-    fenceSync->decRef();
+    // Drops the guest's single creation reference at most once; the lookup
+    // reference held by |fenceSync| is released when it goes out of scope.
+    fenceSync->releaseGuestRef();
 }
 
 static int rcReadColorBufferDMA(uint32_t colorBuffer,

@@ -5495,11 +5495,14 @@ std::vector<HandleType> FrameBuffer::Impl::destroyEmulatedEglWindowSurfaceLocked
 
 void FrameBuffer::Impl::createEmulatedEglFenceSync(EGLenum type, int destroyWhenSignaled,
                                                    uint64_t* outSync, uint64_t* outSyncThread) {
+    // Never return the raw host SyncThread* heap address to the guest; rcTriggerWait only
+    // checks for low Vulkan sentinels (1, 2) and dispatches via SyncThread::get() directly.
+    constexpr uint64_t kEmulatedSyncThreadToken = 0x1000ULL;
     if (outSync) {
         *outSync = 0;
     }
     if (outSyncThread) {
-        *outSyncThread = reinterpret_cast<uint64_t>(SyncThread::get());
+        *outSyncThread = SyncThread::get() ? kEmulatedSyncThreadToken : 0;
     }
 
     if (m_emulationGl) {
@@ -5761,14 +5764,12 @@ void FrameBuffer::Impl::swapTexturesAndUpdateColorBuffer(uint32_t p_colorbuffer,
 }
 
 void FrameBuffer::Impl::asyncWaitForGpuWithCb(uint64_t eglsync, FenceCompletionCallback cb) {
-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(eglsync);
-
-    if (!fenceSync) {
+    if (!EmulatedEglFenceSync::acquireFromHandle(eglsync)) {
         GFXSTREAM_ERROR("err: fence sync 0x%llx not found", (unsigned long long)eglsync);
         return;
     }
 
-    SyncThread::get()->triggerWaitWithCompletionCallback(fenceSync, std::move(cb));
+    SyncThread::get()->triggerWaitWithCompletionCallback(eglsync, std::move(cb));
 }
 
 const gl::GLESv2Dispatch* FrameBuffer::Impl::getGles2Dispatch() {

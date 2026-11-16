@@ -15,13 +15,13 @@
 */
 #include "emulated_egl_fence_sync.h"
 
-#include <unordered_set>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
 
 #include "OpenGLESDispatch/DispatchTables.h"
 #include "OpenGLESDispatch/EGLDispatch.h"
 #include "render_thread_info_gl.h"
-#include "stale_ptr_registry.h"
-#include "gfxstream/containers/Lookup.h"
 #include "gfxstream/containers/StaticMap.h"
 #include "gfxstream/host/stream_utils.h"
 #include "gfxstream/synchronization/Lock.h"
@@ -31,9 +31,94 @@ namespace host {
 namespace gl {
 namespace {
 
-using gfxstream::base::AutoLock;
-using gfxstream::base::Lock;
 using gfxstream::base::StaticMap;
+
+// Maps the opaque handles handed to the guest to fences, so that host pointers
+// never cross the guest boundary. Fences register during create() and unregister
+// from their destructor.
+class FenceRegistry {
+  public:
+    uint64_t registerFence(EmulatedEglFenceSync* ptr, uint64_t* outHandle) {
+        gfxstream::base::AutoWriteLock lock(mLock);
+        uint64_t handle = mNextHandle++;
+        while (handle == 0 || mFences.find(handle) != mFences.end()) {
+            handle = mNextHandle++;
+        }
+        // Write *outHandle while holding mLock and before publishing |handle| in
+        // mFences so a concurrent destroy on |handle| observes the final mHandle
+        // in ~EmulatedEglFenceSync() and the creator never touches |ptr| after
+        // publication.
+        *outHandle = handle;
+        mFences[handle] = ptr;
+        return handle;
+    }
+
+    void unregisterFence(uint64_t handle, EmulatedEglFenceSync* ptr) {
+        gfxstream::base::AutoWriteLock lock(mLock);
+        // onLoad() may have dropped |handle|, or replaced it with a snapshot entry,
+        // while |ptr| was still alive: only remove the entry if it is still ours.
+        auto it = mFences.find(handle);
+        if (it != mFences.end() && it->second == ptr) {
+            mFences.erase(it);
+        }
+    }
+
+    // Returns the fence for |handle| with a reference taken on behalf of the
+    // caller, or null. The reference is taken while the lock is held: a fence only
+    // unregisters from its destructor, so a registered fence has not been freed
+    // yet, and tryIncRef() fails if its last reference is already gone.
+    EmulatedEglFenceSync* acquire(uint64_t handle) {
+        gfxstream::base::AutoReadLock lock(mLock);
+        auto it = mFences.find(handle);
+        if (it == mFences.end() || !it->second || !it->second->tryIncRef()) {
+            return nullptr;
+        }
+        return it->second;
+    }
+
+    void onSave(gfxstream::Stream* stream) {
+        gfxstream::base::AutoReadLock lock(mLock);
+        saveCollection(
+            stream, mFences,
+            [](gfxstream::Stream* stream,
+               const std::pair<uint64_t, EmulatedEglFenceSync*>& entry) {
+                stream->putBe64(entry.first);
+            });
+    }
+
+    void onLoad(gfxstream::Stream* stream) {
+        gfxstream::base::AutoWriteLock lock(mLock);
+        // The snapshot replaces the guest, and its handles come from the same
+        // numbering as the fences created before the load, so those must not stay
+        // reachable: a restored handle would otherwise resolve to an unrelated
+        // fence. Fences that are still alive are left to whoever holds references
+        // on them, but can no longer be found (or released) through their handle.
+        mFences.clear();
+        uint64_t maxHandle = 0;
+        loadCollection(
+            stream, &mFences,
+            [&maxHandle](gfxstream::Stream* stream) {
+                uint64_t handle = stream->getBe64();
+                if (handle > maxHandle) {
+                    maxHandle = handle;
+                }
+                return std::make_pair(handle, static_cast<EmulatedEglFenceSync*>(nullptr));
+            });
+        if (maxHandle >= mNextHandle && maxHandle < UINT64_MAX) {
+            mNextHandle = maxHandle + 1;
+        }
+    }
+
+  private:
+    mutable gfxstream::base::ReadWriteLock mLock;
+    uint64_t mNextHandle = 1;
+    std::unordered_map<uint64_t, EmulatedEglFenceSync*> mFences;
+};
+
+FenceRegistry* sFenceRegistry() {
+    static FenceRegistry* s = new FenceRegistry;
+    return s;
+}
 
 // Timeline class is meant to delete native fences after the
 // sync device has incremented the timeline.  We assume a
@@ -59,19 +144,25 @@ class Timeline {
     }
 
     void sweep() {
-        mFences.eraseIf([time = mTime.load()](EmulatedEglFenceSync* fence, int fenceTime) {
-            EmulatedEglFenceSync* actual = EmulatedEglFenceSync::getFromHandle((uint64_t)(uintptr_t)fence);
-            if (!actual) return true;
-
-            bool shouldErase = fenceTime <= time;
-            if (shouldErase) {
-                if (!actual->decRef() &&
-                    actual->shouldDestroyWhenSignaled()) {
-                    actual->decRef();
+        std::vector<EmulatedEglFenceSync*> expired;
+        mFences.eraseIf(
+            [time = mTime.load(), &expired](EmulatedEglFenceSync* fence, int fenceTime) {
+                if (fenceTime > time) {
+                    return false;
                 }
+                expired.push_back(fence);
+                return true;
+            });
+
+        for (EmulatedEglFenceSync* fence : expired) {
+            // Timeline owns a reference on |fence| until decRef() below, keeping
+            // |fence| alive while checking shouldDestroyWhenSignaled() and
+            // dropping the guest creation reference (at most once).
+            if (fence->shouldDestroyWhenSignaled()) {
+                fence->releaseGuestRef();
             }
-            return shouldErase;
-        });
+            fence->decRef();
+        }
     }
 
   private:
@@ -92,24 +183,39 @@ void EmulatedEglFenceSync::incrementTimelineAndDeleteOldFences() {
 }
 
 // static
-std::unique_ptr<EmulatedEglFenceSync> EmulatedEglFenceSync::create(
+uint64_t EmulatedEglFenceSync::create(
         EGLDisplay display,
         bool hasNativeFence,
         bool destroyWhenSignaled) {
+    // Assumes that there is a valid + current OpenGL context.
+    assert(RenderThreadInfoGl::get());
+
     auto sync = s_egl.eglCreateSyncKHR(display, EGL_SYNC_FENCE_KHR, nullptr);
     if (sync == EGL_NO_SYNC_KHR) {
         GFXSTREAM_ERROR("Failed to create EGL fence sync: %d", s_egl.eglGetError());
-        return nullptr;
+        return 0;
     }
 
     // This MUST be present, or we get a deadlock effect.
     s_gles2.glFlush();
 
-    return std::unique_ptr<EmulatedEglFenceSync>(
-        new EmulatedEglFenceSync(display,
-                                 sync,
-                                 hasNativeFence,
-                                 destroyWhenSignaled));
+    auto* fence = new EmulatedEglFenceSync(display,
+                                           sync,
+                                           hasNativeFence,
+                                           destroyWhenSignaled);
+
+    // Publish the handle only after |fence| is completely initialized (including
+    // its initial refcount). registerFence() stores |fence->mHandle| while
+    // holding FenceRegistry::mLock, so once registerFence() returns, |fence|
+    // must not be touched unless we still hold Timeline's separate reference.
+    const uint64_t handle = sFenceRegistry()->registerFence(fence, &fence->mHandle);
+    if (hasNativeFence) {
+        // |fence| started with mCount == 2 (guest ref + Timeline ref), and
+        // releaseGuestRef() can drop at most the guest ref, so |fence| stays
+        // alive until Timeline::sweep() drops its ref.
+        sTimeline()->addFence(fence);
+    }
+    return handle;
 }
 
 EmulatedEglFenceSync::EmulatedEglFenceSync(EGLDisplay display,
@@ -117,23 +223,12 @@ EmulatedEglFenceSync::EmulatedEglFenceSync(EGLDisplay display,
                                            bool hasNativeFence,
                                            bool destroyWhenSignaled)
     : mDestroyWhenSignaled(destroyWhenSignaled),
+      mCount(hasNativeFence ? 2 : 1),
       mDisplay(display),
-      mSync(sync) {
-
-    addToRegistry();
-
-    assert(mCount == 1);
-    if (hasNativeFence) {
-        incRef();
-        sTimeline()->addFence(this);
-    }
-
-    // Assumes that there is a valid + current OpenGL context
-    assert(RenderThreadInfoGl::get());
-}
+      mSync(sync) {}
 
 EmulatedEglFenceSync::~EmulatedEglFenceSync() {
-    removeFromRegistry();
+    sFenceRegistry()->unregisterFence(mHandle, this);
 }
 
 EGLint EmulatedEglFenceSync::wait(uint64_t timeout) {
@@ -178,28 +273,11 @@ void EmulatedEglFenceSync::destroy() {
 // the "signaled" status if referring to previous snapshot fences. It's
 // assumed that the GPU is long done with them.
 // 3. Avoid name collisions where a new EmulatedEglFenceSync object is created
-// that has the same uint64_t casting as a EmulatedEglFenceSync object from a previous
-// snapshot.
-
-// Maintain a StalePtrRegistry<EmulatedEglFenceSync>:
-static StalePtrRegistry<EmulatedEglFenceSync>* sFenceRegistry() {
-    static StalePtrRegistry<EmulatedEglFenceSync>* s = new StalePtrRegistry<EmulatedEglFenceSync>;
-    return s;
-}
-
-// static
-void EmulatedEglFenceSync::addToRegistry() {
-    sFenceRegistry()->addPtr(this);
-}
-
-// static
-void EmulatedEglFenceSync::removeFromRegistry() {
-    sFenceRegistry()->removePtr(this);
-}
+// that has the same uint64_t handle as an EmulatedEglFenceSync object from a previous
+// snapshot, and never expose raw host heap pointers to the guest.
 
 // static
 void EmulatedEglFenceSync::onSave(gfxstream::Stream* stream) {
-    sFenceRegistry()->makeCurrentPtrsStale();
     sFenceRegistry()->onSave(stream);
 }
 
@@ -209,8 +287,8 @@ void EmulatedEglFenceSync::onLoad(gfxstream::Stream* stream) {
 }
 
 // static
-EmulatedEglFenceSync* EmulatedEglFenceSync::getFromHandle(uint64_t handle) {
-    return sFenceRegistry()->getPtr(handle);
+EmulatedEglFenceSync::Ref EmulatedEglFenceSync::acquireFromHandle(uint64_t handle) {
+    return Ref(sFenceRegistry()->acquire(handle));
 }
 
 }  // namespace gl

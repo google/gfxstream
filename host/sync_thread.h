@@ -67,18 +67,20 @@ class SyncThread : public gfxstream::base::Thread {
     void triggerWaitVk(vk::Boxed<VkFence> vkFence, uint64_t timeline);
 
 #if GFXSTREAM_ENABLE_HOST_GLES
-    // |triggerWait|: async wait with a given EmulatedEglFenceSync object.
+    // |triggerWait|: async wait with a given EmulatedEglFenceSync object,
+    // identified by its guest-visible handle. The fence is looked up (and kept
+    // referenced) only for the duration of the wait itself; if it no longer
+    // exists by then, the wait completes immediately.
     // We use the wait() method to do a eglClientWaitSyncKHR.
     // After wait is over, the timeline will be incremented,
     // which should signal the guest-side fence FD.
     // This method is how the goldfish sync virtual device
     // knows when to increment timelines / signal native fence FD's.
-    void triggerWait(gl::EmulatedEglFenceSync* fenceSync, uint64_t timeline);
+    void triggerWait(uint64_t fenceHandle, uint64_t timeline);
 
     // For use with virtio-gpu and async fence completion callback. This is async like triggerWait,
     // but takes a fence completion callback instead of incrementing some timeline directly.
-    void triggerWaitWithCompletionCallback(gl::EmulatedEglFenceSync* fenceSync,
-                                           FenceCompletionCallback);
+    void triggerWaitWithCompletionCallback(uint64_t fenceHandle, FenceCompletionCallback);
 
     // |initSyncContext| creates an EGL context expressly for calling
     // eglClientWaitSyncKHR in the processing caused by |triggerWait|.
@@ -86,7 +88,7 @@ class SyncThread : public gfxstream::base::Thread {
     // - Triggers a |SyncThreadCmd| with op code |SYNC_THREAD_EGL_INIT|
     void initSyncEGLContext();
 
-    void doSyncWait(gl::EmulatedEglFenceSync* fenceSync, std::function<void()> onComplete);
+    void doSyncWait(uint64_t fenceHandle, std::function<void()> onComplete);
 #endif
 
     // This increments the timeline after the QSRI completes.

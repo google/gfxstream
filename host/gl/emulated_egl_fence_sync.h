@@ -60,13 +60,14 @@ namespace gl {
 //     to destroy it.
 class EmulatedEglFenceSync {
   public:
-    // The constructor wraps eglCreateSyncKHR on the host OpenGL driver.
+    // Creates a fence wrapping eglCreateSyncKHR on the host OpenGL driver and
+    // returns its opaque guest-visible handle, or 0 on failure.
     // |hasNativeFence| specifies whether this sync object
     // is of EGL_SYNC_NATIVE_FENCE_ANDROID nature (2), and
     // |destroyWhenSignaled| specifies whether or not to destroy
     // the sync object when the native fence FD becomes signaled (3).
-    static std::unique_ptr<EmulatedEglFenceSync> create(
-        EGLSyncKHR sync,
+    static uint64_t create(
+        EGLDisplay display,
         bool hasNativeFence,
         bool destroyWhenSignaled);
 
@@ -101,9 +102,23 @@ class EmulatedEglFenceSync {
     // we need to explicitly manipulate the reference count in order to
     // satisfy (1,2,3) above.
     void incRef() { assert(mCount > 0); ++mCount; }
+    // Like incRef(), but for callers that do not hold a reference yet: fails once
+    // the last reference has been dropped, i.e. while the fence is being destroyed.
+    bool tryIncRef() {
+        int count = mCount.load();
+        while (count > 0) {
+            if (mCount.compare_exchange_weak(count, count + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
     bool decRef() {
-        assert(mCount > 0);
-        if (mCount == 1 || --mCount == 0) {
+        // The count has to reach 0 before destruction starts, so that tryIncRef()
+        // cannot revive a fence that is being destroyed.
+        const int prev = mCount.fetch_sub(1);
+        assert(prev > 0);
+        if (prev == 1) {
             // destroy() here would delay calls to eglDestroySyncKHR
             // in the host driver until all waits have completed,
             // which is a bit different from simply allowing concurrent calls.
@@ -122,19 +137,37 @@ class EmulatedEglFenceSync {
         return false;
     }
 
+    // Drops the single guest creation reference at most once so that duplicate
+    // rcDestroySyncKHR / rcDestroySyncKHRAsync calls (or a Timeline sweep racing
+    // with guest destruction) cannot steal another holder's reference.
+    bool releaseGuestRef() {
+        if (!mGuestRefReleased.exchange(true, std::memory_order_acq_rel)) {
+            return decRef();
+        }
+        return false;
+    }
+
     void setIsCompositionFence(bool isComposition) {
-        mIsCompositionFence = isComposition;
+        mIsCompositionFence.store(isComposition, std::memory_order_relaxed);
     }
 
     bool isCompositionFence() const {
-        return mIsCompositionFence;
+        return mIsCompositionFence.load(std::memory_order_relaxed);
     }
 
-    // Tracks current active set of fences. Useful for snapshotting.
-    void addToRegistry();
-    void removeFromRegistry();
+    uint64_t handle() const { return mHandle; }
 
-    static EmulatedEglFenceSync* getFromHandle(uint64_t handle);
+    // A held reference to a fence, dropped with decRef() when it goes out of scope.
+    struct RefReleaser {
+        void operator()(EmulatedEglFenceSync* fence) const { fence->decRef(); }
+    };
+    using Ref = std::unique_ptr<EmulatedEglFenceSync, RefReleaser>;
+
+    // Looks up the fence for a guest-visible |handle| and takes a reference on it
+    // while the registry is locked, so that it cannot be destroyed between the
+    // lookup and its use. Returns null for handles that are unknown, already
+    // destroyed, or restored from a snapshot.
+    static Ref acquireFromHandle(uint64_t handle);
 
     // Functions for snapshotting all fence state at once
     static void onSave(gfxstream::Stream* stream);
@@ -146,8 +179,10 @@ class EmulatedEglFenceSync {
                          bool hasNativeFence,
                          bool destroyWhenSignaled);
 
+    uint64_t mHandle = 0;
     bool mDestroyWhenSignaled;
-    std::atomic<int> mCount {1};
+    std::atomic<int> mCount;
+    std::atomic<bool> mGuestRefReleased {false};
 
     // EGL state needed for calling OpenGL sync operations.
     EGLDisplay mDisplay;
@@ -155,7 +190,7 @@ class EmulatedEglFenceSync {
 
     // Whether this fence was against composition, in which case
     // we should make this wait till next vsync.
-    bool mIsCompositionFence = false;
+    std::atomic<bool> mIsCompositionFence {false};
 
     // destroy() wraps eglDestroySyncKHR. This is private, because we need
     // careful control of when eglDestroySyncKHR is actually called.

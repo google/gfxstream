@@ -71,6 +71,7 @@ rcCreateSyncKHR
     len glsync_out sizeof(uint64_t)
     dir syncthread_out out
     len syncthread_out sizeof(uint64_t)
+    flag server_add_size_param_for_buffers
     decoder_check var_num_attribs <= size_attribs && size_glsync_out >= sizeof(uint64_t) && size_syncthread_out >= sizeof(uint64_t)
 
 rcCompose

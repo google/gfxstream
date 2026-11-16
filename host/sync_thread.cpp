@@ -128,14 +128,13 @@ SyncThread::~SyncThread() {
 }
 
 #if GFXSTREAM_ENABLE_HOST_GLES
-void SyncThread::triggerWait(EmulatedEglFenceSync* fenceSync,
-                             uint64_t timeline) {
+void SyncThread::triggerWait(uint64_t fenceHandle, uint64_t timeline) {
     std::stringstream ss;
-    ss << "triggerWait fenceSyncInfo=0x" << std::hex << reinterpret_cast<uintptr_t>(fenceSync)
+    ss << "triggerWait fenceSyncHandle=0x" << std::hex << fenceHandle
        << " timeline=0x" << std::hex << timeline;
     sendAsync(
-        [fenceSync, timeline, this](WorkerId) {
-            doSyncWait(fenceSync, [timeline] {
+        [fenceHandle, timeline, this](WorkerId) {
+            doSyncWait(fenceHandle, [timeline] {
                 DPRINT("wait done (with fence), use goldfish sync timeline inc");
                 gfxstream_sync_timeline_inc(timeline, kTimelineInterval);
             });
@@ -143,12 +142,14 @@ void SyncThread::triggerWait(EmulatedEglFenceSync* fenceSync,
         ss.str());
 }
 
-void SyncThread::triggerWaitWithCompletionCallback(EmulatedEglFenceSync* fenceSync, FenceCompletionCallback cb) {
+void SyncThread::triggerWaitWithCompletionCallback(uint64_t fenceHandle,
+                                                   FenceCompletionCallback cb) {
     std::stringstream ss;
-    ss << "triggerWaitWithCompletionCallback fenceSyncInfo=0x" << std::hex
-       << reinterpret_cast<uintptr_t>(fenceSync);
+    ss << "triggerWaitWithCompletionCallback fenceSyncHandle=0x" << std::hex << fenceHandle;
     sendAsync(
-        [fenceSync, cb = std::move(cb), this](WorkerId) { doSyncWait(fenceSync, std::move(cb)); },
+        [fenceHandle, cb = std::move(cb), this](WorkerId) {
+            doSyncWait(fenceHandle, std::move(cb));
+        },
         ss.str());
 }
 
@@ -210,23 +211,29 @@ void SyncThread::initSyncEGLContext() {
     mWorkerThreadPool.waitAllItems();
 }
 
-void SyncThread::doSyncWait(EmulatedEglFenceSync* fenceSync, std::function<void()> onComplete) {
+void SyncThread::doSyncWait(uint64_t fenceHandle, std::function<void()> onComplete) {
     DPRINT("enter");
 
-    if (!EmulatedEglFenceSync::getFromHandle((uint64_t)(uintptr_t)fenceSync)) {
-        if (onComplete) {
-            onComplete();
-        }
-        return;
-    }
-    // We shouldn't use EmulatedEglFenceSync to wait, when SyncThread is initialized
-    // without GL enabled, because EmulatedEglFenceSync uses EGL/GLES.
-    SYNC_THREAD_CHECK(mHasGl);
-
     EGLint wait_result = 0x0;
+    {
+        // Keep the fence referenced across the wait so that a concurrent destroy
+        // cannot free it underneath us. Drop the wait reference before
+        // incrementTimelineAndDeleteOldFences() below so an expired fence can be
+        // destroyed immediately during the timeline sweep.
+        auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(fenceHandle);
+        if (!fenceSync) {
+            if (onComplete) {
+                onComplete();
+            }
+            return;
+        }
+        // We shouldn't use EmulatedEglFenceSync to wait, when SyncThread is initialized
+        // without GL enabled, because EmulatedEglFenceSync uses EGL/GLES.
+        SYNC_THREAD_CHECK(mHasGl);
 
-    DPRINT("wait on sync obj: %p", fenceSync);
-    wait_result = fenceSync->wait(kDefaultTimeoutNsecs);
+        DPRINT("wait on sync obj: %p", fenceSync.get());
+        wait_result = fenceSync->wait(kDefaultTimeoutNsecs);
+    }
 
     DPRINT(
         "done waiting, with wait result=0x%x. "
@@ -236,7 +243,7 @@ void SyncThread::doSyncWait(EmulatedEglFenceSync* fenceSync, std::function<void(
     if (wait_result != EGL_CONDITION_SATISFIED_KHR) {
         EGLint error = gl::s_egl.eglGetError();
         DPRINT("error: eglClientWaitSync abnormal exit 0x%x. sync handle 0x%llx. egl error = %#x\n",
-               wait_result, (unsigned long long)fenceSync, error);
+               wait_result, (unsigned long long)fenceHandle, error);
         (void)error;
     }
 

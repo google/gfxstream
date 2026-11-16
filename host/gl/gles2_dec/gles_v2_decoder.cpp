@@ -177,9 +177,11 @@ int GLESv2Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
     glFinishRoundTrip = s_glFinishRoundTrip;
     glMapBufferRangeAEMU = s_glMapBufferRangeAEMU;
     glUnmapBufferAEMU = s_glUnmapBufferAEMU;
+    glUnmapBufferAsyncAEMU = s_glUnmapBufferAEMU;
     glMapBufferRangeDMA = s_glMapBufferRangeDMA;
     glUnmapBufferDMA = s_glUnmapBufferDMA;
     glFlushMappedBufferRangeAEMU = s_glFlushMappedBufferRangeAEMU;
+    glFlushMappedBufferRangeAEMU2 = s_glFlushMappedBufferRangeAEMU;
     glMapBufferRangeDirect = s_glMapBufferRangeDirect;
     glUnmapBufferDirect = s_glUnmapBufferDirect;
     glFlushMappedBufferRangeDirect = s_glFlushMappedBufferRangeDirect;
@@ -449,11 +451,21 @@ void GLESv2Decoder::s_glDrawElementsOffsetNullAEMU(void *self, GLenum mode, GLsi
     ctx->glDrawElementsNullAEMU(mode, count, type, SafePointerFromUInt(offset));
 }
 
-void GLESv2Decoder::s_glMapBufferRangeAEMU(void* self, GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access, void* mapped)
+void GLESv2Decoder::s_glMapBufferRangeAEMU(void* self, GLenum target, GLintptr offset,
+                                           GLsizeiptr length, GLbitfield access, void* mapped,
+                                           uint32_t mapped_size)
 {
     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
-    if (length < 0) {
-        GFXSTREAM_ERROR("%s: invalid negative length %td", __func__, static_cast<ptrdiff_t>(length));
+    if (mapped && mapped_size > 0) {
+        memset(mapped, 0, mapped_size);
+    }
+    if (offset < 0 || length < 0 ||
+        static_cast<uint64_t>(length) > static_cast<uint64_t>(mapped_size) ||
+        (length > 0 && !mapped)) {
+        GFXSTREAM_ERROR(
+            "%s: invalid buffer mapping bounds: offset=%lld length=%lld mapped=%p mapped_size=%u",
+            __func__, static_cast<long long>(offset), static_cast<long long>(length), mapped,
+            mapped_size);
         ctx->setGLerror(GL_INVALID_VALUE);
         return;
     }
@@ -462,12 +474,6 @@ void GLESv2Decoder::s_glMapBufferRangeAEMU(void* self, GLenum target, GLintptr o
          (!(access & GL_MAP_INVALIDATE_RANGE_BIT) &&
           !(access & GL_MAP_INVALIDATE_BUFFER_BIT)))) {
         if (length == 0) {
-            return;
-        }
-        if (!mapped) {
-            GFXSTREAM_ERROR("%s: null output buffer for length %td", __func__,
-                            static_cast<ptrdiff_t>(length));
-            ctx->setGLerror(GL_INVALID_VALUE);
             return;
         }
         void* gpu_ptr = ctx->glMapBufferRange(target, offset, length, access);
@@ -480,28 +486,44 @@ void GLESv2Decoder::s_glMapBufferRangeAEMU(void* self, GLenum target, GLintptr o
 
         memcpy(mapped, gpu_ptr, length);
         ctx->glUnmapBuffer(target);
-    } else {
-        // if writing while not wanting to preserve previous contents,
-        // let |mapped| stay as zero-initialized.
     }
 }
 
-void GLESv2Decoder::s_glUnmapBufferAEMU(void* self, GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access, void* guest_buffer, GLboolean* out_res)
+void GLESv2Decoder::s_glUnmapBufferAEMU(void* self, GLenum target, GLintptr offset,
+                                        GLsizeiptr length, GLbitfield access, void* guest_buffer,
+                                        uint32_t guest_buffer_size, GLboolean* out_res,
+                                        uint32_t out_res_size)
 {
     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
-    if (!out_res) {
-        GFXSTREAM_ERROR("%s: null out_res pointer", __func__);
+    if (out_res && out_res_size > 0) {
+        memset(out_res, 0, out_res_size);
+    }
+    if (!out_res || out_res_size < sizeof(GLboolean)) {
+        GFXSTREAM_ERROR("%s: invalid out_res buffer: out_res=%p out_res_size=%u", __func__,
+                        out_res, out_res_size);
         ctx->setGLerror(GL_INVALID_VALUE);
         return;
     }
-    *out_res = GL_TRUE;
 
-    if (length < 0) {
-        GFXSTREAM_ERROR("%s: invalid negative length %td", __func__, static_cast<ptrdiff_t>(length));
+    // A write unmap without a guest buffer has nothing to copy, which is only
+    // expected for an empty range, or for GL_MAP_FLUSH_EXPLICIT_BIT mappings whose
+    // data is uploaded by the explicit flushes instead.
+    if (offset < 0 || length < 0 ||
+        ((access & GL_MAP_WRITE_BIT) && guest_buffer != nullptr &&
+         static_cast<uint64_t>(length) > static_cast<uint64_t>(guest_buffer_size)) ||
+        ((access & GL_MAP_WRITE_BIT) && guest_buffer == nullptr && length > 0 &&
+         !(access & GL_MAP_FLUSH_EXPLICIT_BIT))) {
+        GFXSTREAM_ERROR(
+            "%s: invalid unmap bounds: offset=%lld length=%lld guest_buffer=%p "
+            "guest_buffer_size=%u",
+            __func__, static_cast<long long>(offset), static_cast<long long>(length),
+            guest_buffer, guest_buffer_size);
         *out_res = GL_FALSE;
         ctx->setGLerror(GL_INVALID_VALUE);
         return;
     }
+
+    *out_res = GL_TRUE;
 
     if (access & GL_MAP_WRITE_BIT) {
         if (!guest_buffer || length == 0) {
@@ -628,10 +650,20 @@ void GLESv2Decoder::s_glUnmapBufferDirect(void* self, GLenum target, GLintptr of
     }
 }
 
-void GLESv2Decoder::s_glFlushMappedBufferRangeAEMU(void* self, GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access, void* guest_buffer) {
+void GLESv2Decoder::s_glFlushMappedBufferRangeAEMU(void* self, GLenum target, GLintptr offset,
+                                                   GLsizeiptr length, GLbitfield access,
+                                                   void* guest_buffer,
+                                                   uint32_t guest_buffer_size) {
     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
-    if (length < 0) {
-        GFXSTREAM_ERROR("%s: invalid negative length %td", __func__, static_cast<ptrdiff_t>(length));
+    if (offset < 0 || length < 0 ||
+        (length > 0 &&
+         (!guest_buffer ||
+          static_cast<uint64_t>(length) > static_cast<uint64_t>(guest_buffer_size)))) {
+        GFXSTREAM_ERROR(
+            "%s: invalid flush bounds: offset=%lld length=%lld guest_buffer=%p "
+            "guest_buffer_size=%u",
+            __func__, static_cast<long long>(offset), static_cast<long long>(length),
+            guest_buffer, guest_buffer_size);
         ctx->setGLerror(GL_INVALID_VALUE);
         return;
     }
