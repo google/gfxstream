@@ -19,6 +19,8 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -59,6 +61,7 @@
 #include "render_channel_impl.h"
 #include "render_control.h"
 #include "render_thread_info.h"
+#include "sync_thread.h"
 #include "renderer_impl.h"
 #include "virtio_gpu_context.h"
 #include "gfxstream/host/address_space_device.h"
@@ -2575,9 +2578,9 @@ TEST_F(FrameBufferTest, CreateEmulatedEglFenceSyncWithoutCurrentContext) {
     EXPECT_EQ(1u, glInfo.m_contextSet.size());
     EXPECT_EQ(1u, glInfo.m_windowSet.size());
 
-    gl::EmulatedEglFenceSync* fenceSync = gl::EmulatedEglFenceSync::getFromHandle(sync);
+    auto fenceSync = gl::EmulatedEglFenceSync::acquireFromHandle(sync);
     ASSERT_NE(nullptr, fenceSync);
-    fenceSync->decRef();
+    fenceSync->releaseGuestRef();
 
     mFb->drainGlRenderThreadResources();
     EXPECT_EQ(nullptr, glInfo.currContext);
@@ -7075,6 +7078,768 @@ TEST(FrameBufferInitWaitTest, SetShuttingDownUnblocksWaitUntilInitializedAfterRe
 
 TEST_F(FrameBufferTest, WaitUntilInitializedReturnsTrueWhenInitialized) {
     EXPECT_TRUE(FrameBuffer::waitUntilInitialized(std::chrono::milliseconds(50)));
+}
+
+class GuardedReplyStream : public IOStream {
+   public:
+    static constexpr size_t kGuardSize = 64;
+    static constexpr uint8_t kPoisonByte = 0xAA;
+    static constexpr uint8_t kGuardByte = 0x5A;
+
+    GuardedReplyStream() : IOStream(0) {}
+
+    void reset() {
+        m_buf = nullptr;
+        m_bufsize = 0;
+        m_free = 0;
+        mLastRequestedSize = 0;
+        mBuffer.clear();
+        mLastCommitted.clear();
+    }
+
+    void* allocBuffer(size_t minSize) override {
+        mLastRequestedSize = minSize;
+        mBuffer.assign(minSize + kGuardSize, kPoisonByte);
+        std::fill(mBuffer.begin() + minSize, mBuffer.end(), kGuardByte);
+        return mBuffer.data();
+    }
+
+    int commitBuffer(size_t size) override {
+        mLastCommitted.assign(mBuffer.begin(), mBuffer.begin() + size);
+        m_bufsize = 0;
+        return 0;
+    }
+
+    int writeFully(const void*, size_t) override { return 0; }
+    const unsigned char* readFully(void*, size_t) override { return nullptr; }
+    void* getDmaForReading(uint64_t) override { return nullptr; }
+    void unlockDma(uint64_t) override {}
+
+    bool guardIntact() const {
+        if (mBuffer.size() < mLastRequestedSize + kGuardSize) {
+            return true;
+        }
+        for (size_t i = mLastRequestedSize; i < mLastRequestedSize + kGuardSize; ++i) {
+            if (mBuffer[i] != kGuardByte) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const std::vector<uint8_t>& lastCommitted() const { return mLastCommitted; }
+
+   protected:
+    const unsigned char* readRaw(void*, size_t*) override { return nullptr; }
+    void onSave(gfxstream::Stream*) override {}
+    unsigned char* onLoad(gfxstream::Stream*) override { return nullptr; }
+
+   private:
+    size_t mLastRequestedSize = 0;
+    std::vector<uint8_t> mBuffer;
+    std::vector<uint8_t> mLastCommitted;
+};
+
+TEST_F(FrameBufferTest, Gles2AemuBufferMappingBoundsAndZeroInit) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
+    GuardedReplyStream ioStream;
+    ChecksumCalculator checksumCalc;
+
+    GLuint vbo = 0;
+    gl2.glGenBuffers_dec(&gl2, 1, &vbo);
+    ASSERT_NE(0u, vbo);
+    gl2.glBindBuffer(GL_ARRAY_BUFFER, vbo);
+
+    std::vector<uint8_t> initData(64);
+    for (size_t i = 0; i < initData.size(); ++i) {
+        initData[i] = static_cast<uint8_t>(0x10 + i);
+    }
+    gl2.glBufferData(GL_ARRAY_BUFFER, initData.size(), initData.data(), GL_DYNAMIC_DRAW);
+    (void)gl2.getGLerror();
+
+    // 1. OP_glMapBufferRangeAEMU: length > size_mapped must not overflow reply allocation and must
+    // zero-initialize the reply buffer.
+    {
+        ioStream.reset();
+        uint32_t packet[7] = {
+            OP_glMapBufferRangeAEMU,
+            28,               // packetLen
+            GL_ARRAY_BUFFER,  // target
+            0,                // offset
+            64,               // length (> size_mapped)
+            GL_MAP_READ_BIT,  // access
+            32,               // size_mapped
+        };
+        EXPECT_EQ(sizeof(packet), gl2.decode(packet, sizeof(packet), &ioStream, &checksumCalc));
+        EXPECT_TRUE(ioStream.guardIntact());
+        ASSERT_EQ(32u, ioStream.lastCommitted().size());
+        EXPECT_EQ(std::vector<uint8_t>(32, 0u), ioStream.lastCommitted());
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+    }
+
+    // 2. OP_glMapBufferRangeAEMU: size_mapped == 0 with length > 0 must not dereference nullptr.
+    {
+        ioStream.reset();
+        uint32_t packet[7] = {
+            OP_glMapBufferRangeAEMU,
+            28,
+            GL_ARRAY_BUFFER,
+            0,
+            16,
+            GL_MAP_READ_BIT,
+            0,  // size_mapped == 0
+        };
+        EXPECT_EQ(sizeof(packet), gl2.decode(packet, sizeof(packet), &ioStream, &checksumCalc));
+        EXPECT_TRUE(ioStream.guardIntact());
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+    }
+
+    // 3. OP_glMapBufferRangeAEMU: size_mapped > length must copy length bytes and zero-fill tail
+    // instead of leaking stale host heap bytes.
+    {
+        ioStream.reset();
+        uint32_t packet[7] = {
+            OP_glMapBufferRangeAEMU,
+            28,
+            GL_ARRAY_BUFFER,
+            0,
+            16,  // length
+            GL_MAP_READ_BIT,
+            48,  // size_mapped (> length)
+        };
+        EXPECT_EQ(sizeof(packet), gl2.decode(packet, sizeof(packet), &ioStream, &checksumCalc));
+        EXPECT_TRUE(ioStream.guardIntact());
+        ASSERT_EQ(48u, ioStream.lastCommitted().size());
+        EXPECT_TRUE(std::equal(initData.begin(), initData.begin() + 16,
+                               ioStream.lastCommitted().begin()));
+        EXPECT_TRUE(std::all_of(ioStream.lastCommitted().begin() + 16,
+                                ioStream.lastCommitted().end(),
+                                [](uint8_t b) { return b == 0u; }));
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+    }
+
+    // 4. OP_glMapBufferRangeAEMU: write-invalidate or failed glMapBufferRange must zero-fill reply.
+    {
+        ioStream.reset();
+        uint32_t packet[7] = {
+            OP_glMapBufferRangeAEMU,
+            28,
+            GL_ARRAY_BUFFER,
+            0,
+            16,
+            GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT,
+            16,
+        };
+        EXPECT_EQ(sizeof(packet), gl2.decode(packet, sizeof(packet), &ioStream, &checksumCalc));
+        EXPECT_TRUE(ioStream.guardIntact());
+        EXPECT_EQ(std::vector<uint8_t>(16, 0u), ioStream.lastCommitted());
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+    }
+
+    // 5. OP_glUnmapBufferAEMU: length > size_guest_buffer must not read adjacent host memory, and
+    // size_out_res == 0 must not perform a 1-byte OOB write.
+    {
+        ioStream.reset();
+        std::vector<uint8_t> packet(32 + 16, 0xCC);
+        auto writeU32 = [&](size_t off, uint32_t val) {
+            std::memcpy(packet.data() + off, &val, sizeof(val));
+        };
+        writeU32(0, OP_glUnmapBufferAEMU);
+        writeU32(4, 32 + 8);  // packetLen: 8-byte guest_buffer, followed by 8 trailing 0xCC bytes
+        writeU32(8, GL_ARRAY_BUFFER);
+        writeU32(12, 0);                 // offset
+        writeU32(16, 16);                // length (> size_guest_buffer)
+        writeU32(20, GL_MAP_WRITE_BIT);  // access
+        writeU32(24, 8);                 // size_guest_buffer
+        writeU32(28 + 8, 1);             // size_out_res
+        EXPECT_EQ(32u + 8u, gl2.decode(packet.data(), 32u + 8u, &ioStream, &checksumCalc));
+        EXPECT_TRUE(ioStream.guardIntact());
+        ASSERT_EQ(1u, ioStream.lastCommitted().size());
+        EXPECT_EQ((uint8_t)GL_FALSE, ioStream.lastCommitted()[0]);
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+
+        // Zero-byte out_res must not write past 0-byte allocation.
+        ioStream.reset();
+        writeU32(4, 32);
+        writeU32(16, 0);
+        writeU32(24, 0);
+        writeU32(28, 0);  // size_out_res == 0
+        EXPECT_EQ(32u, gl2.decode(packet.data(), 32u, &ioStream, &checksumCalc));
+        EXPECT_TRUE(ioStream.guardIntact());
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+
+        // An empty write unmap carries no guest buffer and is valid.
+        ioStream.reset();
+        writeU32(16, 0);                 // length
+        writeU32(20, GL_MAP_WRITE_BIT);  // access
+        writeU32(24, 0);                 // size_guest_buffer == 0
+        writeU32(28, 1);                 // size_out_res == 1
+        EXPECT_EQ(32u, gl2.decode(packet.data(), 32u, &ioStream, &checksumCalc));
+        EXPECT_TRUE(ioStream.guardIntact());
+        ASSERT_EQ(1u, ioStream.lastCommitted().size());
+        EXPECT_EQ((uint8_t)GL_TRUE, ioStream.lastCommitted()[0]);
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+
+        // A write unmap that claims data (length > 0) but carries no guest buffer is
+        // rejected rather than reported as a successful unmap.
+        ioStream.reset();
+        writeU32(16, 16);  // length
+        EXPECT_EQ(32u, gl2.decode(packet.data(), 32u, &ioStream, &checksumCalc));
+        EXPECT_TRUE(ioStream.guardIntact());
+        ASSERT_EQ(1u, ioStream.lastCommitted().size());
+        EXPECT_EQ((uint8_t)GL_FALSE, ioStream.lastCommitted()[0]);
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+
+        // Valid GL_MAP_FLUSH_EXPLICIT_BIT null-buffer unmap (size_guest_buffer == 0, length > 0)
+        // must still succeed.
+        ioStream.reset();
+        writeU32(4, 32);
+        writeU32(16, 16);
+        writeU32(20, GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT);
+        writeU32(24, 0);  // size_guest_buffer == 0
+        writeU32(28, 1);  // size_out_res == 1
+        EXPECT_EQ(32u, gl2.decode(packet.data(), 32u, &ioStream, &checksumCalc));
+        EXPECT_TRUE(ioStream.guardIntact());
+        ASSERT_EQ(1u, ioStream.lastCommitted().size());
+        EXPECT_EQ((uint8_t)GL_TRUE, ioStream.lastCommitted()[0]);
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+    }
+
+    // 6. OP_glUnmapBufferAsyncAEMU, OP_glFlushMappedBufferRangeAEMU, and
+    // OP_glFlushMappedBufferRangeAEMU2: reject length > size_guest_buffer and malformed framing.
+    {
+        std::vector<uint8_t> packet(32 + 16, 0xDD);
+        auto writeU32 = [&](size_t off, uint32_t val) {
+            std::memcpy(packet.data() + off, &val, sizeof(val));
+        };
+        writeU32(0, OP_glUnmapBufferAsyncAEMU);
+        writeU32(4, 32 + 8 + 1);
+        writeU32(8, GL_ARRAY_BUFFER);
+        writeU32(12, 0);
+        writeU32(16, 16);  // length > size_guest_buffer (8)
+        writeU32(20, GL_MAP_WRITE_BIT);
+        writeU32(24, 8);      // size_guest_buffer
+        writeU32(28 + 8, 1);  // size_out_res
+        EXPECT_EQ(32u + 8u + 1u,
+                  gl2.decode(packet.data(), 32u + 8u + 1u, &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+
+        for (uint32_t flushOp :
+             {static_cast<uint32_t>(OP_glFlushMappedBufferRangeAEMU),
+              static_cast<uint32_t>(OP_glFlushMappedBufferRangeAEMU2)}) {
+            writeU32(0, flushOp);
+            writeU32(4, 28 + 8);
+            writeU32(8, GL_ARRAY_BUFFER);
+            writeU32(12, 0);
+            writeU32(16, 16);  // length > size_guest_buffer (8)
+            writeU32(20, GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT);
+            writeU32(24, 8);
+            EXPECT_EQ(28u + 8u, gl2.decode(packet.data(), 28u + 8u, &ioStream, &checksumCalc));
+            EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+            EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+
+            // Malformed wire packet: size_guest_buffer exceeds packetLen.
+            writeU32(4, 28);
+            writeU32(24, 1024);
+            EXPECT_EQ(28u, gl2.decode(packet.data(), 28u, &ioStream, &checksumCalc));
+            EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+            EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+        }
+
+        // Verify original buffer contents were never overwritten by any rejected unmap/flush.
+        ioStream.reset();
+        uint32_t readPacket[7] = {
+            OP_glMapBufferRangeAEMU, 28, GL_ARRAY_BUFFER, 0, 64, GL_MAP_READ_BIT, 64,
+        };
+        EXPECT_EQ(sizeof(readPacket),
+                  gl2.decode(readPacket, sizeof(readPacket), &ioStream, &checksumCalc));
+        EXPECT_EQ(initData, ioStream.lastCommitted());
+    }
+
+    gl2.glBindBuffer(GL_ARRAY_BUFFER, 0);
+    gl2.glDeleteBuffers_dec(&gl2, 1, &vbo);
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
+TEST_F(FrameBufferTest, RcCreateSyncKhrDoesNotLeakHostPointers) {
+    HandleType ctx = 0;
+    HandleType surface = 0;
+    if (mFb->hasEmulationGl()) {
+        ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+        ASSERT_NE((HandleType)0, ctx);
+        surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+        ASSERT_NE((HandleType)0, surface);
+        EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+    }
+
+    GuardedReplyStream ioStream;
+    ChecksumCalculator checksumCalc;
+    auto& rcDec = mRenderThreadInfo->m_rcDec;
+    initRenderControlContext(&rcDec);
+
+    const uint64_t hostSyncThreadAddr = reinterpret_cast<uint64_t>(SyncThread::get());
+    ASSERT_NE(0u, hostSyncThreadAddr);
+
+    // Direct API check.
+    uint64_t directSync = 0xdeadbeefULL;
+    uint64_t directSyncThread = 0xdeadbeefULL;
+    mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, /*destroyWhenSignaled=*/false, &directSync,
+                                    &directSyncThread);
+    EXPECT_NE(hostSyncThreadAddr, directSyncThread);
+    EXPECT_EQ(0x1000ULL, directSyncThread);
+    if (mFb->hasEmulationGl()) {
+        ASSERT_NE(0u, directSync);
+        auto fenceObj = gl::EmulatedEglFenceSync::acquireFromHandle(directSync);
+        ASSERT_TRUE(fenceObj != nullptr);
+        EXPECT_NE(reinterpret_cast<uint64_t>(fenceObj.get()), directSync);
+        // Drop the creation reference; |fenceObj| releases the lookup reference.
+        fenceObj->releaseGuestRef();
+    }
+
+    // Wire OP_rcCreateSyncKHR check.
+    ioStream.reset();
+    uint32_t createPacket[8] = {
+        OP_rcCreateSyncKHR,
+        32,                  // packetLen
+        EGL_SYNC_FENCE_KHR,  // type
+        0,                   // size_attribs
+        0,                   // num_attribs
+        0,                   // destroy_when_signaled
+        8,                   // size_glsync_out
+        8,                   // size_syncthread_out
+    };
+    EXPECT_EQ(sizeof(createPacket),
+              rcDec.decode(createPacket, sizeof(createPacket), &ioStream, &checksumCalc));
+    EXPECT_TRUE(ioStream.guardIntact());
+    ASSERT_EQ(16u, ioStream.lastCommitted().size());
+
+    uint64_t wireSync = 0;
+    uint64_t wireSyncThread = 0;
+    std::memcpy(&wireSync, ioStream.lastCommitted().data(), sizeof(uint64_t));
+    std::memcpy(&wireSyncThread, ioStream.lastCommitted().data() + sizeof(uint64_t),
+                sizeof(uint64_t));
+
+    EXPECT_NE(hostSyncThreadAddr, wireSyncThread);
+    EXPECT_EQ(0x1000ULL, wireSyncThread);
+
+    if (mFb->hasEmulationGl()) {
+        ASSERT_NE(0u, wireSync);
+        {
+            auto fenceObj = gl::EmulatedEglFenceSync::acquireFromHandle(wireSync);
+            ASSERT_TRUE(fenceObj != nullptr);
+            EXPECT_NE(reinterpret_cast<uint64_t>(fenceObj.get()), wireSync);
+        }
+
+        // Destroy via wire OP_rcDestroySyncKHR to verify opaque handle round-trip.
+        ioStream.reset();
+        uint32_t destroyPacket[4] = {
+            OP_rcDestroySyncKHR,
+            16,
+            static_cast<uint32_t>(wireSync & 0xffffffffu),
+            static_cast<uint32_t>(wireSync >> 32),
+        };
+        EXPECT_EQ(sizeof(destroyPacket),
+                  rcDec.decode(destroyPacket, sizeof(destroyPacket), &ioStream, &checksumCalc));
+        EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(wireSync) == nullptr);
+    }
+
+    // Undersized output buffers (0 bytes) must not cause OOB writes.
+    ioStream.reset();
+    createPacket[6] = 0;  // size_glsync_out
+    createPacket[7] = 0;  // size_syncthread_out
+    EXPECT_EQ(sizeof(createPacket),
+              rcDec.decode(createPacket, sizeof(createPacket), &ioStream, &checksumCalc));
+    EXPECT_TRUE(ioStream.guardIntact());
+
+    if (mFb->hasEmulationGl()) {
+        EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+        mFb->destroyEmulatedEglContext(ctx);
+        mFb->destroyEmulatedEglWindowSurface(surface);
+    }
+}
+
+// Fence handles are small integers handed out in order, so the handles stored in a
+// snapshot routinely collide with fences created before the load. After a load they must
+// read as stale instead of resolving to those fences.
+TEST_F(FrameBufferTest, FenceSyncHandlesAreStaleAfterSnapshotLoad) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    uint64_t savedHandle = 0;
+    mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, /*destroyWhenSignaled=*/false,
+                                    &savedHandle);
+    ASSERT_NE(0u, savedHandle);
+
+    saveSnapshot();
+
+    uint64_t unsavedHandle = 0;
+    mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, /*destroyWhenSignaled=*/false,
+                                    &unsavedHandle);
+    ASSERT_NE(0u, unsavedHandle);
+    EXPECT_NE(savedHandle, unsavedHandle);
+
+    // Keep both fences alive across the load, as an in-flight wait would.
+    auto savedFence = gl::EmulatedEglFenceSync::acquireFromHandle(savedHandle);
+    auto unsavedFence = gl::EmulatedEglFenceSync::acquireFromHandle(unsavedHandle);
+    ASSERT_TRUE(savedFence != nullptr);
+    ASSERT_TRUE(unsavedFence != nullptr);
+
+    loadSnapshot();
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    // Neither the handle restored from the snapshot nor the one that only existed before
+    // the load resolves to a fence any more, even though both fences are still alive.
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(savedHandle) == nullptr);
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(unsavedHandle) == nullptr);
+
+    // New fences do not reuse a handle the restored guest may still hold.
+    uint64_t newHandle = 0;
+    mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, /*destroyWhenSignaled=*/false, &newHandle);
+    ASSERT_NE(0u, newHandle);
+    EXPECT_GT(newHandle, savedHandle);
+    EXPECT_GT(newHandle, unsavedHandle);
+
+    // Destroying the fences that predate the load (creation reference, then the one held
+    // above) must not unregister anything else.
+    savedFence->releaseGuestRef();
+    savedFence.reset();
+    unsavedFence->releaseGuestRef();
+    unsavedFence.reset();
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(savedHandle) == nullptr);
+    {
+        auto newFence = gl::EmulatedEglFenceSync::acquireFromHandle(newHandle);
+        ASSERT_TRUE(newFence != nullptr);
+        newFence->releaseGuestRef();
+    }
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(newHandle) == nullptr);
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
+// SyncThread is handed guest fence handles, and has to cope with handles that do not (or
+// no longer) refer to a fence, including fences destroyed while their wait is queued.
+TEST_F(FrameBufferTest, SyncThreadWaitsOnFenceHandles) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    auto waitCompletes = [](uint64_t fenceHandle) {
+        auto done = std::make_shared<std::promise<void>>();
+        std::future<void> completed = done->get_future();
+        SyncThread::get()->triggerWaitWithCompletionCallback(fenceHandle,
+                                                             [done] { done->set_value(); });
+        return completed.wait_for(std::chrono::seconds(30)) == std::future_status::ready;
+    };
+    auto destroyFence = [](uint64_t fenceHandle) {
+        // Like rcDestroySyncKHR: drop the creation reference.
+        if (auto fence = gl::EmulatedEglFenceSync::acquireFromHandle(fenceHandle)) {
+            fence->releaseGuestRef();
+        }
+    };
+
+    // Handles that never referred to a fence complete without being dereferenced.
+    EXPECT_TRUE(waitCompletes(0));
+    EXPECT_TRUE(waitCompletes(0xdeadbeefdeadbeefULL));
+
+    // A live fence is waited on, and is still there afterwards.
+    uint64_t handle = 0;
+    mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, /*destroyWhenSignaled=*/false, &handle);
+    ASSERT_NE(0u, handle);
+    EXPECT_TRUE(waitCompletes(handle));
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(handle) != nullptr);
+
+    // A wait on a destroyed fence completes as well.
+    destroyFence(handle);
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(handle) == nullptr);
+    EXPECT_TRUE(waitCompletes(handle));
+
+    // Destroy fences while their waits are queued or running.
+    constexpr int kRacingFences = 64;
+    auto completions = std::make_shared<std::atomic<int>>(0);
+    for (int i = 0; i < kRacingFences; i++) {
+        uint64_t racingHandle = 0;
+        mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, /*destroyWhenSignaled=*/false,
+                                        &racingHandle);
+        ASSERT_NE(0u, racingHandle);
+        SyncThread::get()->triggerWaitWithCompletionCallback(racingHandle,
+                                                             [completions] { ++*completions; });
+        destroyFence(racingHandle);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (completions->load() < kRacingFences && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(kRacingFences, completions->load());
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
+// Repeated rcDestroySyncKHR / rcDestroySyncKHRAsync calls for the same handle while
+// another holder (waiter or Timeline) holds a reference must drop the guest creation
+// reference at most once and never steal another holder's reference.
+TEST_F(FrameBufferTest, DuplicateRcDestroySyncKhrDoesNotOverRelease) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    GuardedReplyStream ioStream;
+    ChecksumCalculator checksumCalc;
+    auto& rcDec = mRenderThreadInfo->m_rcDec;
+    initRenderControlContext(&rcDec);
+
+    auto sendDestroy = [&](uint32_t opcode, uint64_t handle) {
+        ioStream.reset();
+        uint32_t destroyPacket[4] = {
+            opcode,
+            16,
+            static_cast<uint32_t>(handle & 0xffffffffu),
+            static_cast<uint32_t>(handle >> 32),
+        };
+        EXPECT_EQ(sizeof(destroyPacket),
+                  rcDec.decode(destroyPacket, sizeof(destroyPacket), &ioStream, &checksumCalc));
+        EXPECT_TRUE(ioStream.guardIntact());
+    };
+
+    uint64_t handle = 0;
+    mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, /*destroyWhenSignaled=*/false, &handle);
+    ASSERT_NE(0u, handle);
+
+    {
+        // Hold an extra reference simulating an active SyncThread / rcClientWaitSyncKHR wait.
+        auto waiterRef = gl::EmulatedEglFenceSync::acquireFromHandle(handle);
+        ASSERT_TRUE(waiterRef != nullptr);
+
+        // Multiple guest destroy calls (sync and async) must drop only the single guest ref.
+        sendDestroy(OP_rcDestroySyncKHR, handle);
+        sendDestroy(OP_rcDestroySyncKHR, handle);
+        sendDestroy(OP_rcDestroySyncKHRAsync, handle);
+        sendDestroy(OP_rcDestroySyncKHRAsync, handle);
+
+        // The fence must still be alive because |waiterRef| holds its reference.
+        EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(handle) != nullptr);
+        EXPECT_EQ(EGL_CONDITION_SATISFIED_KHR, waiterRef->wait(5000000000ULL));
+    }
+
+    // Once the waiter drops its reference, the fence is destroyed and unregistered.
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(handle) == nullptr);
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
+// Native fences owned by Timeline must not be over-released when guest destroys race
+// with sweep(), must not steal an active waiter's reference on sweep(), and must still
+// be released by Timeline::sweep() after FenceRegistry::onLoad() clears pre-load handles.
+TEST_F(FrameBufferTest, NativeFenceTimelineSweepAcrossSnapshotAndDuplicateDestroy) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    GuardedReplyStream ioStream;
+    ChecksumCalculator checksumCalc;
+    auto& rcDec = mRenderThreadInfo->m_rcDec;
+    initRenderControlContext(&rcDec);
+
+    auto sendDestroy = [&](uint32_t opcode, uint64_t handle) {
+        ioStream.reset();
+        uint32_t destroyPacket[4] = {
+            opcode,
+            16,
+            static_cast<uint32_t>(handle & 0xffffffffu),
+            static_cast<uint32_t>(handle >> 32),
+        };
+        EXPECT_EQ(sizeof(destroyPacket),
+                  rcDec.decode(destroyPacket, sizeof(destroyPacket), &ioStream, &checksumCalc));
+        EXPECT_TRUE(ioStream.guardIntact());
+    };
+    constexpr int kTimelineTicks = 16;
+
+    // 1. Duplicate guest destroys on a native fence with destroyWhenSignaled=true must
+    // leave Timeline's ref intact; sweeping then destroys the fence cleanly.
+    uint64_t nativeHandle = 0;
+    mFb->createEmulatedEglFenceSync(EGL_SYNC_NATIVE_FENCE_ANDROID, /*destroyWhenSignaled=*/true,
+                                    &nativeHandle);
+    ASSERT_NE(0u, nativeHandle);
+    sendDestroy(OP_rcDestroySyncKHR, nativeHandle);
+    sendDestroy(OP_rcDestroySyncKHR, nativeHandle);
+    sendDestroy(OP_rcDestroySyncKHRAsync, nativeHandle);
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(nativeHandle) != nullptr);
+    for (int i = 0; i < kTimelineTicks; ++i) {
+        gl::EmulatedEglFenceSync::incrementTimelineAndDeleteOldFences();
+    }
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(nativeHandle) == nullptr);
+
+    // 2. Sweeping a destroyWhenSignaled=true native fence while a waiter holds a ref
+    // must drop both guest and Timeline refs without stealing the waiter's ref.
+    uint64_t waitedHandle = 0;
+    mFb->createEmulatedEglFenceSync(EGL_SYNC_NATIVE_FENCE_ANDROID, /*destroyWhenSignaled=*/true,
+                                    &waitedHandle);
+    ASSERT_NE(0u, waitedHandle);
+    auto waiterRef = gl::EmulatedEglFenceSync::acquireFromHandle(waitedHandle);
+    ASSERT_TRUE(waiterRef != nullptr);
+    for (int i = 0; i < kTimelineTicks; ++i) {
+        gl::EmulatedEglFenceSync::incrementTimelineAndDeleteOldFences();
+    }
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(waitedHandle) != nullptr);
+    EXPECT_TRUE(waiterRef.release()->decRef());
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(waitedHandle) == nullptr);
+
+    // 3. After snapshot load clears FenceRegistry::mFences, Timeline::sweep() must still
+    // release both the guest and Timeline refs of a pre-load destroyWhenSignaled fence.
+    saveSnapshot();
+    uint64_t preLoadHandle = 0;
+    mFb->createEmulatedEglFenceSync(EGL_SYNC_NATIVE_FENCE_ANDROID, /*destroyWhenSignaled=*/true,
+                                    &preLoadHandle);
+    ASSERT_NE(0u, preLoadHandle);
+    auto preLoadRef = gl::EmulatedEglFenceSync::acquireFromHandle(preLoadHandle);
+    ASSERT_TRUE(preLoadRef != nullptr);
+
+    loadSnapshot();
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(preLoadHandle) == nullptr);
+
+    for (int i = 0; i < kTimelineTicks; ++i) {
+        gl::EmulatedEglFenceSync::incrementTimelineAndDeleteOldFences();
+    }
+    // Only |preLoadRef| should remain, so dropping it must destroy the fence.
+    EXPECT_TRUE(preLoadRef.release()->decRef());
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
+// Concurrent speculative rcDestroySyncKHR calls guessing sequential handles while
+// fences are being created must not race with constructor/registry publication.
+TEST_F(FrameBufferTest, ConcurrentCreateAndSpeculativeDestroyDoesNotRace) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    renderControl_decoder_context_t destroyDec = {};
+    initRenderControlContext(&destroyDec);
+
+    uint64_t sentinelHandle = 0;
+    mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, /*destroyWhenSignaled=*/false,
+                                    &sentinelHandle);
+    ASSERT_NE(0u, sentinelHandle);
+    destroyDec.rcDestroySyncKHR(sentinelHandle);
+
+    constexpr int kIterations = 256;
+    std::atomic<uint64_t> lastCreatedHandle{sentinelHandle};
+    std::atomic<bool> ready{false};
+    std::atomic<bool> start{false};
+    std::atomic<bool> done{false};
+
+    std::thread destroyer([&] {
+        RenderThreadInfo destroyerThreadInfo;
+        destroyerThreadInfo.initGl(mFb->getEmulationGl());
+        HandleType destroyerCtx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+        HandleType destroyerSurface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+        mFb->bindContext(destroyerCtx, destroyerSurface, destroyerSurface);
+
+        ready.store(true, std::memory_order_release);
+        while (!start.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        while (!done.load(std::memory_order_acquire)) {
+            const uint64_t base = lastCreatedHandle.load(std::memory_order_relaxed);
+            for (uint64_t h = base + 1; h <= base + 4; ++h) {
+                destroyDec.rcDestroySyncKHR(h);
+            }
+        }
+
+        mFb->bindContext(0, 0, 0);
+        mFb->destroyEmulatedEglContext(destroyerCtx);
+        mFb->destroyEmulatedEglWindowSurface(destroyerSurface);
+    });
+
+    while (!ready.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::vector<uint64_t> createdHandles;
+    createdHandles.reserve(kIterations);
+    start.store(true, std::memory_order_release);
+    for (int i = 0; i < kIterations; ++i) {
+        const EGLenum type = (i % 2 == 0) ? EGL_SYNC_FENCE_KHR : EGL_SYNC_NATIVE_FENCE_ANDROID;
+        const bool destroyWhenSignaled = (i % 4 == 3);
+        uint64_t handle = 0;
+        mFb->createEmulatedEglFenceSync(type, destroyWhenSignaled, &handle);
+        ASSERT_NE(0u, handle);
+        createdHandles.push_back(handle);
+        lastCreatedHandle.store(handle, std::memory_order_relaxed);
+    }
+    done.store(true, std::memory_order_release);
+    destroyer.join();
+
+    // Clean up any surviving fences (both guest refs and Timeline refs).
+    for (uint64_t handle : createdHandles) {
+        destroyDec.rcDestroySyncKHR(handle);
+    }
+    for (int i = 0; i < 16; ++i) {
+        gl::EmulatedEglFenceSync::incrementTimelineAndDeleteOldFences();
+    }
+    for (uint64_t handle : createdHandles) {
+        EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(handle) == nullptr);
+    }
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
 }
 
 }  // namespace

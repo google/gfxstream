@@ -915,8 +915,7 @@ std::unique_ptr<EmulatedEglContext> EmulationGl::loadEmulatedEglContext(
 
 uint64_t EmulationGl::createEmulatedEglFenceSync(EGLenum type, int destroyWhenSignaled) {
     const bool hasNativeFence = type == EGL_SYNC_NATIVE_FENCE_ANDROID;
-    auto sync = EmulatedEglFenceSync::create(mEglDisplay, hasNativeFence, destroyWhenSignaled);
-    return sync ? (uint64_t)(uintptr_t)sync.release() : 0;
+    return EmulatedEglFenceSync::create(mEglDisplay, hasNativeFence, destroyWhenSignaled);
 }
 
 HandleType EmulationGl::createEmulatedEglImage(HandleType contextHandle, EGLenum target,

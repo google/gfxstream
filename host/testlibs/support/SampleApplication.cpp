@@ -318,7 +318,13 @@ void SampleApplication::drawLoop() {
 EmulatedEglFenceSync* SampleApplication::getFenceSync() {
     uint64_t sync;
     mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, false, &sync);
-    return EmulatedEglFenceSync::getFromHandle(sync);
+    // The caller owns the fence's creation reference and releases it with decRef();
+    // only the lookup reference is dropped here.
+    EmulatedEglFenceSync* fence = EmulatedEglFenceSync::acquireFromHandle(sync).release();
+    if (fence) {
+        fence->decRef();
+    }
+    return fence;
 }
 
 void SampleApplication::drawWorkerWithCompose(ColorBufferQueue& app2sfQueue,

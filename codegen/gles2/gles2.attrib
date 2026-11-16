@@ -675,6 +675,7 @@ glMapBufferRangeAEMU
     var_flag mapped nullAllowed
     flag custom_decoder
     flag not_api
+    flag server_add_size_param_for_buffers
 
 glUnmapBufferAEMU
     dir guest_buffer in
@@ -684,6 +685,7 @@ glUnmapBufferAEMU
     len out_res (sizeof(GLboolean))
     flag custom_decoder
     flag not_api
+    flag server_add_size_param_for_buffers
 
 glFlushMappedBufferRangeAEMU
     dir guest_buffer in
@@ -691,6 +693,7 @@ glFlushMappedBufferRangeAEMU
     var_flag guest_buffer nullAllowed
     flag custom_decoder
     flag not_api
+    flag server_add_size_param_for_buffers
 
 glReadPixelsOffsetAEMU
     flag custom_decoder
@@ -1477,6 +1480,7 @@ glUnmapBufferAsyncAEMU
     len out_res (sizeof(GLboolean))
     flag custom_decoder
     flag not_api
+    flag server_add_size_param_for_buffers
     custom_host_api glUnmapBufferAEMU
 
 glFlushMappedBufferRangeAEMU2
@@ -1485,6 +1489,7 @@ glFlushMappedBufferRangeAEMU2
     var_flag guest_buffer nullAllowed isLarge
     flag custom_decoder
     flag not_api
+    flag server_add_size_param_for_buffers
     custom_host_api glFlushMappedBufferRangeAEMU
 
 glBufferDataSyncAEMU
