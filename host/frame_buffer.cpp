@@ -2593,6 +2593,10 @@ void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
     for (auto& cb : callbacks) {
         cb();
     }
+    if (m_emulationVk && puid <= UINT32_MAX) {
+        vk::VkDecoderGlobalState::get()->cleanupContextExportedSemaphoreSyncs(
+            static_cast<uint32_t>(puid));
+    }
 }
 
 std::vector<HandleType> FrameBuffer::Impl::cleanupProcGLObjects_locked(uint64_t puid, bool forced)
@@ -4367,9 +4371,9 @@ std::future<void> FrameBuffer::Impl::blockPostWorker(std::future<void> continueS
 
 void FrameBuffer::Impl::asyncWaitForGpuVulkanWithCb(uint64_t deviceHandle, uint64_t fenceHandle,
                                                     FenceCompletionCallback cb) {
-    (void)deviceHandle;
     SyncThread::get()->triggerWaitVkWithCompletionCallback(
-        vk::Boxed<VkFence>::fromRaw(fenceHandle), std::move(cb));
+        vk::Boxed<VkDevice>::fromRaw(deviceHandle), vk::Boxed<VkFence>::fromRaw(fenceHandle),
+        std::move(cb));
 }
 
 void FrameBuffer::Impl::asyncWaitForGpuVulkanQsriWithCb(uint64_t image,
