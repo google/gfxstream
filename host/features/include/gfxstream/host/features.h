@@ -496,6 +496,9 @@ struct FeatureSet {
     };
 };
 
+inline constexpr std::string_view kRendererFeaturesOverrideReason =
+    "Overridden via STREAM_RENDERER_PARAM_RENDERER_FEATURES";
+
 #define GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(set, feature, condition) \
     do {                                                                 \
         {                                                                \

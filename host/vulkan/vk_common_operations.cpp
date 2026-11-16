@@ -34,6 +34,7 @@
 #include "gfxstream/host/display_operations.h"
 #include "gfxstream/host/gfxstream_format.h"
 #include "gfxstream/host/vm_operations.h"
+#include "gfxstream/memory/UdmabufCreator.h"
 #include "gfxstream/synchronization/Lock.h"
 #include "gfxstream/system/System.h"
 #include "gfxstream/virtio-gpu-gfxstream-renderer-unstable.h"
@@ -764,7 +765,7 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
 
     emulation->m_globalState = globalState;
     emulation->mGvk = gvk;
-    emulation->setFeatures(features);
+    emulation->mFeatures = features;
     auto vvlConfig = VVLConfiguration::parse(features);
     if (vvlConfig.getBehavior() != VVLBehavior::None) {
         emulation->mVVLConfig.emplace(std::move(vvlConfig));
@@ -1318,6 +1319,8 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
         return nullptr;
     }
 
+    emulation->setFeatures(features);
+
     auto deviceVersion = emulation->mDeviceInfo.physdevProps.apiVersion;
     char deviceInitInfo[1024];
     snprintf(deviceInitInfo, sizeof(deviceInitInfo),
@@ -1667,18 +1670,6 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
 void VkEmulation::initFeatures(Features features) {
     std::lock_guard<std::mutex> lock(mMutex);
 
-    if (!mFeatures.VulkanDisableShaderFloatControls2.enabled() &&
-        mFeatures.VulkanDisableShaderFloatControls2.getReason() == "Default reason") {
-        // TODO(b/578322411): Remove (or gate on driverVersion) once affected host
-        // drivers fix SPIR-V compilation of OpExecutionModeId FPFastMathDefault.
-        GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(
-            &mFeatures, VulkanDisableShaderFloatControls2,
-            (vk_util::extensionSupported(mDeviceInfo.extensions,
-                                         VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME) ||
-             mDeviceInfo.physdevProps.apiVersion >= VK_API_VERSION_1_4) &&
-                mDeviceInfo.physdevProps.vendorID == 0x1010);
-    }
-
     if (!mFeatures.MinimalLogging.enabled()) {
         GFXSTREAM_INFO("Initializing VkEmulation features:");
         GFXSTREAM_INFO("    glInteropSupported: %s",
@@ -1884,6 +1875,10 @@ bool VkEmulation::isSwapchainEnabled() const { return mSwapchainEnabled; }
 
 bool VkEmulation::isLavapipe() const { return mDeviceInfo.isLavapipe; }
 
+bool VkEmulation::isImg() const { return vk_util::isImg(mDeviceInfo.physdevProps.vendorID); }
+
+bool VkEmulation::isArm() const { return vk_util::isArm(mDeviceInfo.physdevProps.vendorID); }
+
 bool VkEmulation::isShaderFloatControls2Disabled() const {
     return mFeatures.VulkanDisableShaderFloatControls2.enabled() &&
            !mFeatures.BypassVulkanDeviceFeatureOverrides.enabled();
@@ -1917,10 +1912,47 @@ const gfxstream::host::FeatureSet& VkEmulation::getFeatures() const { return mFe
 
 void VkEmulation::setFeatures(const gfxstream::host::FeatureSet& features) {
     mFeatures = features;
+
+    // Only on an IMG device: on every other host the client's features stay as they were given
+    // to create(), value and reason (VkEmulationFeaturesTest.UsesClientFeaturesUnchanged).
+    if (mPhysicalDevice != VK_NULL_HANDLE && isImg() &&
+        !mFeatures.VulkanDisableShaderFloatControls2.enabled() &&
+        mFeatures.VulkanDisableShaderFloatControls2.getReason() == "Default reason") {
+        // TODO(b/578322411): Remove (or gate on driverVersion) once affected host
+        // drivers fix SPIR-V compilation of OpExecutionModeId FPFastMathDefault.
+        GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(
+            &mFeatures, VulkanDisableShaderFloatControls2,
+            (vk_util::extensionSupported(mDeviceInfo.extensions,
+                                         VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME) ||
+             mDeviceInfo.physdevProps.apiVersion >= VK_API_VERSION_1_4) &&
+                isImg());
+    }
+
     mAstcLdrEmulationMode = mFeatures.VulkanAstcEmulation.enabled()
                                 ? AstcEmulationMode::Gpu
                                 : AstcEmulationMode::Disabled;
     mEnableEtc2Emulation = mFeatures.VulkanEtc2Emulation.enabled();
+
+    // Some features may require changes based on other features, system and drivers
+
+#ifdef __ANDROID__
+    if (mPhysicalDevice != VK_NULL_HANDLE) {
+        const bool hostCpuCacheCoherent = !isImg() && !isArm();
+        const bool externalBlobDisabledByOverride =
+            mFeatures.ExternalBlob.getReason() ==
+                gfxstream::host::kRendererFeaturesOverrideReason &&
+            !mFeatures.ExternalBlob.enabled();
+        const bool canUseUdmabuf =
+            !externalBlobDisabledByOverride &&
+            !(hostCpuCacheCoherent && supportsExternalMemoryHostProperties() &&
+              mFeatures.SystemBlob.getReason() !=
+                  gfxstream::host::kRendererFeaturesOverrideReason) &&
+            supportsDmaBuf() && gfxstream::base::HasUdmabufDevice();
+        configureAndroidHostMemoryTransport(
+            &mFeatures, supportsExternalMemoryHostProperties(), canUseUdmabuf,
+            hostCpuCacheCoherent);
+    }
+#endif
 }
 
 gfxstream::host::GlobalState* VkEmulation::getGlobalState() const { return m_globalState; }

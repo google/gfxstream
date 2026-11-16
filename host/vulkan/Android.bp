@@ -52,6 +52,7 @@ cc_library_static {
         "libgfxstream_host_native_window",
     ],
     export_static_lib_headers: [
+        "libgfxstream_host_common",
         "libgfxstream_host_decoder_common",
     ],
     cflags: [

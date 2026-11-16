@@ -836,6 +836,13 @@ bool VkMemoryAllocationPlan::isHostVisible() const {
 }
 
 uint32_t VkMemoryAllocationPlan::computeCaching() const {
+    if (const auto* sharedMem = std::get_if<HostVisibleSharedMemoryStrategy>(&strategy);
+        sharedMem && !sharedMem->allocateAsUdmabuf) {
+        // SystemBlob imports normal cached SharedMemory pages via VK_EXT_external_memory_host,
+        // so guest Stage-1/2 mappings must also use write-back caching regardless of whether
+        // the host Vulkan memory type reports HOST_CACHED_BIT.
+        return MAP_CACHE_CACHED;
+    }
     const VkMemoryPropertyFlags flags = hostMemoryInfo.memoryType.propertyFlags;
     if (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) {
         return MAP_CACHE_CACHED;
