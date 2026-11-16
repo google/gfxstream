@@ -1108,6 +1108,13 @@ class VkDecoderGlobalState {
     // the fence could not be resolved, or if its device has been destroyed since.
     VkResult waitForSyncFdFence(const SyncFdFence& fence, uint64_t timeout);
 
+    // Waits for a sync exported by vkGetSemaphoreGOOGLE(), named by the sync id the guest
+    // passed to it. Returns VK_SUCCESS without waiting if the device has no such sync. A
+    // VkFence is never waited on here: see acquireSyncFdFence().
+    VkResult waitForExportedSemaphoreSync(Boxed<VkDevice> boxed_device, uint64_t syncId,
+                                          uint64_t timeout);
+    void cleanupContextExportedSemaphoreSyncs(uint32_t contextId);
+
     // Wait for present (vkQueueSignalReleaseImageANDROID). This explicitly
     // requires the image to be presented again versus how many times it's been
     // presented so far, so it ends up incrementing a "target present count"
