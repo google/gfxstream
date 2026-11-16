@@ -27,15 +27,16 @@ namespace {
 constexpr const size_t kSizeLoggingThreshold = 200;
 constexpr const auto kSizeLoggingTimeThreshold = std::chrono::seconds(1);
 
-constexpr const auto kAutoDeleteTimeThreshold = std::chrono::seconds(5);
-
 template <typename T>
 inline constexpr bool always_false_v = false;
 
 }  // namespace
 
-DeviceOpTracker::DeviceOpTracker(VkDevice device, VulkanDispatch* deviceDispatch)
-    : mDevice(device), mDeviceDispatch(deviceDispatch) {}
+DeviceOpTracker::DeviceOpTracker(VkDevice device, VulkanDispatch* deviceDispatch,
+                                 std::chrono::milliseconds autoDeleteTimeThreshold)
+    : mDevice(device),
+      mDeviceDispatch(deviceDispatch),
+      mAutoDeleteTimeThreshold(autoDeleteTimeThreshold) {}
 
 void DeviceOpTracker::AddPendingGarbage(DeviceOpWaitable waitable, VkFence fence) {
     std::lock_guard<std::mutex> lock(mPendingGarbageMutex);
@@ -94,7 +95,7 @@ void DeviceOpTracker::PollAndProcessGarbage() {
     }
 
     const auto now = std::chrono::system_clock::now();
-    const auto old = now - kAutoDeleteTimeThreshold;
+    const auto old = now - mAutoDeleteTimeThreshold;
     {
         std::lock_guard<std::mutex> pendingGarbageLock(mPendingGarbageMutex);
 
@@ -115,7 +116,7 @@ void DeviceOpTracker::PollAndProcessGarbage() {
         for (auto it = mPendingGarbage.begin(); it != firstPendingIt; it++) {
             PendingGarbage& pendingGarbage = *it;
 
-            if (pendingGarbage.timepoint < old) {
+            if (!IsDone(pendingGarbage.waitable) && pendingGarbage.timepoint < old) {
                 const auto difference = std::chrono::duration_cast<std::chrono::milliseconds>(
                     now - pendingGarbage.timepoint);
                 GFXSTREAM_WARNING(

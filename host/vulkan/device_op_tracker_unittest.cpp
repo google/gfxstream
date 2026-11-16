@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <thread>
 
 #include "gfxstream/testing/TestUtils.h"
 
@@ -41,6 +42,9 @@ protected:
         MOCK_METHOD(void, vkDestroyFence,
                     (VkDevice device, VkFence fence,
                      const VkAllocationCallbacks* pAllocator));
+        MOCK_METHOD(void, vkDestroySemaphore,
+                    (VkDevice device, VkSemaphore semaphore,
+                     const VkAllocationCallbacks* pAllocator));
         MOCK_METHOD(VkResult, vkGetFenceStatus,
                     (VkDevice device, VkFence fence));
         MOCK_METHOD(VkResult, vkDeviceWaitIdle, (VkDevice device));
@@ -61,6 +65,12 @@ protected:
                                       const VkAllocationCallbacks* pAllocator) {
             if (sMockDispatch) {
                 sMockDispatch->vkDestroyFence(device, fence, pAllocator);
+            }
+        };
+        mDispatch.vkDestroySemaphore = [](VkDevice device, VkSemaphore semaphore,
+                                          const VkAllocationCallbacks* pAllocator) {
+            if (sMockDispatch) {
+                sMockDispatch->vkDestroySemaphore(device, semaphore, pAllocator);
             }
         };
         mDispatch.vkGetFenceStatus = [](VkDevice device, VkFence fence) -> VkResult {
@@ -171,6 +181,45 @@ TEST_F(DeviceOpTrackerTest, OnQueueSubmittedWithFencePollsAndDestroysCreatedFenc
     EXPECT_CALL(mMockDispatch, vkDestroyFence(mDevice, createdFence, nullptr)).Times(1);
     tracker.PollAndProcessGarbage();
     EXPECT_TRUE(IsDone(waitable));
+}
+
+TEST_F(DeviceOpTrackerTest, PollAndProcessGarbageDestroysCompletedObjectPastTimeout) {
+    VkFence createdFence = reinterpret_cast<VkFence>(0x1234'0000);
+    VkSemaphore sem = reinterpret_cast<VkSemaphore>(0x7777'0001);
+
+    DeviceOpTracker tracker(mDevice, &mDispatch, std::chrono::milliseconds(10));
+    {
+        DeviceOpBuilder builder(tracker);
+        VkFence usedFence = builder.CreateFenceForOp();
+        DeviceOpWaitable waitable = builder.OnQueueSubmittedWithFence(usedFence);
+        tracker.AddPendingGarbage(std::move(waitable), sem);
+    }
+
+    // Idle past the auto-delete timeout before polling; the fence is already signaled so
+    // PollAndProcessGarbage must destroy the semaphore instead of leaking it.
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(mDevice, createdFence))
+        .WillOnce(Return(VK_SUCCESS));
+    EXPECT_CALL(mMockDispatch, vkDestroyFence(mDevice, createdFence, nullptr)).Times(1);
+    EXPECT_CALL(mMockDispatch, vkDestroySemaphore(mDevice, sem, nullptr)).Times(1);
+    tracker.PollAndProcessGarbage();
+}
+
+TEST_F(DeviceOpTrackerTest, PollAndProcessGarbageLeaksUnfinishedObjectPastTimeout) {
+    VkSemaphore sem = reinterpret_cast<VkSemaphore>(0x7777'0002);
+    std::promise<void> promise;
+    DeviceOpWaitable pendingWaitable = promise.get_future().share();
+
+    DeviceOpTracker tracker(mDevice, &mDispatch, std::chrono::milliseconds(10));
+    tracker.AddPendingGarbage(pendingWaitable, sem);
+
+    // Waitable is still pending past the timeout: drop without destroying an in-use handle.
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    EXPECT_CALL(mMockDispatch, vkDestroySemaphore(_, _, _)).Times(0);
+    tracker.PollAndProcessGarbage();
+
+    promise.set_value();
+    tracker.PollAndProcessGarbage();
 }
 
 TEST_F(DeviceOpTrackerDeathTest, OnQueueSubmissionAbortedMismatchedFence) {
