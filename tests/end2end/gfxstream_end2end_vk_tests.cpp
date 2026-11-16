@@ -2476,6 +2476,169 @@ TEST_P(GfxstreamEnd2EndVkTest, GetFenceStatusOnExternalFence) {
     }
 }
 
+TEST_P(GfxstreamEnd2EndVkTest, MultiThreadedPipelineCreationWithConcurrentSync) {
+    auto vk = GFXSTREAM_ASSERT(SetUpTypicalVkTestEnvironment());
+    auto& [instance, physicalDevice, device, queue, queueFamilyIndex] = vk;
+
+    auto framebuffer = GFXSTREAM_ASSERT(
+        CreateFramebuffer(vk, 32, 32, /*colorAttachmentFormat=*/vkhpp::Format::eR8G8B8A8Unorm));
+
+    const vkhpp::DescriptorSetLayoutBinding samplerBinding = {
+        .binding = 0,
+        .descriptorType = vkhpp::DescriptorType::eCombinedImageSampler,
+        .descriptorCount = 1,
+        .stageFlags = vkhpp::ShaderStageFlagBits::eFragment,
+    };
+    const vkhpp::DescriptorSetLayoutCreateInfo dsLayoutInfo = {
+        .bindingCount = 1,
+        .pBindings = &samplerBinding,
+    };
+    auto dsLayout = GFXSTREAM_ASSERT_VKHPP_RV(device->createDescriptorSetLayoutUnique(dsLayoutInfo));
+    const vkhpp::DescriptorSetLayout dsLayoutHandle = *dsLayout;
+    const vkhpp::PipelineLayoutCreateInfo pipelineLayoutInfo = {
+        .setLayoutCount = 1,
+        .pSetLayouts = &dsLayoutHandle,
+    };
+    auto pipelineLayout =
+        GFXSTREAM_ASSERT_VKHPP_RV(device->createPipelineLayoutUnique(pipelineLayoutInfo));
+
+    const vkhpp::ShaderModuleCreateInfo vertInfo = {
+        .codeSize = kFullscreenTriangleWithUVVert.size() * sizeof(uint32_t),
+        .pCode = kFullscreenTriangleWithUVVert.data(),
+    };
+    auto sharedVert = GFXSTREAM_ASSERT_VKHPP_RV(device->createShaderModuleUnique(vertInfo));
+
+    std::atomic<int> workersReady{0};
+    std::atomic<int> workersActive{0};
+    constexpr int kNumWorkers = 4;
+    constexpr int kPipelinesPerWorker = 16;
+    workersActive.store(kNumWorkers);
+
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kNumWorkers; ++t) {
+        workers.emplace_back([&]() {
+            struct WorkerGuard {
+                std::atomic<int>& ready;
+                std::atomic<int>& active;
+                bool announcedReady = false;
+                ~WorkerGuard() {
+                    if (!announcedReady) {
+                        ready.fetch_add(1);
+                    }
+                    active.fetch_sub(1);
+                }
+            } guard{workersReady, workersActive};
+
+            auto warmSem = device->createSemaphoreUnique(vkhpp::SemaphoreCreateInfo{}).value;
+            ASSERT_THAT(warmSem, IsValidHandle());
+
+            workersReady.fetch_add(1);
+            guard.announcedReady = true;
+            while (workersReady.load() < kNumWorkers + 1) {
+            }
+
+            const vkhpp::PipelineVertexInputStateCreateInfo vertexInput = {};
+            const vkhpp::PipelineInputAssemblyStateCreateInfo inputAssembly = {
+                .topology = vkhpp::PrimitiveTopology::eTriangleList,
+            };
+            const vkhpp::Viewport viewport = {0.0f, 0.0f, 32.0f, 32.0f, 0.0f, 1.0f};
+            const vkhpp::Rect2D scissor = {{0, 0}, {32, 32}};
+            const vkhpp::PipelineViewportStateCreateInfo viewportState = {
+                .viewportCount = 1,
+                .pViewports = &viewport,
+                .scissorCount = 1,
+                .pScissors = &scissor,
+            };
+            const vkhpp::PipelineRasterizationStateCreateInfo rasterState = {
+                .polygonMode = vkhpp::PolygonMode::eFill,
+                .frontFace = vkhpp::FrontFace::eCounterClockwise,
+                .lineWidth = 1.0f,
+            };
+            const vkhpp::PipelineMultisampleStateCreateInfo multisampleState = {
+                .rasterizationSamples = vkhpp::SampleCountFlagBits::e1,
+            };
+            const vkhpp::PipelineColorBlendAttachmentState blendAttachment = {
+                .colorWriteMask =
+                    vkhpp::ColorComponentFlagBits::eR | vkhpp::ColorComponentFlagBits::eG |
+                    vkhpp::ColorComponentFlagBits::eB | vkhpp::ColorComponentFlagBits::eA,
+            };
+            const vkhpp::PipelineColorBlendStateCreateInfo blendState = {
+                .attachmentCount = 1,
+                .pAttachments = &blendAttachment,
+            };
+
+            for (int i = 0; i < kPipelinesPerWorker; ++i) {
+                const vkhpp::ShaderModuleCreateInfo fragInfo = {
+                    .codeSize = kBlitSampler2dFrag.size() * sizeof(uint32_t),
+                    .pCode = kBlitSampler2dFrag.data(),
+                };
+                auto frag = device->createShaderModuleUnique(fragInfo).value;
+                ASSERT_THAT(frag, IsValidHandle());
+
+                const vkhpp::PipelineShaderStageCreateInfo stages[2] = {
+                    {
+                        .stage = vkhpp::ShaderStageFlagBits::eVertex,
+                        .module = *sharedVert,
+                        .pName = "main",
+                    },
+                    {
+                        .stage = vkhpp::ShaderStageFlagBits::eFragment,
+                        .module = *frag,
+                        .pName = "main",
+                    },
+                };
+                const vkhpp::GraphicsPipelineCreateInfo gpInfo = {
+                    .stageCount = 2,
+                    .pStages = stages,
+                    .pVertexInputState = &vertexInput,
+                    .pInputAssemblyState = &inputAssembly,
+                    .pViewportState = &viewportState,
+                    .pRasterizationState = &rasterState,
+                    .pMultisampleState = &multisampleState,
+                    .pColorBlendState = &blendState,
+                    .layout = *pipelineLayout,
+                    .renderPass = *framebuffer.renderpass,
+                    .subpass = 0,
+                };
+                auto pipelineRv = device->createGraphicsPipelineUnique({}, gpInfo);
+                ASSERT_THAT(pipelineRv.result, IsVkSuccess());
+                ASSERT_THAT(pipelineRv.value, IsValidHandle());
+            }
+        });
+    }
+
+    std::thread syncThread([&]() {
+        struct ReadyGuard {
+            std::atomic<int>& ready;
+            bool announced = false;
+            ~ReadyGuard() {
+                if (!announced) {
+                    ready.fetch_add(1);
+                }
+            }
+        } guard{workersReady};
+
+        auto fence = device->createFenceUnique(vkhpp::FenceCreateInfo{}).value;
+        ASSERT_THAT(fence, IsValidHandle());
+
+        workersReady.fetch_add(1);
+        guard.announced = true;
+        while (workersReady.load() < kNumWorkers + 1) {
+        }
+
+        while (workersActive.load() > 0) {
+            ASSERT_THAT(queue.submit(0, nullptr, *fence), IsVkSuccess());
+            ASSERT_THAT(device->waitForFences(*fence, VK_TRUE, AsVkTimeout(5s)), IsVkSuccess());
+            ASSERT_THAT(device->resetFences(*fence), IsVkSuccess());
+        }
+    });
+
+    for (auto& w : workers) {
+        w.join();
+    }
+    syncThread.join();
+}
+
 INSTANTIATE_TEST_SUITE_P(GfxstreamEnd2EndTests, GfxstreamEnd2EndVkTest, ::testing::ValuesIn([]() {
                              std::vector<TestParams> cases = {
                                  TestParams{

@@ -162,6 +162,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
             }
             if (seqnoPtr && !m_forSnapshotLoad) {
                 {
+                    uint32_t spinCount = 0;
                     while ((seqno - seqnoPtr->load(std::memory_order_seq_cst) != 1)) {
                         if (shouldExit.load(std::memory_order_relaxed) ||
                             (processResources && processResources->isGuestProcessDead())) {
@@ -175,7 +176,12 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         _mm_pause();
 #elif (defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)))
                         __asm__ __volatile__("pause;");
+#elif (defined(__GNUC__) && defined(__aarch64__))
+                        __asm__ __volatile__("yield" ::: "memory");
 #endif
+                        if (++spinCount > 1000) {
+                            gfxstream::base::sleepToUs(gfxstream::base::getHighResTimeUs() + 100);
+                        }
                     }
                     m_prevSeqno = seqno;
                 }
@@ -4630,6 +4636,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         (unsigned long long)createInfoCount, (unsigned long long)pCreateInfos,
                         (unsigned long long)pAllocator, (unsigned long long)pPipelines);
                 }
+                if (m_queueSubmitWithCommandsEnabled && !m_snapshotsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 VkResult vkCreateComputePipelines_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
                     vkCreateComputePipelines_VkResult_return = m_state->on_vkCreateComputePipelines(
@@ -4661,7 +4669,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         createInfoCount, pCreateInfos, pAllocator, pPipelines);
                 }
                 vkReadStream->clearPool();
-                if (m_queueSubmitWithCommandsEnabled)
+                if (m_queueSubmitWithCommandsEnabled && m_snapshotsEnabled)
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 break;
             }
@@ -5878,6 +5886,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         (unsigned long long)createInfoCount, (unsigned long long)pCreateInfos,
                         (unsigned long long)pAllocator, (unsigned long long)pPipelines);
                 }
+                if (m_queueSubmitWithCommandsEnabled && !m_snapshotsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 VkResult vkCreateGraphicsPipelines_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
                     vkCreateGraphicsPipelines_VkResult_return =
@@ -5910,7 +5920,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         createInfoCount, pCreateInfos, pAllocator, pPipelines);
                 }
                 vkReadStream->clearPool();
-                if (m_queueSubmitWithCommandsEnabled)
+                if (m_queueSubmitWithCommandsEnabled && m_snapshotsEnabled)
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 break;
             }
