@@ -17,8 +17,6 @@
 namespace gfxstream {
 namespace base {
 
-bool IsAndroidKernel6_6() { return false; }
-
 bool HasUdmabufDevice() { return false; }
 
 UdmabufCreator::UdmabufCreator() {}

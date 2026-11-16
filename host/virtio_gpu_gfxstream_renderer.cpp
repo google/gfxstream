@@ -28,7 +28,6 @@ extern "C" {
 #include "gfxstream/host/features.h"
 #include "gfxstream/host/tracing.h"
 #include "gfxstream/host/address_space_graphics.h"
-#include "gfxstream/memory/UdmabufCreator.h"
 #include "gfxstream/system/System.h"
 #ifdef CONFIG_AEMU
 #include "host-common/opengles.h"
@@ -129,34 +128,36 @@ ParseGfxstreamFeatures(const int rendererFlags,
     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(
         &features, VulkanSnapshots,
         gfxstream::base::getEnvironmentVariable("ANDROID_GFXSTREAM_CAPTURE_VK_SNAPSHOT") == "1");
-    // b:423003060
-    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(
-        &features, VulkanAllocateHostVisibleAsUdmabuf,
-        gfxstream::base::IsAndroidKernel6_6() && gfxstream::base::HasUdmabufDevice());
-    // udmabuf requires ExternalBlob feature.
     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, ExternalBlob,
-                                       rendererFlags & STREAM_RENDERER_FLAGS_USE_EXTERNAL_BLOB ||
-                                           features.VulkanAllocateHostVisibleAsUdmabuf.enabled());
+                                            rendererFlags & STREAM_RENDERER_FLAGS_USE_EXTERNAL_BLOB);
     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, VulkanEnsureCachedCoherentMemoryAvailable, true);
 
     for (const std::string& rendererFeature : gfxstream::Split(rendererFeatures, ",;")) {
         if (rendererFeature.empty()) continue;
 
         if (!features.processFeatureString(
-                rendererFeature, "Overridden via STREAM_RENDERER_PARAM_RENDERER_FEATURES")) {
+                rendererFeature, std::string(gfxstream::host::kRendererFeaturesOverrideReason))) {
             GFXSTREAM_ERROR("Could not process the feature string: %s", rendererFeature.c_str());
             return std::nullopt;
         }
     }
 
-    if (features.SystemBlob.enabled()) {
-        if (!features.ExternalBlob.enabled()) {
-            GFXSTREAM_ERROR("The SystemBlob features requires the ExternalBlob feature.");
-            return std::nullopt;
-        }
-#ifndef _WIN32
-        GFXSTREAM_WARNING("Warning: USE_SYSTEM_BLOB has only been tested on Windows");
-#endif
+    const bool externalBlobOverridden =
+        features.ExternalBlob.getReason() == gfxstream::host::kRendererFeaturesOverrideReason;
+    if (!externalBlobOverridden &&
+        (features.SystemBlob.enabled() || features.VulkanAllocateHostVisibleAsUdmabuf.enabled())) {
+        features.ExternalBlob.setEnabled(true);
+        features.ExternalBlob.setReason(
+            features.SystemBlob.enabled() ? "Required by SystemBlob"
+                                          : "Required by VulkanAllocateHostVisibleAsUdmabuf");
+    }
+
+    if ((features.SystemBlob.enabled() || features.VulkanAllocateHostVisibleAsUdmabuf.enabled()) &&
+        !features.ExternalBlob.enabled()) {
+        GFXSTREAM_ERROR("The %s feature requires the ExternalBlob feature.",
+                        features.SystemBlob.enabled() ? "SystemBlob"
+                                                      : "VulkanAllocateHostVisibleAsUdmabuf");
+        return std::nullopt;
     }
     if (features.VulkanNativeSwapchain.enabled() && !features.Vulkan.enabled()) {
         GFXSTREAM_ERROR("can't enable vulkan native swapchain, Vulkan is disabled");
@@ -855,16 +856,6 @@ VG_EXPORT int stream_renderer_init(struct stream_renderer_param* stream_renderer
     }
     gfxstream::host::FeatureSet features = std::move(*featuresOpt);
 
-    if (!features.MinimalLogging.enabled()) {
-        GFXSTREAM_INFO("Gfxstream features:");
-
-        for (const auto& [_, featureInfo] : features.map) {
-            GFXSTREAM_INFO("    %s: %s (%s)", featureInfo->getName().c_str(),
-                           featureInfo->getValueReadable().c_str(),
-                           featureInfo->getReason().c_str());
-        }
-    }
-
     gfxstream::host::InitializeTracing();
 
     // Set non product-specific callbacks
@@ -890,6 +881,20 @@ VG_EXPORT int stream_renderer_init(struct stream_renderer_param* stream_renderer
     if (!renderer) {
         GFXSTREAM_ERROR("Failed to initialize Gfxstream renderer!");
         return -EINVAL;
+    }
+
+    if (auto* fb = FrameBuffer::getFB()) {
+        features = fb->getFeatures();
+    }
+
+    if (!features.MinimalLogging.enabled()) {
+        GFXSTREAM_INFO("Gfxstream features:");
+
+        for (const auto& [_, featureInfo] : features.map) {
+            GFXSTREAM_INFO("    %s: %s (%s)", featureInfo->getName().c_str(),
+                           featureInfo->getValueReadable().c_str(),
+                           featureInfo->getReason().c_str());
+        }
     }
 
     const int initRes = sFrontend()->init(renderer, renderer_cookie, features, fence_callback);

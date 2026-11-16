@@ -1781,6 +1781,44 @@ TEST_F(VkMemoryAllocationHelperTest, ImportColorBufferAndroidAhbSkipsHostMapAfte
     EXPECT_THAT(plan.shouldMapAfterAlloc, IsFalse());
 }
 
+TEST_F(VkMemoryAllocationHelperTest,
+       ComputeCachingUsesCachedModeForSystemBlobOnUncachedHostType) {
+    mFeatures.SystemBlob.setEnabled(true);
+    RebuildMemoryPropertiesHelper(/*hostColorBufferMemoryTypeIndex=*/0);
+
+    const VkMemoryAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 1,
+    };
+    VkMemoryAllocationPlan plan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &plan), Eq(VK_SUCCESS));
+    EXPECT_THAT(plan.kind(), Eq(MemoryAllocationKind::kHostVisibleSharedMemory));
+    EXPECT_THAT(plan.computeCaching(), Eq(static_cast<uint32_t>(MAP_CACHE_CACHED)));
+}
+
+#if defined(__linux__)
+TEST_F(VkMemoryAllocationHelperTest,
+       ComputeCachingPreservesWriteCombineForUdmabufOnUncachedHostType) {
+    mFeatures.VulkanAllocateHostVisibleAsUdmabuf.setEnabled(true);
+    RebuildMemoryPropertiesHelper(/*hostColorBufferMemoryTypeIndex=*/0);
+    mHelper.supportsDmaBuf = true;
+    mAllocInputs.deviceHasDmaBufExt = true;
+
+    const VkMemoryAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 1,
+    };
+    VkMemoryAllocationPlan plan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &plan), Eq(VK_SUCCESS));
+    EXPECT_THAT(plan.kind(), Eq(MemoryAllocationKind::kHostVisibleSharedMemory));
+    EXPECT_THAT(plan.computeCaching(), Eq(static_cast<uint32_t>(MAP_CACHE_WC)));
+}
+#endif
+
 }  // namespace
 }  // namespace vk
 }  // namespace host

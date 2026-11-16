@@ -418,6 +418,18 @@ TEST(AhbFormatMappingTest, MapsVkFormatsAndBytesPerPixelConsistently) {
     EXPECT_EQ(ahbFormatBytesPerPixel(0u), 0u);
 }
 
+TEST(VendorIdPredicatesTest, MatchesExpectedHostVendors) {
+    EXPECT_TRUE(isImg(GFXSTREAM_VENDOR_ID_IMGTEC));
+    EXPECT_FALSE(isImg(GFXSTREAM_VENDOR_ID_ARM));
+    EXPECT_FALSE(isImg(GFXSTREAM_VENDOR_ID_INTEL));
+    EXPECT_FALSE(isImg(0x1234u));
+
+    EXPECT_TRUE(isArm(GFXSTREAM_VENDOR_ID_ARM));
+    EXPECT_FALSE(isArm(GFXSTREAM_VENDOR_ID_IMGTEC));
+    EXPECT_FALSE(isArm(GFXSTREAM_VENDOR_ID_INTEL));
+    EXPECT_FALSE(isArm(0x1234u));
+}
+
 }  // namespace
 }  // namespace vk_fn_info
 }  // namespace vk_util

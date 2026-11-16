@@ -34,6 +34,7 @@
 
 #include "gfxstream/common/logging.h"
 #include "gfxstream/host/gfxstream_format.h"
+#include "gfxstream/host/vendor_ids.h"
 #include "gfxstream/synchronization/Lock.h"
 #include "vk_decoder_context.h"
 #include "vk_fn_info.h"
@@ -423,6 +424,9 @@ void addNeededBarriersToUseImage(VkImage image, uint32_t preQueueFamilyIndex,
 
 uint32_t vkFormatToAhbFormat(VkFormat format);
 uint32_t ahbFormatBytesPerPixel(uint32_t ahbFormat);
+
+inline bool isImg(uint32_t vendorId) { return vendorId == GFXSTREAM_VENDOR_ID_IMGTEC; }
+inline bool isArm(uint32_t vendorId) { return vendorId == GFXSTREAM_VENDOR_ID_ARM; }
 
 }  // namespace vk_util
 }  // namespace vk

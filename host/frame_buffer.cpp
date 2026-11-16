@@ -1332,6 +1332,7 @@ std::unique_ptr<FrameBuffer::Impl> FrameBuffer::Impl::Create(FrameBuffer* frameb
 #endif
         } else {
             impl->m_vulkanEnabled = true;
+            impl->m_features = impl->m_emulationVk->getFeatures();
             if (impl->m_features.VulkanNativeSwapchain.enabled()) {
                 impl->m_vkInstance = impl->m_emulationVk->getInstance();
             }

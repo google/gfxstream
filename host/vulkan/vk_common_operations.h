@@ -195,6 +195,8 @@ class VkEmulation {
     bool isSwapchainEnabled() const;
 
     bool isLavapipe() const;
+    bool isImg() const;
+    bool isArm() const;
 
     bool isShaderFloatControls2Disabled() const;
 
