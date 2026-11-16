@@ -45,7 +45,8 @@ enum class DeviceOpStatus { kPending, kDone, kFailure };
 // Helper class to track the completion of host operations for a specific VkDevice.
 class DeviceOpTracker {
    public:
-    DeviceOpTracker(VkDevice device, VulkanDispatch* deviceDispatch);
+    DeviceOpTracker(VkDevice device, VulkanDispatch* deviceDispatch,
+                    std::chrono::milliseconds autoDeleteTimeThreshold = std::chrono::seconds(5));
 
     DeviceOpTracker(const DeviceOpTracker& rhs) = delete;
     DeviceOpTracker& operator=(const DeviceOpTracker& rhs) = delete;
@@ -70,6 +71,7 @@ class DeviceOpTracker {
    private:
     VkDevice mDevice = VK_NULL_HANDLE;
     VulkanDispatch* mDeviceDispatch = nullptr;
+    std::chrono::milliseconds mAutoDeleteTimeThreshold;
 
     friend class DeviceOpBuilder;
 
