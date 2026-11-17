@@ -484,9 +484,21 @@ class VkDecoderTestDispatch {
 
     VkResult vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
                          VkDeviceSize size, VkMemoryMapFlags flags, void** ppData) {
-        return mDgs->on_vkMapMemory(mBp, kInvalidSnapshotApiCallHandle, device,
-                                    unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(memory)), offset,
-                                    size, flags, ppData);
+        const VkDeviceMemory unboxedMemory = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(memory));
+        const VkResult result = mDgs->on_vkMapMemory(mBp, kInvalidSnapshotApiCallHandle, device,
+                                                     unboxedMemory, offset, size, flags, ppData);
+        if (result == VK_SUCCESS) {
+            // on_vkMapMemory() intentionally returns a non-null sentinel instead of the host
+            // virtual address so wire replies do not leak host ASLR layout. Resolve the real
+            // host pointer for in-process integration tests.
+            uint8_t* mappedHostPtr = mDgs->getMappedHostPointer(unboxedMemory);
+            if (!mappedHostPtr) {
+                *ppData = nullptr;
+                return VK_ERROR_MEMORY_MAP_FAILED;
+            }
+            *ppData = mappedHostPtr + offset;
+        }
+        return result;
     }
 
     void vkUnmapMemory(VkDevice device, VkDeviceMemory memory) {
