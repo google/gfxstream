@@ -8846,12 +8846,6 @@ class VkDecoderGlobalState::Impl {
     bool mapHostVisibleMemoryToGuestPhysicalAddressLocked(VulkanDispatch* vk, VkDevice device,
                                                           VkDeviceMemory memory, uint64_t physAddr)
         REQUIRES(mMutex) {
-        if (!m_vkEmulation->getFeatures().GlDirectMem.enabled() &&
-            !m_vkEmulation->getFeatures().VirtioGpuNext.enabled()) {
-            // GFXSTREAM_INFO("%s: Tried to use direct mapping "
-            // "while GlDirectMem is not enabled!");
-        }
-
         auto* info = gfxstream::base::find(mMemoryInfo, memory);
         if (!info) return false;
 
@@ -9194,7 +9188,10 @@ class VkDecoderGlobalState::Impl {
         // offset is guest-controlled; do not hand back a pointer past the end of the allocation.
         if (offset > info->size) return VK_ERROR_MEMORY_MAP_FAILED;
 
-        *ppData = (void*)((uint8_t*)info->ptr + offset);
+        // The guest never dereferences this value (it uses its own GPA mapping
+        // of the same memory).  Do NOT leak the host VA into the wire reply;
+        // return a non-null sentinel so the guest's null-check still passes.
+        *ppData = (void*)(uintptr_t)1;
         return VK_SUCCESS;
     }
 
@@ -9514,10 +9511,12 @@ class VkDecoderGlobalState::Impl {
     VkResult on_vkMapMemoryIntoAddressSpaceGOOGLE(gfxstream::base::BumpPool* pool,
                                                   VkSnapshotApiCallHandle, Boxed<VkDevice> boxed_device,
                                                   VkDeviceMemory memory, uint64_t* pAddress) {
+        if (!pAddress) return VK_ERROR_MEMORY_MAP_FAILED;
+
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
-        if (!m_vkEmulation->getFeatures().GlDirectMem.enabled()) {
+        if (!getFeatures().GlDirectMem.enabled()) {
             GFXSTREAM_ERROR(
                 "FATAL: Tried to use direct mapping "
                 "while GlDirectMem is not enabled!");
@@ -9537,7 +9536,11 @@ class VkDecoderGlobalState::Impl {
         auto* info = gfxstream::base::find(mMemoryInfo, memory);
         if (!info) return VK_ERROR_INITIALIZATION_FAILED;
 
-        *pAddress = (uint64_t)(uintptr_t)info->ptr;
+        // Only the sub-page offset relative to `pageAlignedHva` is used by the
+        // guest (`GoldfishAddressSpaceBlock::guestPtr()` adds `host_addr & (kPageSize - 1)`).
+        // Return just that offset so upper host virtual address bits are never leaked.
+        *pAddress = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info->ptr) -
+                                          reinterpret_cast<uintptr_t>(info->pageAlignedHva));
 
         return VK_SUCCESS;
     }
