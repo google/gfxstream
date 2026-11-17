@@ -239,6 +239,65 @@ VulkanDispatch MakeGlobalOnlyDispatch(const VulkanDispatch& fullVk) {
     return globalOnlyVk;
 }
 
+// VkEmulation::create() must use the features chosen by the client as they are: clients (e.g. the
+// emulator launcher) decide which features are needed for a host, such as VulkanAllocateHostMemory
+// to keep host visible memory page aligned.
+class VkEmulationFeaturesTest : public ::testing::Test {
+   protected:
+    static void SetUpTestSuite() {
+        ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+            << "Failed to configure graphics test environment";
+    }
+
+    // The configuration of the virtio-gpu path: no GlDirectMem, ExternalBlob or SystemBlob.
+    static gfxstream::host::FeatureSet VirtioGpuFeatures() {
+        gfxstream::host::FeatureSet features;
+        features.VirtioGpuNext.setEnabled(true);
+        // Features that are not booleans.
+        EXPECT_TRUE(
+            features.processFeatureString("GuestVulkanMaxApiVersion:1.3.0", "Set by the client"));
+        features.VulkanMaxSafeHeapSize.setValue(4ULL * 1024 * 1024 * 1024);
+        return features;
+    }
+
+    // Compares every feature of the feature set, whatever its type, by its readable value and
+    // its reason.
+    static void ExpectSameFeatures(const gfxstream::host::FeatureSet& expected,
+                                   const gfxstream::host::FeatureSet& actual) {
+        ASSERT_FALSE(expected.map.empty());
+        ASSERT_EQ(expected.map.size(), actual.map.size());
+        for (const auto& [name, expectedInfo] : expected.map) {
+            SCOPED_TRACE(name);
+            const auto actualIt = actual.map.find(name);
+            ASSERT_NE(actualIt, actual.map.end());
+            EXPECT_EQ(expectedInfo->getValueReadable(), actualIt->second->getValueReadable());
+            EXPECT_EQ(expectedInfo->getReason(), actualIt->second->getReason());
+        }
+    }
+};
+
+TEST_F(VkEmulationFeaturesTest, UsesClientFeaturesUnchanged) {
+    // The virtio-gpu configuration, without and with VulkanAllocateHostMemory.
+    std::vector<gfxstream::host::FeatureSet> clientFeatures;
+    clientFeatures.push_back(VirtioGpuFeatures());
+    ASSERT_FALSE(clientFeatures.back().VulkanAllocateHostMemory.enabled());
+    clientFeatures.push_back(VirtioGpuFeatures());
+    clientFeatures.back().VulkanAllocateHostMemory.setEnabled(true);
+
+    for (const gfxstream::host::FeatureSet& features : clientFeatures) {
+        SCOPED_TRACE(std::string("VulkanAllocateHostMemory ") +
+                     features.VulkanAllocateHostMemory.getValueReadable());
+        VulkanDispatch* vk =
+            vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+        ASSERT_NE(vk, nullptr);
+
+        std::unique_ptr<VkEmulation> vkEmu = VkEmulation::create(vk, {}, features);
+        ASSERT_NE(vkEmu, nullptr);
+
+        ExpectSameFeatures(features, vkEmu->getFeatures());
+    }
+}
+
 TEST(VkEmulationDirectIcdDispatchTest, CreateAndTeardownEmulationWithGlobalOnlyDispatch) {
     ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
         << "Failed to configure graphics test environment";
