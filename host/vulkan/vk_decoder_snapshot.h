@@ -2152,6 +2152,24 @@ class VkDecoderSnapshot {
                                        VkSnapshotApiCallHandle apiCallHandle,
                                        const uint8_t* apiCallPacket, size_t apiCallPacketSize,
                                        const VkDebugMetadataGOOGLE* pDebugMetadata);
+    void vkResetFencesAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                  VkSnapshotApiCallHandle apiCallHandle,
+                                  const uint8_t* apiCallPacket, size_t apiCallPacketSize,
+                                  VkDevice device, uint32_t fenceCount, const VkFence* pFences);
+    void vkResetCommandPoolAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                       VkSnapshotApiCallHandle apiCallHandle,
+                                       const uint8_t* apiCallPacket, size_t apiCallPacketSize,
+                                       VkDevice device, VkCommandPool commandPool,
+                                       VkCommandPoolResetFlags flags);
+    void vkResetDescriptorPoolAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                          VkSnapshotApiCallHandle apiCallHandle,
+                                          const uint8_t* apiCallPacket, size_t apiCallPacketSize,
+                                          VkDevice device, VkDescriptorPool descriptorPool,
+                                          VkDescriptorPoolResetFlags flags);
+    void vkResetEventAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                 VkSnapshotApiCallHandle apiCallHandle,
+                                 const uint8_t* apiCallPacket, size_t apiCallPacketSize,
+                                 VkDevice device, VkEvent event);
 #endif
    private:
     class Impl;

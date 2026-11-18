@@ -15932,6 +15932,69 @@ void VkDecoderGlobalState::on_vkQueueWaitIdleAsyncGOOGLE(gfxstream::base::BumpPo
     mImpl->on_vkQueueWaitIdle(pool, apiCallHandle, Boxed<VkQueue>(queue));
 }
 
+// The following are the same as the synchronous reset calls, but the guest does not wait for the
+// result. Only sent by guests when the host advertises vulkanCapset::hasAsyncResets.
+void VkDecoderGlobalState::on_vkResetFencesAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                                       VkSnapshotApiCallHandle apiCallHandle,
+                                                       VkDevice device, uint32_t fenceCount,
+                                                       const VkFence* pFences) {
+    VkResult result =
+        mImpl->on_vkResetFences(pool, apiCallHandle, Boxed<VkDevice>(device), fenceCount, pFences);
+    if (result != VK_SUCCESS) {
+        GFXSTREAM_ERROR("vkResetFencesAsyncGOOGLE failed: %s (%d), device=%p, fenceCount=%u",
+                        string_VkResult(result), result, device, fenceCount);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            mImpl->on_DeviceLost();
+        }
+    }
+}
+
+void VkDecoderGlobalState::on_vkResetCommandPoolAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                                            VkSnapshotApiCallHandle apiCallHandle,
+                                                            VkDevice device,
+                                                            VkCommandPool commandPool,
+                                                            VkCommandPoolResetFlags flags) {
+    VkResult result = mImpl->on_vkResetCommandPool(pool, apiCallHandle, Boxed<VkDevice>(device),
+                                                   commandPool, flags);
+    if (result != VK_SUCCESS) {
+        GFXSTREAM_ERROR(
+            "vkResetCommandPoolAsyncGOOGLE failed: %s (%d), device=%p, commandPool=%p, flags=0x%x",
+            string_VkResult(result), result, device, commandPool, flags);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            mImpl->on_DeviceLost();
+        }
+    }
+}
+
+void VkDecoderGlobalState::on_vkResetDescriptorPoolAsyncGOOGLE(
+    gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+    VkDescriptorPool descriptorPool, VkDescriptorPoolResetFlags flags) {
+    VkResult result = mImpl->on_vkResetDescriptorPool(pool, apiCallHandle, Boxed<VkDevice>(device),
+                                                      descriptorPool, flags);
+    if (result != VK_SUCCESS) {
+        GFXSTREAM_ERROR(
+            "vkResetDescriptorPoolAsyncGOOGLE failed: %s (%d), device=%p, descriptorPool=%p, "
+            "flags=0x%x",
+            string_VkResult(result), result, device, descriptorPool, flags);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            mImpl->on_DeviceLost();
+        }
+    }
+}
+
+void VkDecoderGlobalState::on_vkResetEventAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                                      VkSnapshotApiCallHandle apiCallHandle,
+                                                      VkDevice device, VkEvent event) {
+    VkResult result = mImpl->on_vkResetEvent(pool, apiCallHandle, Boxed<VkDevice>(device), event);
+    if (result != VK_SUCCESS) {
+        GFXSTREAM_ERROR("vkResetEventAsyncGOOGLE failed: %s (%d), device=%p, event=%p",
+                        string_VkResult(result), result, device, event);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            mImpl->on_DeviceLost();
+        }
+    }
+}
+
 void VkDecoderGlobalState::on_vkQueueBindSparseAsyncGOOGLE(gfxstream::base::BumpPool* pool,
                                                            VkSnapshotApiCallHandle apiCallHandle,
                                                            VkQueue queue, uint32_t bindInfoCount,

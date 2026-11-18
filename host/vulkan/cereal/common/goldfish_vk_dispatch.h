@@ -651,6 +651,10 @@ struct VulkanDispatch {
     PFN_vkGetSemaphoreGOOGLE vkGetSemaphoreGOOGLE;
     PFN_vkTraceAsyncGOOGLE vkTraceAsyncGOOGLE;
     PFN_vkSetDebugMetadataAsyncGOOGLE vkSetDebugMetadataAsyncGOOGLE;
+    PFN_vkResetFencesAsyncGOOGLE vkResetFencesAsyncGOOGLE;
+    PFN_vkResetCommandPoolAsyncGOOGLE vkResetCommandPoolAsyncGOOGLE;
+    PFN_vkResetDescriptorPoolAsyncGOOGLE vkResetDescriptorPoolAsyncGOOGLE;
+    PFN_vkResetEventAsyncGOOGLE vkResetEventAsyncGOOGLE;
 #endif
 #ifdef VK_QNX_external_memory_screen_buffer
     PFN_vkGetScreenBufferPropertiesQNX vkGetScreenBufferPropertiesQNX;

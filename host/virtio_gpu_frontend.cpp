@@ -696,6 +696,11 @@ void VirtioGpuFrontend::fillCaps(uint32_t set, void* caps) {
             capset->hasTraceAsyncCommand = 1;
             capset->hasSetMetadataCommand = 1;
             capset->hasGuestCapabilities = 1;
+            // Reply-less resets are not snapshot-recorded, so keep the synchronous path
+            // when snapshots are enabled.
+            if (!mFeatures.VulkanSnapshots.enabled()) {
+                capset->hasAsyncResets = 1;
+            }
 
             break;
         }
