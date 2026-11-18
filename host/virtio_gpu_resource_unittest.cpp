@@ -31,6 +31,7 @@
 #include "gfxstream/host/address_space_graphics.h"
 #include "gfxstream/host/address_space_operations.h"
 #include "render-utils/address_space_operations.h"
+#include "virtgpu_gfxstream_protocol.h"
 #include "virtio_gpu_format_utils.h"
 #include "virtio_gpu_frontend.h"
 #include "virtio_gpu_pipe.h"
@@ -496,6 +497,17 @@ TEST(VirtioGpuFrontendSnapshotTest, SnapshotCoordinatesAsgPrePostSaveAndHandlesE
     EXPECT_EQ(renderer->resumeAllCalls, resumeBeforeFinishFail + 1);
 }
 #endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+
+TEST(VirtioGpuFrontendCapsTest, VulkanCapsetAdvertisesAsyncResetsByDefault) {
+    VirtioGpuFrontend frontend;
+    uint32_t capsetSize = 0;
+    frontend.getCapset(VIRTGPU_CAPSET_GFXSTREAM_VULKAN, &capsetSize);
+    ASSERT_EQ(capsetSize, sizeof(struct gfxstream::vulkanCapset));
+
+    struct gfxstream::vulkanCapset capset = {};
+    frontend.fillCaps(VIRTGPU_CAPSET_GFXSTREAM_VULKAN, &capset);
+    EXPECT_EQ(capset.hasAsyncResets, 1u);
+}
 
 }  // namespace
 }  // namespace host

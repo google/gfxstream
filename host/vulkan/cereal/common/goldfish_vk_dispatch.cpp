@@ -940,6 +940,14 @@ void init_vulkan_dispatch_from_system_loader(DlOpenFunc dlOpenFunc, DlSymFunc dl
     out->vkTraceAsyncGOOGLE = (PFN_vkTraceAsyncGOOGLE)dlSymFunc(lib, "vkTraceAsyncGOOGLE");
     out->vkSetDebugMetadataAsyncGOOGLE =
         (PFN_vkSetDebugMetadataAsyncGOOGLE)dlSymFunc(lib, "vkSetDebugMetadataAsyncGOOGLE");
+    out->vkResetFencesAsyncGOOGLE =
+        (PFN_vkResetFencesAsyncGOOGLE)dlSymFunc(lib, "vkResetFencesAsyncGOOGLE");
+    out->vkResetCommandPoolAsyncGOOGLE =
+        (PFN_vkResetCommandPoolAsyncGOOGLE)dlSymFunc(lib, "vkResetCommandPoolAsyncGOOGLE");
+    out->vkResetDescriptorPoolAsyncGOOGLE =
+        (PFN_vkResetDescriptorPoolAsyncGOOGLE)dlSymFunc(lib, "vkResetDescriptorPoolAsyncGOOGLE");
+    out->vkResetEventAsyncGOOGLE =
+        (PFN_vkResetEventAsyncGOOGLE)dlSymFunc(lib, "vkResetEventAsyncGOOGLE");
 #endif
 #ifdef VK_QNX_external_memory_screen_buffer
     out->vkGetScreenBufferPropertiesQNX =
@@ -2108,6 +2116,16 @@ void init_vulkan_dispatch_from_instance(VulkanDispatch* vk, VkInstance instance,
     out->vkSetDebugMetadataAsyncGOOGLE =
         (PFN_vkSetDebugMetadataAsyncGOOGLE)vk->vkGetInstanceProcAddr(
             instance, "vkSetDebugMetadataAsyncGOOGLE");
+    out->vkResetFencesAsyncGOOGLE = (PFN_vkResetFencesAsyncGOOGLE)vk->vkGetInstanceProcAddr(
+        instance, "vkResetFencesAsyncGOOGLE");
+    out->vkResetCommandPoolAsyncGOOGLE =
+        (PFN_vkResetCommandPoolAsyncGOOGLE)vk->vkGetInstanceProcAddr(
+            instance, "vkResetCommandPoolAsyncGOOGLE");
+    out->vkResetDescriptorPoolAsyncGOOGLE =
+        (PFN_vkResetDescriptorPoolAsyncGOOGLE)vk->vkGetInstanceProcAddr(
+            instance, "vkResetDescriptorPoolAsyncGOOGLE");
+    out->vkResetEventAsyncGOOGLE =
+        (PFN_vkResetEventAsyncGOOGLE)vk->vkGetInstanceProcAddr(instance, "vkResetEventAsyncGOOGLE");
 #endif
 #ifdef VK_QNX_external_memory_screen_buffer
     out->vkGetScreenBufferPropertiesQNX =
@@ -3250,6 +3268,15 @@ void init_vulkan_dispatch_from_device(VulkanDispatch* vk, VkDevice device, Vulka
         (PFN_vkTraceAsyncGOOGLE)vk->vkGetDeviceProcAddr(device, "vkTraceAsyncGOOGLE");
     out->vkSetDebugMetadataAsyncGOOGLE = (PFN_vkSetDebugMetadataAsyncGOOGLE)vk->vkGetDeviceProcAddr(
         device, "vkSetDebugMetadataAsyncGOOGLE");
+    out->vkResetFencesAsyncGOOGLE =
+        (PFN_vkResetFencesAsyncGOOGLE)vk->vkGetDeviceProcAddr(device, "vkResetFencesAsyncGOOGLE");
+    out->vkResetCommandPoolAsyncGOOGLE = (PFN_vkResetCommandPoolAsyncGOOGLE)vk->vkGetDeviceProcAddr(
+        device, "vkResetCommandPoolAsyncGOOGLE");
+    out->vkResetDescriptorPoolAsyncGOOGLE =
+        (PFN_vkResetDescriptorPoolAsyncGOOGLE)vk->vkGetDeviceProcAddr(
+            device, "vkResetDescriptorPoolAsyncGOOGLE");
+    out->vkResetEventAsyncGOOGLE =
+        (PFN_vkResetEventAsyncGOOGLE)vk->vkGetDeviceProcAddr(device, "vkResetEventAsyncGOOGLE");
 #endif
 #ifdef VK_QNX_external_memory_screen_buffer
     out->vkGetScreenBufferPropertiesQNX =
