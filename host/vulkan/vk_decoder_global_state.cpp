@@ -5440,6 +5440,7 @@ class VkDecoderGlobalState::Impl {
                 continue;
             }
             Boxed<VkFence> boxed_fence = fenceInfoIt->second.boxed;
+            const auto poolState = pooledFenceState(fenceInfoIt->second);
 
             VkFence replacement = deviceInfo->externalFencePool->pop(
                 &createInfo, [this](VkFence pooled) { return canRecycleExternalFence(pooled); });
@@ -5461,7 +5462,7 @@ class VkDecoderGlobalState::Impl {
             replacementInfo.external = true;
             replacementInfo.setState(FenceInfo::State::kNotWaitable);
 
-            deviceInfo->externalFencePool->add(fence);
+            deviceInfo->externalFencePool->add(fence, poolState);
         }
 
         return VK_SUCCESS;
@@ -5886,7 +5887,7 @@ class VkDecoderGlobalState::Impl {
                 if (boxed) {
                     set_boxed_non_dispatchable_VkFence(boxed, VK_NULL_HANDLE);
                 }
-                deviceInfo.externalFencePool->add(fence);
+                deviceInfo.externalFencePool->add(fence, pooledFenceState(fenceInfo));
                 return DestroyFenceStatus::kRecycled;
             }
             if (!boxed) {
@@ -9324,6 +9325,7 @@ class VkDecoderGlobalState::Impl {
         if (fence != VK_NULL_HANDLE) {
             auto fenceInfo = gfxstream::base::find(mFenceInfo, fence);
             if (fenceInfo != nullptr) {
+                fenceInfo->setState(FenceInfo::State::kWaitable);
                 fenceInfo->latestUse = aniCompletedWaitable;
             }
         }
@@ -11493,6 +11495,13 @@ class VkDecoderGlobalState::Impl {
             res = vk->vkQueueBindSparse(queue, bindInfoCount, pBindInfo, fence);
         }
 
+        if (res == VK_SUCCESS && fence != VK_NULL_HANDLE) {
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence)) {
+                fenceInfo->setState(FenceInfo::State::kWaitable);
+            }
+        }
+
         if (res == VK_SUCCESS && (sharedQueue || getFeatures().VulkanVirtualQueue.enabled()) &&
             pBindInfo) {
             std::vector<std::pair<VkSemaphore, uint64_t>> signaledSemaphores;
@@ -12301,6 +12310,13 @@ class VkDecoderGlobalState::Impl {
             });
             mSyncFdFencePins.erase(fence);
         }
+    }
+
+    static ExternalFencePool<VulkanDispatch>::PooledFenceState pooledFenceState(
+        const FenceInfo& fenceInfo) {
+        return fenceInfo.isNotWaitable()
+                   ? ExternalFencePool<VulkanDispatch>::PooledFenceState::kIdleUnsignaled
+                   : ExternalFencePool<VulkanDispatch>::PooledFenceState::kPendingOrSignaled;
     }
 
     // Whether a pooled external fence can be bound to a new guest fence.
