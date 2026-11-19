@@ -34,10 +34,13 @@ struct PixelReadbackCombination {
     GLenum internalFormat;
     GLenum pixelFormat;
     GLenum pixelType;
+    GLenum readFormat;
+    GLenum readType;
 
     bool operator==(const PixelReadbackCombination& other) const {
         return internalFormat == other.internalFormat && pixelFormat == other.pixelFormat &&
-               pixelType == other.pixelType;
+               pixelType == other.pixelType && readFormat == other.readFormat &&
+               readType == other.readType;
     }
 };
 
@@ -49,8 +52,15 @@ namespace std {
 template <>
 struct hash<gfxstream::host::gl::PixelReadbackCombination> {
     size_t operator()(const gfxstream::host::gl::PixelReadbackCombination& c) const {
-        return hash<GLenum>()(c.internalFormat) ^ hash<GLenum>()(c.pixelFormat) ^
-               hash<GLenum>()(c.pixelType);
+        auto combine = [](size_t seed, GLenum v) {
+            return seed ^ (hash<GLenum>()(v) + 0x9e3779b9 + (seed << 6) + (seed >> 2));
+        };
+        size_t seed = hash<GLenum>()(c.internalFormat);
+        seed = combine(seed, c.pixelFormat);
+        seed = combine(seed, c.pixelType);
+        seed = combine(seed, c.readFormat);
+        seed = combine(seed, c.readType);
+        return seed;
     }
 };
 }  // namespace std

@@ -393,6 +393,53 @@ TEST_F(FrameBufferTest, ColorBufferGlReplaceContentsRejectsUndersizedBuffer) {
     EXPECT_TRUE(yv12Cb->replaceContents(fullBuf.data(), fullBuf.size()));
 }
 
+TEST_F(FrameBufferTest, CreateOpenUpdateCloseColorBuffer_RGB888ReadAsRGBA) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    constexpr uint32_t kW = 16;
+    constexpr uint32_t kH = 16;
+    HandleType handle = mFb->createColorBuffer(kW, kH, GfxstreamFormat::R8G8B8_UNORM);
+    ASSERT_NE((HandleType)0, handle);
+    ASSERT_EQ(0, mFb->openColorBuffer(handle));
+
+    std::vector<uint8_t> rgbIn(kW * kH * 3);
+    for (size_t i = 0; i < kW * kH; ++i) {
+        rgbIn[i * 3 + 0] = 0x22;
+        rgbIn[i * 3 + 1] = 0x66;
+        rgbIn[i * 3 + 2] = 0xCC;
+    }
+    mFb->updateColorBuffer(handle, 0, 0, kW, kH, GfxstreamFormat::R8G8B8_UNORM, rgbIn.data());
+
+    // Read back as RGBA, BGRA, and RGB888 to verify both cross-format probing
+    // and that PixelReadFormats caches each (source, output) format pair separately.
+    std::vector<uint8_t> rgbaOut(kW * kH * 4, 0);
+    mFb->readColorBuffer(handle, 0, 0, kW, kH, GfxstreamFormat::R8G8B8A8_UNORM, rgbaOut.data(),
+                         rgbaOut.size());
+    EXPECT_EQ(rgbaOut[0], 0x22);
+    EXPECT_EQ(rgbaOut[1], 0x66);
+    EXPECT_EQ(rgbaOut[2], 0xCC);
+    EXPECT_EQ(rgbaOut[3], 0xFF);
+
+    std::vector<uint8_t> bgraOut(kW * kH * 4, 0);
+    mFb->readColorBuffer(handle, 0, 0, kW, kH, GfxstreamFormat::B8G8R8A8_UNORM, bgraOut.data(),
+                         bgraOut.size());
+    EXPECT_EQ(bgraOut[0], 0xCC);
+    EXPECT_EQ(bgraOut[1], 0x66);
+    EXPECT_EQ(bgraOut[2], 0x22);
+    EXPECT_EQ(bgraOut[3], 0xFF);
+
+    std::vector<uint8_t> rgbOut(kW * kH * 3, 0);
+    mFb->readColorBuffer(handle, 0, 0, kW, kH, GfxstreamFormat::R8G8B8_UNORM, rgbOut.data(),
+                         rgbOut.size());
+    EXPECT_EQ(rgbOut[0], 0x22);
+    EXPECT_EQ(rgbOut[1], 0x66);
+    EXPECT_EQ(rgbOut[2], 0xCC);
+
+    mFb->closeColorBuffer(handle);
+}
+
 // bug: 110105029
 // Tests that color buffer updates should not fail if there is a format change.
 // Needed to accomodate format-changing behavior from the guest gralloc.

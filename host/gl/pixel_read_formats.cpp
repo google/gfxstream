@@ -35,8 +35,11 @@ bool PixelReadFormats::isSupported(GLenum internalFormat, GLenum texFormat, GLen
 
     std::lock_guard<std::mutex> lock(mMutex);
     uint8_t data[MAX_PIXEL_SIZE_BYTES];
-    PixelReadbackCombination fmtCombo{
-        .internalFormat = internalFormat, .pixelFormat = texFormat, .pixelType = texType};
+    PixelReadbackCombination fmtCombo{.internalFormat = internalFormat,
+                                      .pixelFormat = texFormat,
+                                      .pixelType = texType,
+                                      .readFormat = readFormat,
+                                      .readType = readType};
 
     // Check our cached results
     auto it = mSupportedFormats.find(fmtCombo);
@@ -74,6 +77,11 @@ bool PixelReadFormats::isSupported(GLenum internalFormat, GLenum texFormat, GLen
 
     GLint prevViewport[4];
     s_gles2.glGetIntegerv(GL_VIEWPORT, prevViewport);  // Save viewport state
+    GLfloat prevClearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    s_gles2.glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClearColor);
+    GLboolean prevColorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+    s_gles2.glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
+    const GLboolean prevScissorTest = s_gles2.glIsEnabled(GL_SCISSOR_TEST);
 
     // Some GL drivers may report GL_NO_ERROR on glReadPixels, but silently fails (e.g. swiftshader
     // GL glReadPixels w/ GL_RGB10_A2). Instead of checking for correctness of the pixel, which can
@@ -81,6 +89,10 @@ bool PixelReadFormats::isSupported(GLenum internalFormat, GLenum texFormat, GLen
     // our readback buffer, and set the clear color to a white color. If glReadPixels makes anything
     // in our readback buffer non-zero, we will assume that it works.
     memset(data, 0, MAX_PIXEL_SIZE_BYTES);
+    if (prevScissorTest) {
+        s_gles2.glDisable(GL_SCISSOR_TEST);
+    }
+    s_gles2.glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     s_gles2.glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
     s_gles2.glClear(GL_COLOR_BUFFER_BIT);
     s_gles2.glViewport(0, 0, 1, 1);
@@ -121,6 +133,12 @@ bool PixelReadFormats::isSupported(GLenum internalFormat, GLenum texFormat, GLen
     }
 
     // Restore the GL context back to the previous state.
+    s_gles2.glClearColor(prevClearColor[0], prevClearColor[1], prevClearColor[2],
+                         prevClearColor[3]);
+    s_gles2.glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+    if (prevScissorTest) {
+        s_gles2.glEnable(GL_SCISSOR_TEST);
+    }
     s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, prevFbo);  // Restore previous FBO
     s_gles2.glDeleteFramebuffers(1, &fbo);               // Delete temporary FBO
     s_gles2.glViewport(prevViewport[0], prevViewport[1], prevViewport[2],
