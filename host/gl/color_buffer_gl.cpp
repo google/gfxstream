@@ -512,15 +512,20 @@ bool ColorBufferGl::isReadbackToFormatSupported(GfxstreamFormat outputFormat) {
     auto colorBufferParamsOpt = GetFormatOpenglParameters(m_format);
     if (!colorBufferParamsOpt) {
         const std::string formatString = ToString(m_format);
-        GFXSTREAM_ERROR("ColorBufferGl::create(format:%s) unsupported.", formatString.c_str());
+        GFXSTREAM_ERROR(
+            "ColorBufferGl::isReadbackToFormatSupported(source:%s): source format unsupported.",
+            formatString.c_str());
         return false;
     }
     const FormatOpenglParams& colorBufferParams = *colorBufferParamsOpt;
 
-    auto outputParamsOpt = GetFormatOpenglParameters(m_format);
+    auto outputParamsOpt = GetFormatOpenglParameters(outputFormat);
     if (!outputParamsOpt) {
-        const std::string formatString = ToString(m_format);
-        GFXSTREAM_ERROR("ColorBufferGl::create(format:%s) unsupported.", formatString.c_str());
+        const std::string formatString = ToString(outputFormat);
+        GFXSTREAM_ERROR(
+            "ColorBufferGl::isReadbackToFormatSupported(source:%s, output:%s): output format "
+            "unsupported.",
+            ToString(m_format).c_str(), formatString.c_str());
         return false;
     }
     const FormatOpenglParams& outputParams = *outputParamsOpt;
