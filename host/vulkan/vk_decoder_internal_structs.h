@@ -60,6 +60,14 @@ namespace vk {
 template <class TDispatch>
 class ExternalFencePool {
    public:
+    enum class PooledFenceState {
+        // Fence may have pending GPU work or be signaled; vkGetFenceStatus must confirm VK_SUCCESS.
+        kPendingOrSignaled,
+        // Fence is known to be unsignaled with no pending GPU work (never submitted since
+        // creation or last reset).
+        kIdleUnsignaled,
+    };
+
     ExternalFencePool(TDispatch* dispatch, VkDevice device)
         : m_vk(dispatch), mDevice(device), mMaxSize(5) {}
 
@@ -71,9 +79,9 @@ class ExternalFencePool {
         }
     }
 
-    void add(VkFence fence) {
+    void add(VkFence fence, PooledFenceState state = PooledFenceState::kPendingOrSignaled) {
         gfxstream::base::AutoLock lock(mLock);
-        mPool.push_back(fence);
+        mPool.push_back({fence, state});
         if (mPool.size() > mMaxSize) {
             GFXSTREAM_INFO("External fence pool for %p has increased to size %d", mDevice,
                            mPool.size());
@@ -81,36 +89,52 @@ class ExternalFencePool {
         }
     }
 
-    // Returns a signaled fence from the pool, skipping fences for which `canReuse` returns false.
+    // Returns a reusable fence from the pool matching `pCreateInfo`, skipping fences for which
+    // `canReuse` returns false.
     VkFence pop(const VkFenceCreateInfo* pCreateInfo,
                 const std::function<bool(VkFence)>& canReuse = nullptr) {
         VkFence fence = VK_NULL_HANDLE;
+        bool needsReset = false;
+        const bool wantSignaled = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
         {
             gfxstream::base::AutoLock lock(mLock);
-            auto it = std::find_if(mPool.begin(), mPool.end(), [&](const VkFence& fence) {
-                if (canReuse && !canReuse(fence)) {
-                    return false;
-                }
-                VkResult status = m_vk->vkGetFenceStatus(mDevice, fence);
-                if (status != VK_SUCCESS) {
-                    if (status != VK_NOT_READY) {
-                        VK_CHECK(status);
+            auto it = mPool.end();
+            if (!wantSignaled) {
+                it = std::find_if(mPool.begin(), mPool.end(), [&](const PooledFence& entry) {
+                    return entry.state == PooledFenceState::kIdleUnsignaled &&
+                           (!canReuse || canReuse(entry.fence));
+                });
+            }
+            if (it == mPool.end()) {
+                it = std::find_if(mPool.begin(), mPool.end(), [&](const PooledFence& entry) {
+                    if (entry.state != PooledFenceState::kPendingOrSignaled) {
+                        return false;
                     }
+                    if (canReuse && !canReuse(entry.fence)) {
+                        return false;
+                    }
+                    VkResult status = m_vk->vkGetFenceStatus(mDevice, entry.fence);
+                    if (status != VK_SUCCESS) {
+                        if (status != VK_NOT_READY) {
+                            VK_CHECK(status);
+                        }
 
-                    // Status is valid, but fence is not yet signaled
-                    return false;
-                }
-                return true;
-            });
+                        // Status is valid, but fence is not yet signaled
+                        return false;
+                    }
+                    return true;
+                });
+                needsReset = !wantSignaled;
+            }
             if (it == mPool.end()) {
                 return VK_NULL_HANDLE;
             }
 
-            fence = *it;
+            fence = it->fence;
             mPool.erase(it);
         }
 
-        if (!(pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT)) {
+        if (needsReset) {
             VK_CHECK(m_vk->vkResetFences(mDevice, 1, &fence));
         }
 
@@ -119,16 +143,25 @@ class ExternalFencePool {
 
     std::vector<VkFence> popAll() {
         gfxstream::base::AutoLock lock(mLock);
-        std::vector<VkFence> popped = mPool;
+        std::vector<VkFence> popped;
+        popped.reserve(mPool.size());
+        for (const auto& entry : mPool) {
+            popped.push_back(entry.fence);
+        }
         mPool.clear();
         return popped;
     }
 
    private:
+    struct PooledFence {
+        VkFence fence;
+        PooledFenceState state;
+    };
+
     TDispatch* m_vk;
     VkDevice mDevice;
     gfxstream::base::Lock mLock;
-    std::vector<VkFence> mPool;
+    std::vector<PooledFence> mPool;
     size_t mMaxSize;
 };
 
@@ -534,6 +567,11 @@ struct FenceInfo {
         }
     };
     std::shared_ptr<WaitState> waitState = std::make_shared<WaitState>();
+
+    bool isNotWaitable() const {
+        std::lock_guard<std::mutex> lock(waitState->mutex);
+        return waitState->state == State::kNotWaitable;
+    }
 
     void setState(State state) {
         {
