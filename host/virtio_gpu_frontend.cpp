@@ -32,6 +32,9 @@
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
+#if defined(__ANDROID__)
+#include <android/hardware_buffer.h>
+#endif
 
 #include "frame_buffer.h"
 #include "gfxstream/host/address_space_operations.h"
@@ -483,6 +486,14 @@ int VirtioGpuFrontend::importResource(uint32_t res_handle,
                  import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_DMABUF) &&
                 import_handle->os_handle >= 0) {
                 close(static_cast<int>(import_handle->os_handle));
+            }
+#endif
+#if defined(__ANDROID__)
+            if (import_handle->handle_type == STREAM_HANDLE_TYPE_PLATFORM_AHB &&
+                reinterpret_cast<void*>(static_cast<uintptr_t>(import_handle->os_handle)) !=
+                    nullptr) {
+                AHardwareBuffer_release(static_cast<AHardwareBuffer*>(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(import_handle->os_handle))));
             }
 #endif
             return 0;

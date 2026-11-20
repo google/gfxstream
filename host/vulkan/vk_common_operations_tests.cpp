@@ -16,10 +16,17 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
+
+#if !defined(_WIN32) && !defined(__ANDROID__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "gfxstream/BumpPool.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
@@ -491,6 +498,109 @@ TEST(VkEmulationDirectIcdDispatchTest, InstanceUpgradeFailureDoesNotDoubleDestro
     EXPECT_EQ(sCreateInstanceCalls, 2);
     EXPECT_EQ(sDestroyInstanceCalls, 1);
 }
+
+TEST_F(VkEmulationBufferTransferTest, WaitForImportedColorBufferTimesOutAndWakesOnShutdown) {
+    constexpr uint32_t kMissingHandle = 9999;
+    VkDeviceSize size = 0;
+    uint32_t memType = 0;
+    bool dedicated = false;
+    void* mapped = nullptr;
+
+    // Missing ColorBuffer returns false after a short timeout.
+    EXPECT_FALSE(mVkEmu->waitForImportedColorBufferAllocationInfo(
+        kMissingHandle, &size, &memType, &dedicated, &mapped, std::chrono::milliseconds(5)));
+
+    // Calling setShuttingDown() wakes a blocked waiter immediately well before a long timeout.
+    const auto start = std::chrono::steady_clock::now();
+    std::thread shutdownThread([this]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        mVkEmu->setShuttingDown();
+    });
+    EXPECT_FALSE(mVkEmu->waitForImportedColorBufferAllocationInfo(
+        kMissingHandle, &size, &memType, &dedicated, &mapped, std::chrono::milliseconds(5000)));
+    shutdownThread.join();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(elapsed, std::chrono::milliseconds(1000));
+
+    // Subsequent waits after shutdown return immediately without blocking.
+    const auto postStart = std::chrono::steady_clock::now();
+    EXPECT_FALSE(mVkEmu->waitForImportedColorBufferAllocationInfo(
+        kMissingHandle, &size, &memType, &dedicated, &mapped, std::chrono::milliseconds(5000)));
+    EXPECT_LT(std::chrono::steady_clock::now() - postStart, std::chrono::milliseconds(500));
+}
+
+#if !defined(_WIN32) && !defined(__ANDROID__)
+TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWakesWaiterAndRejectsDuplicateHandle) {
+    constexpr uint32_t kImportedHandle = 10001;
+    constexpr uint64_t kImportedSize = 4096;
+
+    int pipeFds[2] = {-1, -1};
+    ASSERT_EQ(pipe(pipeFds), 0);
+    close(pipeFds[1]);
+
+    const VulkanInfo vkInfo = mVkEmu->getVulkanInfo(/*memoryTypeIndex=*/0);
+    struct stream_renderer_import_data importData = {};
+    importData.flags =
+        STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    importData.info_3d.width = 16;
+    importData.info_3d.height = 16;
+    importData.info_3d.drm_fourcc = DRM_FORMAT_ABGR8888;
+    importData.info_3d.strides[0] = 16 * 4;
+    importData.info_vulkan.memory_index = vkInfo.memoryIndex;
+    std::memcpy(importData.info_vulkan.device_id.device_uuid, vkInfo.deviceUUID,
+                sizeof(importData.info_vulkan.device_id.device_uuid));
+    std::memcpy(importData.info_vulkan.device_id.driver_uuid, vkInfo.driverUUID,
+                sizeof(importData.info_vulkan.device_id.driver_uuid));
+    importData.size = kImportedSize;
+
+    struct stream_renderer_handle importHandle = {
+        .os_handle = pipeFds[0],
+        .handle_type = STREAM_HANDLE_TYPE_MEM_DMABUF,
+    };
+
+    bool importSucceeded = false;
+    const auto start = std::chrono::steady_clock::now();
+    std::thread importThread([this, &importHandle, &importData, &importSucceeded]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        importSucceeded = mVkEmu->importColorBuffer(kImportedHandle, &importHandle, &importData);
+    });
+
+    VkDeviceSize size = 0;
+    uint32_t memType = ~0u;
+    bool dedicated = true;
+    void* mapped = nullptr;
+    const bool found = mVkEmu->waitForImportedColorBufferAllocationInfo(
+        kImportedHandle, &size, &memType, &dedicated, &mapped, std::chrono::milliseconds(5000));
+    importThread.join();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    if (!importSucceeded) {
+        close(pipeFds[0]);
+    }
+    ASSERT_TRUE(importSucceeded);
+    EXPECT_TRUE(found);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(1000));
+    EXPECT_EQ(size, kImportedSize);
+    EXPECT_EQ(memType, vkInfo.memoryIndex);
+    EXPECT_FALSE(dedicated);
+
+    // Importing an already-existing ColorBuffer handle must be rejected without taking ownership.
+    int dupPipeFds[2] = {-1, -1};
+    EXPECT_EQ(pipe(dupPipeFds), 0);
+    if (dupPipeFds[0] >= 0) {
+        close(dupPipeFds[1]);
+        struct stream_renderer_handle dupHandle = {
+            .os_handle = dupPipeFds[0],
+            .handle_type = STREAM_HANDLE_TYPE_MEM_DMABUF,
+        };
+        EXPECT_FALSE(mVkEmu->importColorBuffer(kImportedHandle, &dupHandle, &importData));
+        EXPECT_NE(fcntl(dupPipeFds[0], F_GETFD), -1);
+        close(dupPipeFds[0]);
+    }
+
+    EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kImportedHandle));
+}
+#endif
 
 }  // namespace
 }  // namespace vk

@@ -404,6 +404,13 @@ VkResult executeResourceImport(uint32_t handle,
             .name = L"",
         };
 #elif defined(__ANDROID__)
+        if (dupHandleInfo->streamHandleType != STREAM_HANDLE_TYPE_PLATFORM_AHB) {
+            GFXSTREAM_ERROR(
+                "Unsupported external memory handle type (%u) for %s object on Android, with "
+                "internal handle: %d",
+                dupHandleInfo->streamHandleType, isColorBuffer ? "ColorBuffer" : "Buffer", handle);
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
         auto* ahb =
             static_cast<AHardwareBuffer*>(reinterpret_cast<void*>(dupHandleInfo->handle));
         if (ahb == nullptr) {
@@ -413,6 +420,7 @@ VkResult executeResourceImport(uint32_t handle,
                 isColorBuffer ? "ColorBuffer" : "Buffer", handle);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
+        outNode->ownedAhb.reset(ahb);
         outNode->pNextStruct = VkImportAndroidHardwareBufferInfoANDROID{
             .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
             .pNext = nullptr,

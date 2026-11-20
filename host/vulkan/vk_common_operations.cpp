@@ -3038,56 +3038,61 @@ bool VkEmulation::getColorBufferAllocationInfo(uint32_t colorBufferHandle, VkDev
                                               outMemoryIsDedicatedAlloc, outMappedPtr);
 }
 
-// This function will return the first memory type that exactly matches the
-// requested properties, if there is any. Otherwise it'll return the last
-// index that supports all the requested memory property flags.
-// Eg. this avoids returning a host coherent memory type when only device local
-// memory flag is requested, which may be slow or not support some other features,
-// such as association with optimal-tiling images on some implementations.
+void VkEmulation::setShuttingDown() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    mShuttingDown = true;
+    mImportCv.notify_all();
+}
+
+bool VkEmulation::waitForImportedColorBufferAllocationInfo(
+    uint32_t colorBufferHandle, VkDeviceSize* outSize, uint32_t* outMemoryTypeIndex,
+    bool* outMemoryIsDedicatedAlloc, void** outMappedPtr, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mMutex);
+    gfxstream::base::ScopedLockAssertion lockAssertion(mMutex);
+    bool found = getColorBufferAllocationInfoLocked(
+        colorBufferHandle, outSize, outMemoryTypeIndex, outMemoryIsDedicatedAlloc, outMappedPtr);
+    if (found || mShuttingDown) {
+        return found;
+    }
+    mImportCv.wait_until(lock, std::chrono::steady_clock::now() + timeout, [&]() {
+        gfxstream::base::ScopedLockAssertion predicateLockAssertion(mMutex);
+        found = getColorBufferAllocationInfoLocked(colorBufferHandle, outSize, outMemoryTypeIndex,
+                                                   outMemoryIsDedicatedAlloc, outMappedPtr);
+        return found || mShuttingDown;
+    });
+    if (!found && !mShuttingDown) {
+        GFXSTREAM_WARNING("Timed out waiting %lldms for imported ColorBuffer %u allocation info.",
+                          static_cast<long long>(timeout.count()), colorBufferHandle);
+    }
+    return found;
+}
+
+std::optional<uint32_t> VkEmulation::findValidMemoryTypeIndex(
+    uint32_t requiredMemoryTypeBits, VkMemoryPropertyFlags memoryProperty) const {
+    return vk_util::findValidMemoryTypeIndex(mDeviceInfo.memProps, requiredMemoryTypeBits,
+                                             memoryProperty);
+}
+
 uint32_t VkEmulation::getValidMemoryTypeIndex(uint32_t requiredMemoryTypeBits,
                                               VkMemoryPropertyFlags memoryProperty) {
-    uint32_t secondBest = ~0;
-    bool found = false;
+    if (auto index = findValidMemoryTypeIndex(requiredMemoryTypeBits, memoryProperty)) {
+        return *index;
+    }
+
+    GFXSTREAM_DEBUG("%s: Failed, memoryTypeCount = %lu", __func__,
+                    mDeviceInfo.memProps.memoryTypeCount);
+    std::string memoryPropertyString;
     for (uint32_t i = 0; i < mDeviceInfo.memProps.memoryTypeCount; i++) {
-        if ((requiredMemoryTypeBits & (1u << i)) == 0) {
-            // Not a suitable memory index
-            continue;
-        }
-
-        const VkMemoryPropertyFlags memPropertyFlags =
-            mDeviceInfo.memProps.memoryTypes[i].propertyFlags;
-
-        // Exact match, return immediately
-        if (memPropertyFlags == memoryProperty) {
-            return i;
-        }
-
-        // Valid memory index, but keep  looking for an exact match
-        // TODO: this should compare against memoryProperty, but some existing tests
-        // are depending on this behavior.
-        const bool propertyValid = !memoryProperty || ((memPropertyFlags & memoryProperty) != 0);
-        if (propertyValid) {
-            secondBest = i;
-            found = true;
-        }
+        memoryPropertyString =
+            string_VkMemoryPropertyFlags(mDeviceInfo.memProps.memoryTypes[i].propertyFlags);
+        GFXSTREAM_DEBUG("memoryTypes[%d].propertyFlags = %s", i, memoryPropertyString.c_str());
     }
-
-    if (!found) {
-        GFXSTREAM_DEBUG("%s: Failed, memoryTypeCount = %lu", __func__,
-                        mDeviceInfo.memProps.memoryTypeCount);
-        std::string memoryPropertyString;
-        for (uint32_t i = 0; i < mDeviceInfo.memProps.memoryTypeCount; i++) {
-            memoryPropertyString =
-                string_VkMemoryPropertyFlags(mDeviceInfo.memProps.memoryTypes[i].propertyFlags);
-            GFXSTREAM_DEBUG("memoryTypes[%d].propertyFlags = %s", i, memoryPropertyString.c_str());
-        }
-        memoryPropertyString = string_VkMemoryPropertyFlags(memoryProperty);
-        GFXSTREAM_FATAL(
-            "Could not find a valid memory index with memoryProperty:%s "
-            ", and memoryTypeBits: 0x%x",
-            memoryPropertyString.c_str(), requiredMemoryTypeBits);
-    }
-    return secondBest;
+    memoryPropertyString = string_VkMemoryPropertyFlags(memoryProperty);
+    GFXSTREAM_FATAL(
+        "Could not find a valid memory index with memoryProperty:%s "
+        ", and memoryTypeBits: 0x%x",
+        memoryPropertyString.c_str(), requiredMemoryTypeBits);
+    return ~0u;
 }
 
 // pNext, sharingMode, queueFamilyIndexCount, pQueueFamilyIndices, and initialLayout won't be
@@ -4757,6 +4762,37 @@ std::optional<ExternalHandleInfo> VkEmulation::dupColorBufferExtMemoryHandle(
     return dupExternalMemory(handleInfo);
 }
 
+#if defined(__ANDROID__)
+std::optional<ExternalHandleInfo> VkEmulation::acquireColorBufferExtMemoryHandle(
+    uint32_t colorBufferHandle) {
+    std::lock_guard<std::mutex> lock(mMutex);
+
+    auto infoPtr = gfxstream::base::find(mColorBuffers, colorBufferHandle);
+    if (!infoPtr) {
+        return std::nullopt;
+    }
+
+    auto handleInfo = infoPtr->memory.handleInfo;
+    if (!handleInfo) {
+        GFXSTREAM_ERROR(
+            "Could not acquire ColorBuffer external memory handle, no external handle info "
+            "available");
+        return std::nullopt;
+    }
+
+    if (handleInfo->streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB) {
+        auto* ahb = static_cast<AHardwareBuffer*>(
+            reinterpret_cast<void*>(static_cast<uintptr_t>(handleInfo->handle)));
+        if (ahb != nullptr) {
+            AHardwareBuffer_acquire(ahb);
+        }
+        return *handleInfo;
+    }
+
+    return dupExternalMemory(handleInfo);
+}
+#endif
+
 void* VkEmulation::getColorBufferHostPointer(uint32_t colorBuffer) {
     if (getExternalMemoryMode() != ExternalMemory::Mode::HostAllocation) {
         GFXSTREAM_ERROR("%s: external memory mode doesn't use host pointers!", __func__);
@@ -5154,20 +5190,37 @@ bool VkEmulation::importColorBuffer(uint32_t handle,
         return false;
     }
 
+    const bool isPlatformAhb =
+#if defined(__ANDROID__)
+        (importHandle->handle_type == STREAM_HANDLE_TYPE_PLATFORM_AHB);
+    if (!isPlatformAhb) {
+        GFXSTREAM_ERROR("Failed to import ColorBuffer %u: unsupported handle_type %u.", handle,
+                        importHandle->handle_type);
+        return false;
+    }
+#else
+        false;
     if (importHandle->handle_type != STREAM_HANDLE_TYPE_MEM_OPAQUE_FD &&
         importHandle->handle_type != STREAM_HANDLE_TYPE_MEM_DMABUF) {
         GFXSTREAM_ERROR("Failed to import ColorBuffer %u: unsupported handle_type %u.", handle,
                         importHandle->handle_type);
         return false;
     }
+#endif
 
-    if (importHandle->os_handle < 0) {
+    if (isPlatformAhb) {
+        if (reinterpret_cast<void*>(static_cast<uintptr_t>(importHandle->os_handle)) == nullptr) {
+            GFXSTREAM_ERROR("Failed to import ColorBuffer %u: null AHardwareBuffer handle.",
+                            handle);
+            return false;
+        }
+    } else if (importHandle->os_handle < 0) {
         GFXSTREAM_ERROR("Failed to import ColorBuffer %u: invalid os_handle %lld.", handle,
                         static_cast<long long>(importHandle->os_handle));
         return false;
     }
 
-    if (importData->size == 0) {
+    if (!isPlatformAhb && importData->size == 0) {
         GFXSTREAM_ERROR("Failed to import ColorBuffer %u: invalid size 0.", handle);
         return false;
     }
@@ -5180,8 +5233,10 @@ bool VkEmulation::importColorBuffer(uint32_t handle,
         return false;
     }
 
+    const uint32_t memoryTypeCount =
+        std::min<uint32_t>(mDeviceInfo.memProps.memoryTypeCount, VK_MAX_MEMORY_TYPES);
     const uint32_t typeIndex = importData->info_vulkan.memory_index;
-    if (typeIndex >= mDeviceInfo.memProps.memoryTypeCount) {
+    if (typeIndex >= memoryTypeCount) {
         GFXSTREAM_ERROR("Failed to import ColorBuffer %u: invalid memory_index %u.", handle,
                         typeIndex);
         return false;
@@ -5213,11 +5268,74 @@ bool VkEmulation::importColorBuffer(uint32_t handle,
     }
     const VkFormat vkFormat = *vkFormatOpt;
 
+    if (mColorBuffers.find(handle) != mColorBuffers.end()) {
+        GFXSTREAM_ERROR("Failed to import ColorBuffer %u: handle already exists.", handle);
+        return false;
+    }
+
     const uint32_t width = importData->info_3d.width ? importData->info_3d.width : 1;
     const uint32_t height = importData->info_3d.height ? importData->info_3d.height : 1;
+    uint32_t resolvedTypeIndex = typeIndex;
+    VkDeviceSize memorySize = importData->size;
+#if defined(__ANDROID__)
+    if (isPlatformAhb) {
+        auto* ahb = static_cast<AHardwareBuffer*>(
+            reinterpret_cast<void*>(static_cast<uintptr_t>(importHandle->os_handle)));
+        VkAndroidHardwareBufferPropertiesANDROID ahbProps = {
+            .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
+            .pNext = nullptr,
+        };
+        if (!mDvk || !mDvk->vkGetAndroidHardwareBufferPropertiesANDROID) {
+            GFXSTREAM_ERROR(
+                "Failed to import ColorBuffer %u: vkGetAndroidHardwareBufferPropertiesANDROID "
+                "unavailable.",
+                handle);
+            return false;
+        }
+        VkResult propsRes =
+            mDvk->vkGetAndroidHardwareBufferPropertiesANDROID(mDevice, ahb, &ahbProps);
+        if (propsRes != VK_SUCCESS) {
+            GFXSTREAM_ERROR(
+                "Failed to import ColorBuffer %u: vkGetAndroidHardwareBufferPropertiesANDROID "
+                "failed: %s.",
+                handle, string_VkResult(propsRes));
+            return false;
+        }
+        memorySize = ahbProps.allocationSize;
+        if ((ahbProps.memoryTypeBits & (1u << resolvedTypeIndex)) == 0) {
+            // Prefer DEVICE_LOCAL_BIT first so unified-memory property masks (which also include
+            // HOST_VISIBLE_BIT) do not match a non-device-local host-visible type.
+            auto compatibleIndex = findValidMemoryTypeIndex(
+                ahbProps.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (!compatibleIndex) {
+                compatibleIndex = findValidMemoryTypeIndex(ahbProps.memoryTypeBits, 0);
+            }
+            if (!compatibleIndex) {
+                GFXSTREAM_ERROR(
+                    "Failed to import ColorBuffer %u: no valid memory type in AHB "
+                    "memoryTypeBits 0x%x.",
+                    handle, ahbProps.memoryTypeBits);
+                return false;
+            }
+            resolvedTypeIndex = *compatibleIndex;
+        }
+    }
+#endif
+    if (memorySize == 0) {
+        GFXSTREAM_ERROR("Failed to import ColorBuffer %u: invalid size 0.", handle);
+        return false;
+    }
+    const VkMemoryPropertyFlags resolvedMemoryProperty =
+        mDeviceInfo.memProps.memoryTypes[resolvedTypeIndex].propertyFlags;
+    // Platform AHB ColorBuffers use VK_IMAGE_TILING_OPTIMAL in Vulkan. On
+    // unified-memory Android GPUs, DEVICE_LOCAL memory types also advertise
+    // HOST_VISIBLE_BIT; keep AHB ColorBuffers non-host-visible so they are not
+    // misclassified as linear-tiled.
+    const bool isHostVisible =
+        !isPlatformAhb && (resolvedMemoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     const VkMemoryPropertyFlags memoryProperty =
-        mDeviceInfo.memProps.memoryTypes[typeIndex].propertyFlags;
-    const bool isHostVisible = (memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+        isPlatformAhb ? (resolvedMemoryProperty & ~VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+                      : resolvedMemoryProperty;
 
     auto imageCi = generateColorBufferVkImageCreateInfoLocked(
         vkFormat, width, height,
@@ -5242,9 +5360,9 @@ bool VkEmulation::importColorBuffer(uint32_t handle,
     cbInfo.glExported = false;
     cbInfo.externalMemoryCompatible = true;
     cbInfo.initialized = true;
-    cbInfo.memory.size = importData->size;
-    cbInfo.memory.typeIndex = typeIndex;
-    cbInfo.memory.dedicatedAllocation = false;
+    cbInfo.memory.size = memorySize;
+    cbInfo.memory.typeIndex = resolvedTypeIndex;
+    cbInfo.memory.dedicatedAllocation = isPlatformAhb;
     cbInfo.memory.handleInfo = handleInfo;
     cbInfo.memoryProperty = memoryProperty;
     cbInfo.imageCreateInfoShallow = *imageCi;
@@ -5257,6 +5375,9 @@ bool VkEmulation::importColorBuffer(uint32_t handle,
     cbInfo.imageCreateInfoShallow.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     cbInfo.imageCreateInfoShallow.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     mColorBuffers[handle] = cbInfo;
+    // Keep mMutex held across notify_all() to prevent ~VkEmulation() from destroying mImportCv
+    // while notify_all() is executing.
+    mImportCv.notify_all();
 
     return true;
 #endif
