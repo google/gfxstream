@@ -509,6 +509,76 @@ TEST(VirtioGpuFrontendCapsTest, VulkanCapsetAdvertisesAsyncResetsByDefault) {
     EXPECT_EQ(capset.hasAsyncResets, 1u);
 }
 
+TEST(VirtioGpuResourceBlobOwnershipTest, UnifiedBlobDescriptorHandlesOwnedFdsAndNonOwningAhb) {
+    gfxstream::host::FeatureSet features;
+    features.ExternalBlob.setEnabled(true);
+    constexpr uint32_t kCtxId = 41u;
+
+    // Non-owning AHB handle passes through ExportBlob without closing and can be exported again.
+    constexpr ExternalHandleType kDummyAhb = 0x12345678LL;
+    ExternalObjectManager::get()->addBlobDescriptorInfo(
+        kCtxId, 1001u, kDummyAhb, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0, std::nullopt);
+    struct stream_renderer_create_blob ahbBlobArgs = {
+        .blob_mem = STREAM_BLOB_MEM_HOST3D,
+        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+        .blob_id = 1001u,
+        .size = 4096,
+    };
+    auto ahbResOpt =
+        VirtioGpuResource::Create(features, 4096, kCtxId, 2001u, nullptr, &ahbBlobArgs, nullptr);
+    ASSERT_TRUE(ahbResOpt.has_value());
+    struct stream_renderer_handle outAhb = {};
+    EXPECT_EQ(ahbResOpt->ExportBlob(&outAhb), 0);
+    EXPECT_EQ(outAhb.os_handle, kDummyAhb);
+    EXPECT_EQ(outAhb.handle_type, static_cast<uint32_t>(STREAM_HANDLE_TYPE_PLATFORM_AHB));
+
+#if !defined(_WIN32)
+    // Owned POSIX fd transfers ownership on first ExportBlob; second ExportBlob fails with -EINVAL.
+    int pipeFds[2] = {-1, -1};
+    ASSERT_EQ(pipe(pipeFds), 0);
+    close(pipeFds[1]);
+    ExternalObjectManager::get()->addBlobDescriptorInfo(
+        kCtxId, 1002u, ManagedDescriptor(pipeFds[0]), STREAM_HANDLE_TYPE_MEM_DMABUF, 0,
+        std::nullopt);
+    struct stream_renderer_create_blob fdBlobArgs = {
+        .blob_mem = STREAM_BLOB_MEM_HOST3D,
+        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+        .blob_id = 1002u,
+        .size = 4096,
+    };
+    auto fdResOpt =
+        VirtioGpuResource::Create(features, 4096, kCtxId, 2002u, nullptr, &fdBlobArgs, nullptr);
+    ASSERT_TRUE(fdResOpt.has_value());
+    struct stream_renderer_handle outFd = {};
+    EXPECT_EQ(fdResOpt->ExportBlob(&outFd), 0);
+    EXPECT_EQ(outFd.os_handle, pipeFds[0]);
+    EXPECT_EQ(outFd.handle_type, static_cast<uint32_t>(STREAM_HANDLE_TYPE_MEM_DMABUF));
+    EXPECT_EQ(fdResOpt->ExportBlob(&outFd), -EINVAL);
+    close(pipeFds[0]);
+
+    // Unexported owned POSIX fd is closed automatically when VirtioGpuResource is destroyed.
+    int leakFds[2] = {-1, -1};
+    ASSERT_EQ(pipe(leakFds), 0);
+    close(leakFds[1]);
+    {
+        ExternalObjectManager::get()->addBlobDescriptorInfo(
+            kCtxId, 1003u, ManagedDescriptor(leakFds[0]), STREAM_HANDLE_TYPE_MEM_SHM, 0,
+            std::nullopt);
+        struct stream_renderer_create_blob unexportedBlobArgs = {
+            .blob_mem = STREAM_BLOB_MEM_HOST3D,
+            .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+            .blob_id = 1003u,
+            .size = 4096,
+        };
+        auto unexportedResOpt = VirtioGpuResource::Create(features, 4096, kCtxId, 2003u, nullptr,
+                                                          &unexportedBlobArgs, nullptr);
+        ASSERT_TRUE(unexportedResOpt.has_value());
+    }
+    EXPECT_EQ(fcntl(leakFds[0], F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+#endif
+}
+
 }  // namespace
 }  // namespace host
 }  // namespace gfxstream

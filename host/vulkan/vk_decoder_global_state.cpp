@@ -9128,22 +9128,21 @@ class VkDecoderGlobalState::Impl {
         }
         std::optional<DescriptorType> removeBlobDescriptor(uint32_t virtioGpuContextId,
                                                            uint64_t blobId) override {
-#if defined(__ANDROID__)
-            (void)virtioGpuContextId;
-            (void)blobId;
-            return std::nullopt;
-#else
             auto descriptorInfoOpt =
                 ExternalObjectManager::get()->removeBlobDescriptorInfo(virtioGpuContextId, blobId);
             if (!descriptorInfoOpt) {
                 return std::nullopt;
             }
-            auto rawDescriptorOpt = (*descriptorInfoOpt).descriptorInfo.descriptor.release();
+            auto* managed =
+                std::get_if<ManagedDescriptor>(&descriptorInfoOpt->descriptorInfo.descriptor);
+            if (!managed) {
+                return std::nullopt;
+            }
+            auto rawDescriptorOpt = managed->release();
             if (!rawDescriptorOpt) {
                 return std::nullopt;
             }
             return *rawDescriptorOpt;
-#endif
         }
         std::optional<DescriptorType> createUdmabufHandle(
             gfxstream::base::SharedMemory& memory) override {
@@ -9821,7 +9820,8 @@ class VkDecoderGlobalState::Impl {
             // The memory itself is destroyed only when all processes unmap / release their
             // handles.
             ExternalObjectManager::get()->addBlobDescriptorInfo(
-                virtioGpuContextId, hostBlobId, info->sharedMemory->releaseHandle(),
+                virtioGpuContextId, hostBlobId,
+                ManagedDescriptor(info->sharedMemory->releaseHandle()),
                 STREAM_HANDLE_TYPE_MEM_SHM, info->caching, std::nullopt);
         } else if (getFeatures().ExternalBlob.enabled() || info->boundColorBuffer.has_value()) {
             // A ColorBuffer's memory must always be exported for scanout, regardless of
@@ -9864,13 +9864,8 @@ class VkDecoderGlobalState::Impl {
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
             auto& exportedMemory = *exportedMemoryOpt;
-#ifdef __ANDROID__
-            auto& descriptor = exportedMemory.handle;
-#else
-            auto& descriptor = exportedMemory.descriptor;
-#endif
             ExternalObjectManager::get()->addBlobDescriptorInfo(
-                virtioGpuContextId, hostBlobId, std::move(descriptor),
+                virtioGpuContextId, hostBlobId, std::move(exportedMemory.descriptor),
                 exportedMemory.streamHandleType, info->caching,
                 std::optional<VulkanInfo>(vulkanInfo));
         } else {
@@ -13747,7 +13742,15 @@ class VkDecoderGlobalState::Impl {
 #ifdef __ANDROID__
             case ExternalMemory::Mode::AndroidAHB: {
                 if (info && info->boundColorBuffer.has_value()) {
-                    return m_vkEmulation->dupColorBufferExtMemoryHandle(*info->boundColorBuffer);
+                    auto dupHandleOpt =
+                        m_vkEmulation->dupColorBufferExtMemoryHandle(*info->boundColorBuffer);
+                    if (!dupHandleOpt) {
+                        return std::nullopt;
+                    }
+                    return BlobDescriptorType{
+                        .descriptor = dupHandleOpt->toBlobDescriptorValue(),
+                        .streamHandleType = dupHandleOpt->streamHandleType,
+                    };
                 }
                 if (!vk->vkGetMemoryAndroidHardwareBufferANDROID) {
                     GFXSTREAM_ERROR("%s: External memory function not supported.", __func__);
@@ -13769,7 +13772,7 @@ class VkDecoderGlobalState::Impl {
                     return std::nullopt;
                 }
 
-                ret.handle = reinterpret_cast<ExternalHandleType>(exportHandle);
+                ret.descriptor = reinterpret_cast<ExternalHandleType>(exportHandle);
                 break;
             }
 #endif
