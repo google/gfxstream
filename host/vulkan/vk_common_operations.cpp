@@ -16,6 +16,9 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+
+#include <cerrno>
+#include <limits>
 #include <vulkan/vk_enum_string_helper.h>
 
 #include <glm/gtc/type_ptr.hpp>
@@ -202,7 +205,7 @@ float rotationToDegrees(gfxstream::GFXSTREAM_ROTATION rotation) {
 
 }  // namespace
 
-static std::optional<ExternalHandleInfo> dupExternalMemory(std::optional<ExternalHandleInfo> handleInfo) {
+std::optional<ExternalHandleInfo> dupExternalMemory(std::optional<ExternalHandleInfo> handleInfo) {
     if (!handleInfo) {
         GFXSTREAM_ERROR(
             "dupExternalMemory: No external memory handle info provided to duplicate the external "
@@ -222,15 +225,28 @@ static std::optional<ExternalHandleInfo> dupExternalMemory(std::optional<Externa
         .handle = reinterpret_cast<ExternalHandleType>(res),
         .streamHandleType = handleInfo->streamHandleType,
     };
-#elif defined(__ANDROID__)
-    // Android uses AHardwareBuffer* which is not required to dup
-    return ExternalHandleInfo{
-        .handle = handleInfo->handle,
-        .streamHandleType = handleInfo->streamHandleType,
-    };
 #else
+    if (handleInfo->streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB) {
+        // Android AHardwareBuffer* handles are non-owning pointers and do not need dup().
+        return ExternalHandleInfo{
+            .handle = handleInfo->handle,
+            .streamHandleType = handleInfo->streamHandleType,
+        };
+    }
+    if (handleInfo->handle < 0 || handleInfo->handle > std::numeric_limits<int>::max()) {
+        GFXSTREAM_ERROR("dupExternalMemory: invalid fd %" PRId64 " for streamHandleType 0x%x",
+                        static_cast<int64_t>(handleInfo->handle), handleInfo->streamHandleType);
+        return std::nullopt;
+    }
+    const ExternalHandleType duped = handleInfo->dupFd();
+    if (duped < 0) {
+        GFXSTREAM_ERROR("dupExternalMemory: dup(%" PRId64 ") failed for streamHandleType 0x%x: %s",
+                        static_cast<int64_t>(handleInfo->handle), handleInfo->streamHandleType,
+                        strerror(errno));
+        return std::nullopt;
+    }
     return ExternalHandleInfo{
-        .handle = handleInfo->dupFd(),
+        .handle = duped,
         .streamHandleType = handleInfo->streamHandleType,
     };
 #endif

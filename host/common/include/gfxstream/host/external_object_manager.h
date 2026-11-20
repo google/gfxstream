@@ -20,6 +20,7 @@
 #include <optional>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 
 #include "gfxstream/Compiler.h"
 #include "gfxstream/ManagedDescriptor.h"
@@ -65,6 +66,13 @@ namespace host {
 #define STREAM_HANDLE_TYPE_PLATFORM_AHB 0x03000000
 
 typedef int64_t ExternalHandleType;
+using BlobDescriptorValueType = std::variant<ManagedDescriptor, ExternalHandleType>;
+
+inline bool isPosixFdBlobStreamHandleType(uint32_t streamHandleType) {
+    return streamHandleType == STREAM_HANDLE_TYPE_MEM_OPAQUE_FD ||
+           streamHandleType == STREAM_HANDLE_TYPE_MEM_DMABUF ||
+           streamHandleType == STREAM_HANDLE_TYPE_MEM_SHM;
+}
 
 struct ExternalHandleInfo {
     ExternalHandleType handle;
@@ -78,12 +86,16 @@ struct ExternalHandleInfo {
     ManagedDescriptor toManagedDescriptor() const {
         return ManagedDescriptor(static_cast<DescriptorType>(handle));
     }
-// Android uses AHardwareBuffer* for external handle type, which is not a fd.
-#if !defined(__ANDROID__)
     int getFd() const { return static_cast<int>(handle); }
     ExternalHandleType dupFd() const { return static_cast<ExternalHandleType>(dup(getFd())); }
 #endif
-#endif
+
+    BlobDescriptorValueType toBlobDescriptorValue() const {
+        if (streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB) {
+            return handle;
+        }
+        return toManagedDescriptor();
+    }
 };
 
 // A struct describing the information about host memory associated
@@ -104,17 +116,11 @@ struct VulkanInfo {
     uint8_t driverUUID[16];
 };
 
-#if defined(__ANDROID__)
-typedef ExternalHandleInfo BlobDescriptorType;
-#else
-typedef GenericDescriptorInfo BlobDescriptorType;
-#endif
+struct BlobDescriptorType {
+    BlobDescriptorValueType descriptor;
+    uint32_t streamHandleType = 0;
+};
 
-#if defined(__ANDROID__)
-typedef ExternalHandleType BlobDescriptorValueType;
-#else
-typedef ManagedDescriptor BlobDescriptorValueType;
-#endif
 struct BlobDescriptorInfo {
     BlobDescriptorType descriptorInfo;
     uint32_t caching;

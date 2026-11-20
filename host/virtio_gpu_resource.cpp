@@ -170,25 +170,32 @@ std::optional<AhbDrmFormatInfo> GetAhbDrmFormatInfo(uint32_t ahbFormat) {
 }
 #endif
 
-// Fills `outHandle` from an exported descriptor, consolidating the platform
-// `#ifdef`s: on Android the descriptor is an opaque handle taken by value; on
-// other platforms it is a ManagedDescriptor whose ownership is released to the
-// VMM. Returns 0 on success, -EINVAL if the descriptor could not be obtained.
+// Fills `outHandle` from an exported descriptor: owned descriptors are
+// transferred out of ManagedDescriptor to the VMM, while non-owning platform
+// handles (such as Android AHardwareBuffer*) are passed by value. Returns 0 on
+// success, -EINVAL if the descriptor could not be obtained.
 int fillExportHandle(struct stream_renderer_handle* outHandle, BlobDescriptorType& descriptorInfo) {
-#ifdef __ANDROID__
-    auto rawDescriptor = descriptorInfo.handle;
-#else
-    auto rawDescriptorOpt = descriptorInfo.descriptor.release();
-    if (!rawDescriptorOpt) {
+    if (!outHandle) {
         return -EINVAL;
     }
-    auto rawDescriptor = *rawDescriptorOpt;
-#endif
+    if (auto* managed = std::get_if<ManagedDescriptor>(&descriptorInfo.descriptor)) {
+        auto rawDescriptorOpt = managed->release();
+        if (!rawDescriptorOpt) {
+            return -EINVAL;
+        }
+        auto rawDescriptor = *rawDescriptorOpt;
 #ifdef _WIN32
-    outHandle->os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(rawDescriptor));
+        outHandle->os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(rawDescriptor));
 #else
-    outHandle->os_handle = static_cast<int64_t>(rawDescriptor);
+        if (rawDescriptor < 0) {
+            return -EINVAL;
+        }
+        outHandle->os_handle = static_cast<int64_t>(rawDescriptor);
 #endif
+        outHandle->handle_type = descriptorInfo.streamHandleType;
+        return 0;
+    }
+    outHandle->os_handle = std::get<ExternalHandleType>(descriptorInfo.descriptor);
     outHandle->handle_type = descriptorInfo.streamHandleType;
     return 0;
 }
@@ -305,12 +312,18 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
     } else if (features.ExternalBlob.enabled() &&
                createBlobArgs->blob_mem == STREAM_BLOB_MEM_GUEST &&
                (createBlobArgs->blob_flags & STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE)) {
-#if defined(__ANDROID__)
-        ExternalObjectManager::get()->addBlobDescriptorInfo(
-            contextId, createBlobArgs->blob_id, handle->os_handle, handle->handle_type, 0,
-            std::nullopt);
-#elif defined(__linux__) || defined(__QNX__)
-        ManagedDescriptor managedHandle(handle->os_handle);
+#if defined(__linux__) || defined(__QNX__)
+        if (!handle || handle->os_handle < 0 ||
+            handle->os_handle > std::numeric_limits<int>::max()) {
+            GFXSTREAM_ERROR(
+                "Failed to create blob: invalid guest handle (context=%u, resource=%u, "
+                "blob=%" PRIu64 ", os_handle=%" PRId64 ", expected [0, %d]).",
+                contextId, resourceId, static_cast<uint64_t>(createBlobArgs->blob_id),
+                handle ? static_cast<int64_t>(handle->os_handle) : int64_t{-1},
+                std::numeric_limits<int>::max());
+            return std::nullopt;
+        }
+        ManagedDescriptor managedHandle(static_cast<DescriptorType>(handle->os_handle));
         ExternalObjectManager::get()->addBlobDescriptorInfo(
             contextId, createBlobArgs->blob_id, std::move(managedHandle), handle->handle_type, 0,
             std::nullopt);

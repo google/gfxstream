@@ -1591,6 +1591,49 @@ TEST(BoxedHandleTypeTagValidationTest, GenericOverloadedApiRoundTrip) {
     EXPECT_EQ(VK_NULL_HANDLE, try_unbox(boxedDevice));
 }
 
+#if !defined(_WIN32)
+TEST(VkCommonOperationsExternalMemoryTest, DupExternalMemoryHandlesAhbAndPosixFds) {
+    // Non-owning AHB handle passes through unchanged without calling dup().
+    constexpr ExternalHandleType kDummyAhbPtr = 0x12345678LL;
+    auto ahbDup = dupExternalMemory(ExternalHandleInfo{
+        .handle = kDummyAhbPtr,
+        .streamHandleType = STREAM_HANDLE_TYPE_PLATFORM_AHB,
+    });
+    ASSERT_TRUE(ahbDup.has_value());
+    EXPECT_EQ(ahbDup->handle, kDummyAhbPtr);
+    EXPECT_EQ(ahbDup->streamHandleType, static_cast<uint32_t>(STREAM_HANDLE_TYPE_PLATFORM_AHB));
+
+    // POSIX fd blob handle types duplicate the underlying fd.
+    for (uint32_t handleType : {
+             static_cast<uint32_t>(STREAM_HANDLE_TYPE_MEM_OPAQUE_FD),
+             static_cast<uint32_t>(STREAM_HANDLE_TYPE_MEM_DMABUF),
+             static_cast<uint32_t>(STREAM_HANDLE_TYPE_MEM_SHM),
+         }) {
+        int pipeFds[2] = {-1, -1};
+        ASSERT_EQ(pipe(pipeFds), 0);
+        close(pipeFds[1]);
+        gfxstream::base::ManagedDescriptor readFd(pipeFds[0]);
+        auto duped = dupExternalMemory(ExternalHandleInfo{
+            .handle = pipeFds[0],
+            .streamHandleType = handleType,
+        });
+        ASSERT_TRUE(duped.has_value());
+        gfxstream::base::ManagedDescriptor dupedFd(duped->getFd());
+        EXPECT_NE(duped->getFd(), pipeFds[0]);
+        EXPECT_GE(duped->getFd(), 0);
+        EXPECT_EQ(duped->streamHandleType, handleType);
+    }
+
+    // Negative fd and missing handleInfo are rejected.
+    EXPECT_FALSE(dupExternalMemory(ExternalHandleInfo{
+                                       .handle = -1,
+                                       .streamHandleType = STREAM_HANDLE_TYPE_MEM_SHM,
+                                   })
+                     .has_value());
+    EXPECT_FALSE(dupExternalMemory(std::nullopt).has_value());
+}
+#endif
+
 }  // namespace
 }  // namespace vk
 }  // namespace host

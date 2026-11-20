@@ -73,11 +73,7 @@ std::optional<BlobDescriptorInfo> BufferVk::exportBlob() {
     return BlobDescriptorInfo{
         .descriptorInfo =
             {
-#if defined(__ANDROID__)
-                .handle = dupHandleInfo->handle,
-#else
-                .descriptor = dupHandleInfo->toManagedDescriptor(),
-#endif
+                .descriptor = dupHandleInfo->toBlobDescriptorValue(),
                 .streamHandleType = dupHandleInfo->streamHandleType,
             },
         .caching = 0,

@@ -131,6 +131,8 @@ struct CachedAhbLayout {
 bool IsDeferredLayoutAhbSupported(const VkImageCreateInfo* imageCreateInfo);
 #endif
 
+std::optional<ExternalHandleInfo> dupExternalMemory(std::optional<ExternalHandleInfo> handleInfo);
+
 // Global state that holds a global Vulkan instance along with globally
 // exported memory allocations + images. This is in order to service things
 // like AndroidHardwareBuffer/FuchsiaImagePipeHandle. Each such allocation is

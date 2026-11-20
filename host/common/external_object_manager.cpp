@@ -58,11 +58,7 @@ void ExternalObjectManager::addBlobDescriptorInfo(uint32_t ctxId, uint64_t blobI
     struct BlobDescriptorInfo info = {
         .descriptorInfo =
             {
-#if defined(__ANDROID__)
-                .handle = descriptor,
-#else
                 .descriptor = std::move(descriptor),
-#endif
                 .streamHandleType = streamHandleType,
             },
         .caching = caching,
