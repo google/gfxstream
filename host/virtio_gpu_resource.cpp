@@ -14,6 +14,9 @@
 
 #include "virtio_gpu_resource.h"
 
+#if defined(__ANDROID__)
+#include <vndk/hardware_buffer.h>
+#endif
 #include <drm/drm_fourcc.h>
 
 #include <cinttypes>
@@ -136,6 +139,36 @@ VirtioGpuResourceType GetResourceType(const struct stream_renderer_import_data& 
     }
     return VirtioGpuResourceType::COLOR_BUFFER;
 }
+
+#if defined(__ANDROID__)
+struct AhbDrmFormatInfo {
+    uint32_t drmFourcc;
+    uint32_t bytesPerPixel;
+};
+
+std::optional<AhbDrmFormatInfo> GetAhbDrmFormatInfo(uint32_t ahbFormat) {
+    switch (ahbFormat) {
+        case AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_ABGR8888, 4};
+        case AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_XBGR8888, 4};
+        case AHARDWAREBUFFER_FORMAT_R8G8B8_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_BGR888, 3};
+        case AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_RGB565, 2};
+        case AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_ARGB8888, 4};
+        case AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT:
+            return AhbDrmFormatInfo{DRM_FORMAT_ABGR16161616F, 8};
+        case AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_ABGR2101010, 4};
+        case AHARDWAREBUFFER_FORMAT_R8_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_R8, 1};
+        default:
+            return std::nullopt;
+    }
+}
+#endif
 
 // Fills `outHandle` from an exported descriptor, consolidating the platform
 // `#ifdef`s: on Android the descriptor is an opaque handle taken by value; on
@@ -323,14 +356,54 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
         return std::nullopt;
     }
 
-    const auto resourceType = GetResourceType(*importData);
+    struct stream_renderer_import_data resolvedImportData = *importData;
+    const bool isPlatformAhb =
+#if defined(__ANDROID__)
+        (importHandle->handle_type == STREAM_HANDLE_TYPE_PLATFORM_AHB);
+#else
+        false;
+#endif
+#if defined(__ANDROID__)
+    if (isPlatformAhb && !(resolvedImportData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_INFO) &&
+        reinterpret_cast<void*>(static_cast<uintptr_t>(importHandle->os_handle)) != nullptr) {
+        auto* ahb = static_cast<AHardwareBuffer*>(
+            reinterpret_cast<void*>(static_cast<uintptr_t>(importHandle->os_handle)));
+        AHardwareBuffer_Desc ahbDesc = {};
+        AHardwareBuffer_describe(ahb, &ahbDesc);
+        auto fmtInfo = GetAhbDrmFormatInfo(ahbDesc.format);
+        if (!fmtInfo) {
+            GFXSTREAM_ERROR(
+                "Failed to import AHB resource %u: unsupported AHardwareBuffer format %u.",
+                resourceId, ahbDesc.format);
+            return std::nullopt;
+        }
+        const uint64_t strideBytes =
+            static_cast<uint64_t>(ahbDesc.stride) * static_cast<uint64_t>(fmtInfo->bytesPerPixel);
+        if (strideBytes > UINT32_MAX) {
+            GFXSTREAM_ERROR("Failed to import AHB resource %u: stride overflow (%" PRIu64 ").",
+                            resourceId, strideBytes);
+            return std::nullopt;
+        }
+        resolvedImportData.flags |= STREAM_RENDERER_IMPORT_FLAG_3D_INFO;
+        resolvedImportData.info_3d.width = ahbDesc.width;
+        resolvedImportData.info_3d.height = ahbDesc.height;
+        resolvedImportData.info_3d.drm_fourcc = fmtInfo->drmFourcc;
+        resolvedImportData.info_3d.strides[0] = static_cast<uint32_t>(strideBytes);
+    }
+#endif
+
+    // Platform AHB handles are always imported as ColorBuffers (importBuffer does not support
+    // AHB), including 1D R8 AHBs that GetResourceType would otherwise classify as BUFFER.
+    const auto resourceType = isPlatformAhb ? VirtioGpuResourceType::COLOR_BUFFER
+                                            : GetResourceType(resolvedImportData);
     if (resourceType == VirtioGpuResourceType::BUFFER) {
-        if (!FrameBuffer::getFB()->importBuffer(resourceId, importHandle, importData)) {
+        if (!FrameBuffer::getFB()->importBuffer(resourceId, importHandle, &resolvedImportData)) {
             GFXSTREAM_ERROR("Failed to import buffer %u into FrameBuffer.", resourceId);
             return std::nullopt;
         }
     } else if (resourceType == VirtioGpuResourceType::COLOR_BUFFER) {
-        if (!FrameBuffer::getFB()->importColorBuffer(resourceId, importHandle, importData)) {
+        if (!FrameBuffer::getFB()->importColorBuffer(resourceId, importHandle,
+                                                     &resolvedImportData)) {
             GFXSTREAM_ERROR("Failed to import color buffer %u into FrameBuffer.", resourceId);
             return std::nullopt;
         }

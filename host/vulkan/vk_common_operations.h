@@ -21,6 +21,8 @@
 #include <vulkan/vulkan.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -276,6 +278,17 @@ class VkEmulation {
     bool getColorBufferAllocationInfo(uint32_t colorBufferHandle, VkDeviceSize* outSize,
                                       uint32_t* outMemoryTypeIndex, bool* outMemoryIsDedicatedAlloc,
                                       void** outMappedPtr);
+    // Like getColorBufferAllocationInfo(), but if the ColorBuffer is not registered yet,
+    // blocks the calling thread for up to `timeout` until importColorBuffer() adds it.
+    // Returns false on timeout, or without waiting further once setShuttingDown() has run.
+    bool waitForImportedColorBufferAllocationInfo(uint32_t colorBufferHandle, VkDeviceSize* outSize,
+                                                  uint32_t* outMemoryTypeIndex,
+                                                  bool* outMemoryIsDedicatedAlloc,
+                                                  void** outMappedPtr,
+                                                  std::chrono::milliseconds timeout);
+    // Marks this VkEmulation as shutting down (one-way) and wakes every thread blocked in
+    // waitForImportedColorBufferAllocationInfo().
+    void setShuttingDown();
 
     std::unique_ptr<VkImageCreateInfo> generateColorBufferVkImageCreateInfo(VkFormat format,
                                                                             uint32_t width,
@@ -430,6 +443,12 @@ class VkEmulation {
     };
 
     std::optional<ExternalHandleInfo> dupColorBufferExtMemoryHandle(uint32_t colorBufferHandle);
+#if defined(__ANDROID__)
+    // Like dupColorBufferExtMemoryHandle(), but acquires an AHardwareBuffer reference while
+    // holding mMutex for STREAM_HANDLE_TYPE_PLATFORM_AHB handles. Callers must release the
+    // returned AHardwareBuffer reference once import completes.
+    std::optional<ExternalHandleInfo> acquireColorBufferExtMemoryHandle(uint32_t colorBufferHandle);
+#endif
     void* getColorBufferHostPointer(uint32_t colorBuffer);
 #ifdef __APPLE__
     MTLResource_id getColorBufferMetalMemoryHandle(uint32_t colorBufferHandle);
@@ -588,6 +607,8 @@ class VkEmulation {
         std::optional<VkPhysicalDeviceRobustness2FeaturesEXT> robustness2Features;
     };
 
+    std::optional<uint32_t> findValidMemoryTypeIndex(uint32_t requiredMemoryTypeBits,
+                                                     VkMemoryPropertyFlags memoryProperty = 0) const;
     uint32_t getValidMemoryTypeIndex(uint32_t requiredMemoryTypeBits,
                                      VkMemoryPropertyFlags memoryProperty = 0);
 
@@ -640,6 +661,8 @@ class VkEmulation {
     void setFeatures(const gfxstream::host::FeatureSet& features);
 
     std::mutex mMutex;
+    std::condition_variable mImportCv;
+    bool mShuttingDown GUARDED_BY(mMutex) = false;
 
     gfxstream::host::GlobalState* m_globalState = nullptr;
 

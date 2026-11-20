@@ -9085,7 +9085,11 @@ class VkDecoderGlobalState::Impl {
 
         std::optional<ExternalHandleInfo> dupColorBufferExtMemoryHandle(
             uint32_t colorBufferHandle) override {
+#if defined(__ANDROID__)
+            return mEmulation->acquireColorBufferExtMemoryHandle(colorBufferHandle);
+#else
             return mEmulation->dupColorBufferExtMemoryHandle(colorBufferHandle);
+#endif
         }
         void* getColorBufferHostPointer(uint32_t colorBufferHandle) override {
             return mEmulation->getColorBufferHostPointer(colorBufferHandle);
@@ -9202,9 +9206,23 @@ class VkDecoderGlobalState::Impl {
         if (const auto* importCbInfoPtr =
                 vk_find_struct<VkImportColorBufferGOOGLE>(pAllocateInfo)) {
             ImportedColorBufferAllocationInfo info;
-            if (m_vkEmulation->getColorBufferAllocationInfo(
-                    importCbInfoPtr->colorBuffer, &info.allocationSize, &info.hostMemoryTypeIndex,
-                    &info.dedicatedAllocation, &info.mappedPtr)) {
+            // In render server workers, the guest ASG shared-memory ring can deliver
+            // vkAllocateMemory ahead of the async controlq CTX_ATTACH_RESOURCE IPC that imports
+            // the shared ColorBuffer into this worker.
+            constexpr auto kAsyncColorBufferImportTimeout = std::chrono::milliseconds(100);
+            const bool shouldWait =
+                !allocInputs.isSnapshotLoading &&
+                m_vkEmulation->getFeatures().VulkanAsyncColorBufferImport.enabled();
+            const bool found =
+                shouldWait
+                    ? m_vkEmulation->waitForImportedColorBufferAllocationInfo(
+                          importCbInfoPtr->colorBuffer, &info.allocationSize,
+                          &info.hostMemoryTypeIndex, &info.dedicatedAllocation, &info.mappedPtr,
+                          kAsyncColorBufferImportTimeout)
+                    : m_vkEmulation->getColorBufferAllocationInfo(
+                          importCbInfoPtr->colorBuffer, &info.allocationSize,
+                          &info.hostMemoryTypeIndex, &info.dedicatedAllocation, &info.mappedPtr);
+            if (found) {
                 allocInputs.importedColorBufferInfo = info;
             }
         } else if (const auto* importBufInfoPtr =

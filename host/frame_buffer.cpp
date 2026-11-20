@@ -516,7 +516,12 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     void createTrivialContext(HandleType shared, HandleType* contextOut,
                               HandleType* surfOut) NO_THREAD_SAFETY_ANALYSIS;
 
-    void setShuttingDown() { m_shuttingDown = true; }
+    void setShuttingDown() {
+        m_shuttingDown = true;
+        if (m_emulationVk) {
+            m_emulationVk->setShuttingDown();
+        }
+    }
     bool isShuttingDown() const { return m_shuttingDown; }
     bool compose(uint32_t bufferSize, void* buffer, bool post = true);
     // When false is returned, the callback won't be called. The callback will
