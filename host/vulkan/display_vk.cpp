@@ -136,6 +136,10 @@ void DisplayVk::destroySwapchain() {
     drainQueues();
     m_freePostResources.clear();
     m_postResourceFutures.clear();
+    for (VkSemaphore semaphore : m_swapchainImageReleaseSemaphores) {
+        m_vk.vkDestroySemaphore(m_vkDevice, semaphore, nullptr);
+    }
+    m_swapchainImageReleaseSemaphores.clear();
     m_swapChainStateVk.reset();
     m_needToRecreateSwapChain = true;
 }
@@ -175,6 +179,18 @@ bool DisplayVk::recreateSwapchain() {
     if (m_swapChainStateVk == nullptr) return false;
     int numSwapChainImages = m_swapChainStateVk->getVkImages().size();
 
+    m_swapchainImageReleaseSemaphores.reserve(numSwapChainImages);
+    for (int i = 0; i < numSwapChainImages; ++i) {
+        const VkSemaphoreCreateInfo semaphoreCi = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        };
+        VkSemaphore releaseSemaphore = VK_NULL_HANDLE;
+        VK_CHECK(m_vk.vkCreateSemaphore(m_vkDevice, &semaphoreCi, nullptr, &releaseSemaphore));
+        m_debugUtilsHelper.addDebugLabel(releaseSemaphore,
+                                         "DisplayVk::swapchainReleaseSemaphore:%d", i);
+        m_swapchainImageReleaseSemaphores.push_back(releaseSemaphore);
+    }
+
     m_postResourceFutures.resize(numSwapChainImages, std::nullopt);
     for (int i = 0; i < numSwapChainImages + 1; ++i) {
         m_freePostResources.emplace_back(PostResource::create(m_vk, m_vkDevice, m_vkCommandPool));
@@ -184,8 +200,6 @@ bool DisplayVk::recreateSwapchain() {
                                          "DisplayVk::postResources:Fence%d", i);
         m_debugUtilsHelper.addDebugLabel(res->m_swapchainImageAcquireSemaphore,
                                          "DisplayVk::postResources:AcquireSemaphore%d", i);
-        m_debugUtilsHelper.addDebugLabel(res->m_swapchainImageReleaseFence,
-                                         "DisplayVk::postResources:ReleaseSemaphore%d", i);
         m_debugUtilsHelper.addDebugLabel(res->m_vkCommandBuffer, "DisplayVk::postResources:CB%d",
                                          i);
     }
@@ -403,10 +417,12 @@ DisplayVk::PostResult DisplayVk::postImpl(const Post& postCmd) {
         return PostResult{true, std::move(completedFuture)};
     }
 
+    const bool hasScreenBackground = m_compositorVk && m_compositorVk->hasScreenBackground();
     bool useBlit = false;
-    // We can only use blit if there is exactly one image, no rotation/color transform,
-    // and no custom display frame (full screen).
-    if (postCmd.layers.size() == 1) {
+    // We can only use blit if there is exactly one image, no screen background to draw behind it,
+    // no rotation/color transform, and no custom display frame (full screen). Decide this before
+    // borrowing source images so ImageBorrower transitions them to the matching layout.
+    if (postCmd.layers.size() == 1 && !hasScreenBackground) {
         const auto& layer = postCmd.layers[0];
         if (layer.rotationDegrees == 0 && !layer.colorTransform.has_value() &&
             hwc_rect_get_width(&layer.displayFrame) == 0 && !postCmd.colorTransform.has_value()) {
@@ -466,9 +482,13 @@ DisplayVk::PostResult DisplayVk::postImpl(const Post& postCmd) {
         m_vk.vkAcquireNextImageKHR(m_vkDevice, m_swapChainStateVk->getSwapChain(), UINT64_MAX,
                                    imageReadySem, VK_NULL_HANDLE, &imageIndex);
     if (shouldRecreateSwapchain(acquireRes)) {
+        // Keep postResource alive until destroySwapchain() drains queues because
+        // vkAcquireNextImageKHR(VK_SUBOPTIMAL_KHR) still signals imageReadySem.
+        m_freePostResources.emplace_back(std::move(postResource));
         return PostResult{false, std::shared_future<void>()};
     }
     if (acquireRes == VK_ERROR_SURFACE_LOST_KHR) {
+        m_freePostResources.emplace_back(std::move(postResource));
         GFXSTREAM_ERROR("Cannot post ColorBuffer: Swapchain surface is lost.");
         return PostResult{false, std::move(completedFuture)};
     }
@@ -524,18 +544,22 @@ DisplayVk::PostResult DisplayVk::postImpl(const Post& postCmd) {
     };
 
     // For multi-display, we process background/mask per-image in the loop below.
-    bool renderBackground = imResources && m_compositorVk->hasScreenBackground();
-    // Disable blit if:
-    // 1. We have multiple images (composition needed)
-    // 2. We have a background to render (blit overwrites it)
-    if (postCmd.layers.size() > 1 || renderBackground) {
-        useBlit = false;
-    }
+    const bool renderBackground = imResources && hasScreenBackground;
     // Explicitly clear swapchain if not using blit (ensures clean canvas for composition)
     // Only clear if we are NOT rendering the background skin (e.g. multi-display mode or no skin)
     // If we are rendering the skin, we rely on it to cover the frame (and avoid black corners in
     // gaps).
-    if (!useBlit && (!renderBackground || (postCmd.layers.size() > 1))) {
+    const bool clearSwapchainImage =
+        !useBlit && (!renderBackground || (postCmd.layers.size() > 1));
+    // Chain the swapchain image acquire semaphore wait stage with the first pipeline
+    // barrier touching the swapchain image so layout transitions synchronize properly
+    // with vkAcquireNextImageKHR (avoiding SYNC-HAZARD-WRITE-AFTER-READ).
+    const VkPipelineStageFlags acquireWaitStage =
+        (useBlit || clearSwapchainImage) ? VK_PIPELINE_STAGE_TRANSFER_BIT
+                                         : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkPipelineStageFlags curSrcStageMask = acquireWaitStage;
+
+    if (clearSwapchainImage) {
         VkImageMemoryBarrier barrier = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = curSrcAccessMask,
@@ -547,7 +571,7 @@ DisplayVk::PostResult DisplayVk::postImpl(const Post& postCmd) {
             .image = currentSwapchainImage,
             .subresourceRange = subresourceRange,
         };
-        m_vk.vkCmdPipelineBarrier(cmdBuff, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        m_vk.vkCmdPipelineBarrier(cmdBuff, curSrcStageMask,
                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                                   &barrier);
 
@@ -557,6 +581,7 @@ DisplayVk::PostResult DisplayVk::postImpl(const Post& postCmd) {
                                   &subresourceRange);
 
         currentSwapchainLayout = barrier.newLayout;
+        curSrcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
         curSrcAccessMask = barrier.dstAccessMask;
     }
 
@@ -575,10 +600,11 @@ DisplayVk::PostResult DisplayVk::postImpl(const Post& postCmd) {
             .image = currentSwapchainImage,
             .subresourceRange = subresourceRange,
         };
-        m_vk.vkCmdPipelineBarrier(cmdBuff, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        m_vk.vkCmdPipelineBarrier(cmdBuff, curSrcStageMask,
                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                                   &acquireSwapchainImageBarrier);
         currentSwapchainLayout = acquireSwapchainImageBarrier.newLayout;
+        curSrcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
         curSrcAccessMask = acquireSwapchainImageBarrier.dstAccessMask;
 
         const VkImageBlit region = {
@@ -632,7 +658,8 @@ DisplayVk::PostResult DisplayVk::postImpl(const Post& postCmd) {
             VkImageMemoryBarrier transitionSwapchainToAttachmentBarrier = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .srcAccessMask = curSrcAccessMask,
-                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                 .oldLayout = currentSwapchainLayout,
                 .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -640,11 +667,12 @@ DisplayVk::PostResult DisplayVk::postImpl(const Post& postCmd) {
                 .image = currentSwapchainImage,
                 .subresourceRange = subresourceRange,
             };
-            m_vk.vkCmdPipelineBarrier(cmdBuff, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            m_vk.vkCmdPipelineBarrier(cmdBuff, curSrcStageMask,
                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr,
                                       0, nullptr, 1, &transitionSwapchainToAttachmentBarrier);
             currentSwapchainLayout = transitionSwapchainToAttachmentBarrier.newLayout;
-            curSrcAccessMask = transitionSwapchainToAttachmentBarrier.dstAccessMask;
+            curSrcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            curSrcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         }
 
         // Compute logical width/height from the union of all image display frames
@@ -705,7 +733,8 @@ DisplayVk::PostResult DisplayVk::postImpl(const Post& postCmd) {
                 VkImageMemoryBarrier transitionToAttachment = {
                     .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                     .srcAccessMask = curSrcAccessMask,
-                    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                     .oldLayout = currentSwapchainLayout,
                     .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -713,11 +742,12 @@ DisplayVk::PostResult DisplayVk::postImpl(const Post& postCmd) {
                     .image = currentSwapchainImage,
                     .subresourceRange = subresourceRange,
                 };
-                m_vk.vkCmdPipelineBarrier(cmdBuff, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                m_vk.vkCmdPipelineBarrier(cmdBuff, curSrcStageMask,
                                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0,
                                           nullptr, 0, nullptr, 1, &transitionToAttachment);
                 currentSwapchainLayout = transitionToAttachment.newLayout;
-                curSrcAccessMask = transitionToAttachment.dstAccessMask;
+                curSrcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                curSrcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             }
 
             // Draw Background only if mask is allowed (single display mode)
@@ -757,7 +787,7 @@ DisplayVk::PostResult DisplayVk::postImpl(const Post& postCmd) {
     VkImageMemoryBarrier releaseSwapchainImageBarrier = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = curSrcAccessMask,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+        .dstAccessMask = 0,
         .oldLayout = currentSwapchainLayout,
         .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -766,24 +796,18 @@ DisplayVk::PostResult DisplayVk::postImpl(const Post& postCmd) {
         .subresourceRange = subresourceRange,
     };
 
-    VkPipelineStageFlags srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    VkPipelineStageFlags dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    if (currentSwapchainLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-        srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-    }
-
-    m_vk.vkCmdPipelineBarrier(cmdBuff, srcStageMask, dstStageMask, 0, 0, nullptr, 0, nullptr, 1,
-                              &releaseSwapchainImageBarrier);
+    m_vk.vkCmdPipelineBarrier(cmdBuff, curSrcStageMask, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                              nullptr, 0, nullptr, 1, &releaseSwapchainImageBarrier);
     currentSwapchainLayout = releaseSwapchainImageBarrier.newLayout;
+    curSrcStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
     curSrcAccessMask = releaseSwapchainImageBarrier.dstAccessMask;
 
     VK_CHECK(m_vk.vkEndCommandBuffer(cmdBuff));
 
     VkFence postCompleteFence = postResource->m_swapchainImageReleaseFence;
     VK_CHECK(m_vk.vkResetFences(m_vkDevice, 1, &postCompleteFence));
-    VkSemaphore postCompleteSemaphore = postResource->m_swapchainImageReleaseSemaphore;
-    VkPipelineStageFlags waitStages[] = {VK_PIPELINE_STAGE_TRANSFER_BIT};
+    VkSemaphore postCompleteSemaphore = m_swapchainImageReleaseSemaphores[imageIndex];
+    VkPipelineStageFlags waitStages[] = {acquireWaitStage};
     VkSubmitInfo submitInfo = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                                .waitSemaphoreCount = 1,
                                .pWaitSemaphores = &imageReadySem,
@@ -963,13 +987,11 @@ std::shared_ptr<DisplayVk::PostResource> DisplayVk::PostResource::create(
     VkFence fence;
     VK_CHECK(vk.vkCreateFence(vkDevice, &fenceCi, nullptr, &fence));
 
-    VkSemaphore semaphores[2];
-    for (uint32_t i = 0; i < std::size(semaphores); i++) {
-        VkSemaphoreCreateInfo semaphoreCi = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-        };
-        VK_CHECK(vk.vkCreateSemaphore(vkDevice, &semaphoreCi, nullptr, &semaphores[i]));
-    }
+    const VkSemaphoreCreateInfo semaphoreCi = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+    };
+    VkSemaphore acquireSemaphore = VK_NULL_HANDLE;
+    VK_CHECK(vk.vkCreateSemaphore(vkDevice, &semaphoreCi, nullptr, &acquireSemaphore));
     VkCommandBuffer commandBuffer;
     VkCommandBufferAllocateInfo commandBufferAllocInfo = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -980,25 +1002,22 @@ std::shared_ptr<DisplayVk::PostResource> DisplayVk::PostResource::create(
     VK_CHECK(vk.vkAllocateCommandBuffers(vkDevice, &commandBufferAllocInfo, &commandBuffer));
 
     return std::shared_ptr<PostResource>(new PostResource(
-        vk, vkDevice, vkCommandPool, fence, semaphores[0], semaphores[1], commandBuffer));
+        vk, vkDevice, vkCommandPool, fence, acquireSemaphore, commandBuffer));
 }
 
 DisplayVk::PostResource::~PostResource() {
     m_vk.vkFreeCommandBuffers(m_vkDevice, m_vkCommandPool, 1, &m_vkCommandBuffer);
     m_vk.vkDestroyFence(m_vkDevice, m_swapchainImageReleaseFence, nullptr);
     m_vk.vkDestroySemaphore(m_vkDevice, m_swapchainImageAcquireSemaphore, nullptr);
-    m_vk.vkDestroySemaphore(m_vkDevice, m_swapchainImageReleaseSemaphore, nullptr);
 }
 
 DisplayVk::PostResource::PostResource(const VulkanDispatch& vk, VkDevice vkDevice,
                                       VkCommandPool vkCommandPool,
                                       VkFence swapchainImageReleaseFence,
                                       VkSemaphore swapchainImageAcquireSemaphore,
-                                      VkSemaphore swapchainImageReleaseSemaphore,
                                       VkCommandBuffer vkCommandBuffer)
     : m_swapchainImageReleaseFence(swapchainImageReleaseFence),
       m_swapchainImageAcquireSemaphore(swapchainImageAcquireSemaphore),
-      m_swapchainImageReleaseSemaphore(swapchainImageReleaseSemaphore),
       m_vkCommandBuffer(vkCommandBuffer),
       m_vk(vk),
       m_vkDevice(vkDevice),

@@ -111,6 +111,29 @@ TEST_F(VkEmulationBufferTransferTest, AllowsInRangeTransfers) {
     mVkEmu->teardownVkBuffer(kBufferHandle);
 }
 
+TEST_F(VkEmulationBufferTransferTest, RoundTripsUnalignedBufferTransferSizes) {
+    // Sizes that are not multiples of typical nonCoherentAtomSize (64) must not trigger
+    // VUID-VkMappedMemoryRange-size-01390 during staging flush/invalidate.
+    constexpr uint64_t kBufferSize = 65536;
+    constexpr uint32_t kBufferHandle = 9;
+    ASSERT_TRUE(mVkEmu->setupVkBuffer(kBufferSize, kBufferHandle, /*vulkanOnly=*/true));
+
+    for (uint64_t transferSize : {1ULL, 17ULL, 63ULL, 53400ULL}) {
+        std::vector<uint8_t> src(kBufferSize, 0);
+        for (uint64_t i = 0; i < transferSize; ++i) {
+            src[i] = static_cast<uint8_t>((i * 31 + transferSize) & 0xff);
+        }
+        std::vector<uint8_t> dst(kBufferSize, 0);
+
+        EXPECT_TRUE(mVkEmu->updateBufferFromBytes(kBufferHandle, 0, transferSize, src.data()));
+        EXPECT_TRUE(mVkEmu->readBufferToBytes(kBufferHandle, 0, transferSize, dst.data()));
+        EXPECT_EQ(std::memcmp(src.data(), dst.data(), transferSize), 0)
+            << "Mismatch for transferSize=" << transferSize;
+    }
+
+    mVkEmu->teardownVkBuffer(kBufferHandle);
+}
+
 TEST_F(VkEmulationBufferTransferTest, TreatsZeroSizeTransfersAsNoOp) {
     constexpr uint64_t kBufferSize = 4096;
     constexpr uint32_t kBufferHandle = 8;
