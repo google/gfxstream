@@ -109,7 +109,6 @@ class DisplayVk : public Display {
        public:
         const VkFence m_swapchainImageReleaseFence;
         const VkSemaphore m_swapchainImageAcquireSemaphore;
-        const VkSemaphore m_swapchainImageReleaseSemaphore;
         const VkCommandBuffer m_vkCommandBuffer;
         static std::shared_ptr<PostResource> create(const VulkanDispatch&, VkDevice, VkCommandPool);
         ~PostResource();
@@ -118,7 +117,7 @@ class DisplayVk : public Display {
        private:
         PostResource(const VulkanDispatch&, VkDevice, VkCommandPool,
                      VkFence swapchainImageReleaseFence, VkSemaphore swapchainImageAcquireSemaphore,
-                     VkSemaphore swapchainImageReleaseSemaphore, VkCommandBuffer);
+                     VkCommandBuffer);
         const VulkanDispatch& m_vk;
         const VkDevice m_vkDevice;
         const VkCommandPool m_vkCommandPool;
@@ -127,6 +126,10 @@ class DisplayVk : public Display {
     std::deque<std::shared_ptr<PostResource>> m_freePostResources;
     std::vector<std::optional<std::shared_future<std::shared_ptr<PostResource>>>>
         m_postResourceFutures;
+    // Indexed by swapchain image index so a semaphore waited on by vkQueuePresentKHR
+    // is never reused for a different image index before that image is re-acquired
+    // (VUID-vkQueueSubmit-pSignalSemaphores-00067).
+    std::vector<VkSemaphore> m_swapchainImageReleaseSemaphores;
 
     class ImageBorrowResource {
        public:

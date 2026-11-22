@@ -347,7 +347,7 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
     }
 
     // Non-host coherent memory would require manual flush/invalidate
-    mIsHostCoherent = (memType.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    mIsHostCoherent = (memType.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
 
     VkMemoryAllocateInfo allocInfo = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -1783,8 +1783,8 @@ VkEmulation::~VkEmulation() {
     }
 #endif
 
-    mCompositorVk.reset();
     mDisplayVk.reset();
+    mCompositorVk.reset();
     mUdmabufCreator.reset();
 
     if (mDvk) {
@@ -4932,7 +4932,7 @@ bool VkEmulation::setupVkBuffer(uint64_t size, uint32_t bufferHandle, bool vulka
             VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, nullptr};
         VkMemoryRequirements2 reqs{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated_reqs};
 
-        VkBufferMemoryRequirementsInfo2 info{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+        VkBufferMemoryRequirementsInfo2 info{VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
                                              nullptr, res.buffer};
         vk->vkGetBufferMemoryRequirements2KHR(mDevice, &info, &reqs);
         useDedicated = dedicated_reqs.requiresDedicatedAllocation;
@@ -5278,6 +5278,33 @@ MTLResource_id VkEmulation::getBufferMetalMemoryHandle(uint32_t bufferHandle) {
 }
 #endif
 
+namespace {
+
+// Returns a VkMappedMemoryRange::size (for offset == 0) that satisfies
+// VUID-VkMappedMemoryRange-size-01390 / 01389: either a multiple of
+// nonCoherentAtomSize or VK_WHOLE_SIZE when aligned size reaches/exceeds the
+// memory allocation size.
+VkDeviceSize alignMappedMemoryRangeSize(VkDeviceSize size, VkDeviceSize allocationSize,
+                                        VkDeviceSize nonCoherentAtomSize) {
+    if (size >= allocationSize) {
+        return VK_WHOLE_SIZE;
+    }
+    if (nonCoherentAtomSize <= 1) {
+        return size;
+    }
+    const VkDeviceSize remainder = size % nonCoherentAtomSize;
+    if (remainder == 0) {
+        return size;
+    }
+    const VkDeviceSize padding = nonCoherentAtomSize - remainder;
+    if (padding >= allocationSize - size) {
+        return VK_WHOLE_SIZE;
+    }
+    return size + padding;
+}
+
+}  // namespace
+
 bool VkEmulation::readBufferToBytes(uint32_t bufferHandle, uint64_t offset, uint64_t size,
                                     void* outBytes) {
     auto vk = mDvk;
@@ -5362,12 +5389,15 @@ bool VkEmulation::readBufferToBytes(uint32_t bufferHandle, uint64_t offset, uint
     if (!stagingBufferInfo.mIsHostCoherent) {
         // Invalidate host cache lines to ensure the subsequent readback
         // will see the latest writes made by the GPU.
+        const VkDeviceSize rangeSize = alignMappedMemoryRangeSize(
+            size, stagingBufferInfo.mAllocationSize,
+            mDeviceInfo.physdevProps.limits.nonCoherentAtomSize);
         const VkMappedMemoryRange toInvalidate = {
             .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
             .pNext = nullptr,
             .memory = stagingBufferInfo.mMemory,
             .offset = 0,
-            .size = size,
+            .size = rangeSize,
         };
 
         VK_CHECK(vk->vkInvalidateMappedMemoryRanges(mDevice, 1, &toInvalidate));
@@ -5424,14 +5454,19 @@ bool VkEmulation::updateBufferFromBytes(uint32_t bufferHandle, uint64_t offset, 
     void* dstPtr = stagingBufferInfo.mMappedPtr;
     std::memcpy(dstPtr, srcPtrOffset, size);
 
-    const VkMappedMemoryRange toFlush = {
-        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-        .pNext = nullptr,
-        .memory = stagingBufferInfo.mMemory,
-        .offset = 0,
-        .size = size,
-    };
-    VK_CHECK(vk->vkFlushMappedMemoryRanges(mDevice, 1, &toFlush));
+    if (!stagingBufferInfo.mIsHostCoherent) {
+        const VkDeviceSize rangeSize = alignMappedMemoryRangeSize(
+            size, stagingBufferInfo.mAllocationSize,
+            mDeviceInfo.physdevProps.limits.nonCoherentAtomSize);
+        const VkMappedMemoryRange toFlush = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .pNext = nullptr,
+            .memory = stagingBufferInfo.mMemory,
+            .offset = 0,
+            .size = rangeSize,
+        };
+        VK_CHECK(vk->vkFlushMappedMemoryRanges(mDevice, 1, &toFlush));
+    }
 
     const VkCommandBufferBeginInfo beginInfo = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
