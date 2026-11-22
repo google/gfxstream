@@ -189,8 +189,9 @@ struct MemoryInfo {
     // and unmap the mapped memory; only the owner of the mapped memory
     // should call unmap.
     bool needUnmap = false;
+    bool isHostVisible = false;
     // When ptr is null, it means the VkDeviceMemory object
-    // was not allocated with the HOST_VISIBLE property.
+    // is not currently mapped on the host (either non-HOST_VISIBLE or lazily unmapped).
     void* ptr = nullptr;
     VkDeviceSize size;
     // GLDirectMem info
@@ -215,7 +216,6 @@ struct MemoryInfo {
     std::optional<HandleType> boundBuffer;
     // ColorBuffer, provided via vkAllocateMemory().
     std::optional<HandleType> boundColorBuffer;
-    std::unordered_map<VkBuffer, BoundMemoryRange> bufferMemoryRanges;
     std::unordered_map<VkImage, BoundMemoryRange> optimalImageMemoryRanges;
 };
 
@@ -296,6 +296,8 @@ struct DeviceInfo {
     std::shared_ptr<AsyncDeviceWaitState> asyncWaitState = std::make_shared<AsyncDeviceWaitState>();
     std::optional<uint32_t> virtioGpuContextId;
     uint32_t maxImageDimension2D = 0;  // Physical device limit cached for efficient validation
+    // Host-mapped allocations tracked for emulated-coherent cache maintenance.
+    std::unordered_set<VkDeviceMemory> emulatedCoherentMemories;
 
     bool needEmulatedDecompression(VkFormat format) {
         return (emulateTextureEtc2 && isEtc2(format)) ||

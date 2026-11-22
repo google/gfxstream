@@ -330,6 +330,11 @@ DescriptorUpdateTemplateInfo calcLinearizedDescriptorUpdateTemplateInfo(
     return res;
 }
 
+enum class CoherentEmulationSyncDirection {
+    kFlushToDevice,
+    kInvalidateToHost,
+};
+
 class VkDecoderGlobalState::Impl {
    public:
     Impl(VkEmulation* emulation)
@@ -4003,14 +4008,6 @@ class VkDecoderGlobalState::Impl {
         return result;
     }
 
-    void unbindFromBufferLocked(MemoryInfo* memoryInfo, VkBuffer buffer) {
-        memoryInfo->bufferMemoryRanges.erase(buffer);
-    }
-
-    void bindToBufferLocked(MemoryInfo* memoryInfo, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size) {
-        memoryInfo->bufferMemoryRanges[buffer] = {offset, size};
-    }
-
     void destroyBufferWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
                                         VkBuffer buffer, BufferInfo& bufferInfo) {
         deviceDispatch->vkDestroyBuffer(device, buffer, nullptr);
@@ -4023,11 +4020,6 @@ class VkDecoderGlobalState::Impl {
         auto& bufferInfo = bufferInfoIt->second;
 
         destroyBufferWithExclusiveInfo(device, deviceDispatch, buffer, bufferInfo);
-        auto* memoryInfo = gfxstream::base::find(mMemoryInfo, bufferInfo.memory);
-        if (memoryInfo && m_vkEmulation->getFeatures().VulkanDisableCoherentMemoryAndEmulate.enabled()) {
-            unbindFromBufferLocked(memoryInfo, buffer);
-        }
-
         mBufferInfo.erase(buffer);
     }
 
@@ -4054,9 +4046,6 @@ class VkDecoderGlobalState::Impl {
         if (!memoryInfo) {
             GFXSTREAM_WARNING("Failed to find VkDeviceMemory:%p", memory);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
-        }
-        if (m_vkEmulation->getFeatures().VulkanDisableCoherentMemoryAndEmulate.enabled()) {
-            bindToBufferLocked(memoryInfo, buffer, memoryOffset, bufferInfo->size);
         }
         if (memoryInfo->boundBuffer) {
             auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
@@ -5373,7 +5362,12 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
-        return vk->vkGetFenceStatus(device, fence);
+        VkResult res = vk->vkGetFenceStatus(device, fence);
+        if (res == VK_SUCCESS) {
+            syncEmulatedCoherentMemory(device, vk,
+                                       CoherentEmulationSyncDirection::kInvalidateToHost);
+        }
+        return res;
     }
 
     VkResult on_vkWaitForFences(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle,
@@ -5880,9 +5874,14 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        return waitWithProcessDeathCheck(timeout, [&](uint64_t stepTimeoutNs) {
+        VkResult res = waitWithProcessDeathCheck(timeout, [&](uint64_t stepTimeoutNs) {
             return deviceDispatch->vkWaitSemaphores(device, pWaitInfo, stepTimeoutNs);
         });
+        if (res == VK_SUCCESS && device != VK_NULL_HANDLE) {
+            syncEmulatedCoherentMemory(device, deviceDispatch,
+                                       CoherentEmulationSyncDirection::kInvalidateToHost);
+        }
+        return res;
     }
 
     VkResult onSemaphoreSignalledOnSharedQueue(VulkanDispatch* deviceDispatch,
@@ -6043,7 +6042,7 @@ class VkDecoderGlobalState::Impl {
             return res;
         }
 
-        if (m_vkEmulation->getFeatures().VulkanVirtualQueue.enabled()) {
+        if (getFeatures().VulkanVirtualQueue.enabled()) {
             res = onSemaphoreSignalledOnSharedQueue(deviceDispatch, pSignalInfo->semaphore,
                                                     pSignalInfo->value);
             if (res != VK_SUCCESS) {
@@ -9277,6 +9276,7 @@ class VkDecoderGlobalState::Impl {
         memoryInfo.size = plan.allocationSize;
         memoryInfo.device = device;
         memoryInfo.memoryIndex = plan.hostMemoryInfo.index;
+        memoryInfo.isHostVisible = plan.isHostVisible();
         memoryInfo.boundColorBuffer = plan.boundColorBuffer;
         memoryInfo.boundBuffer = plan.boundBuffer;
         memoryInfo.blobId = plan.blobId.value_or(0);
@@ -9311,6 +9311,12 @@ class VkDecoderGlobalState::Impl {
             memoryInfo.ptr = plan.preMappedHostPtr;
         }
 
+        if (getFeatures().VulkanDisableCoherentMemoryAndEmulate.enabled() &&
+            memoryInfo.isHostVisible && !memoryInfo.boundColorBuffer.has_value() &&
+            memoryInfo.ptr) {
+            trackEmulatedCoherentMemoryLocked(device, *pMemory);
+        }
+
         memoryInfo.boxed = new_boxed_non_dispatchable_VkDeviceMemory(*pMemory);
         *pMemory = memoryInfo.boxed.value();
 
@@ -9341,11 +9347,40 @@ class VkDecoderGlobalState::Impl {
         deviceDispatch->vkFreeMemory(device, memory, nullptr);
     }
 
+    bool ensureHostMappedForSyncLocked(VulkanDispatch* vk, VkDevice device, VkDeviceMemory memory,
+                                       MemoryInfo* info) REQUIRES(mMutex) {
+        if (!info) return false;
+        if (info->ptr) return true;
+        if (!info->isHostVisible || !vk || !vk->vkMapMemory || info->size == 0) {
+            return false;
+        }
+        VkResult mapRes = vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr);
+        if (mapRes != VK_SUCCESS || !info->ptr) {
+            GFXSTREAM_WARNING("Failed to map VkDeviceMemory:%p for coherent sync: %s", memory,
+                              string_VkResult(mapRes));
+            info->ptr = nullptr;
+            return false;
+        }
+        info->needUnmap = true;
+        return true;
+    }
+
+    void trackEmulatedCoherentMemoryLocked(VkDevice device, VkDeviceMemory memory)
+        REQUIRES(mMutex) {
+        if (auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device)) {
+            deviceInfo->emulatedCoherentMemories.insert(memory);
+        }
+    }
+
     void freeMemoryLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkDeviceMemory memory)
         REQUIRES(mMutex) {
         auto memoryInfoIt = mMemoryInfo.find(memory);
         if (memoryInfoIt == mMemoryInfo.end()) return;
         auto& memoryInfo = memoryInfoIt->second;
+
+        if (auto* deviceInfo = gfxstream::base::find(mDeviceInfo, memoryInfo.device)) {
+            deviceInfo->emulatedCoherentMemories.erase(memory);
+        }
 
         destroyMemoryWithExclusiveInfo(device, deviceDispatch, memory, memoryInfo);
 
@@ -9759,7 +9794,7 @@ class VkDecoderGlobalState::Impl {
         const uint32_t virtioGpuContextId = *virtioGpuContextIdOpt;
 
         auto* info = gfxstream::base::find(mMemoryInfo, memory);
-        if (!info) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (!info || info->device != device) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
         auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
         if (!deviceInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -9770,8 +9805,17 @@ class VkDecoderGlobalState::Impl {
             hostBlobId = info->blobId;
         }
 
-        if ((m_vkEmulation->getFeatures().SystemBlob.enabled() ||
-             m_vkEmulation->getFeatures().VulkanAllocateHostVisibleAsUdmabuf.enabled()) &&
+        const bool trackForCoherentSync =
+            getFeatures().VulkanDisableCoherentMemoryAndEmulate.enabled() &&
+            info->isHostVisible && !info->boundColorBuffer.has_value();
+        if (trackForCoherentSync && !info->ptr) {
+            if (!ensureHostMappedForSyncLocked(vk, device, memory, info)) {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+        }
+
+        if ((getFeatures().SystemBlob.enabled() ||
+             getFeatures().VulkanAllocateHostVisibleAsUdmabuf.enabled()) &&
             info->sharedMemory.has_value()) {
             // We transfer ownership of the shared memory handle to the descriptor info.
             // The memory itself is destroyed only when all processes unmap / release their
@@ -9779,12 +9823,12 @@ class VkDecoderGlobalState::Impl {
             ExternalObjectManager::get()->addBlobDescriptorInfo(
                 virtioGpuContextId, hostBlobId, info->sharedMemory->releaseHandle(),
                 STREAM_HANDLE_TYPE_MEM_SHM, info->caching, std::nullopt);
-        } else if (m_vkEmulation->getFeatures().ExternalBlob.enabled() ||
-                   info->boundColorBuffer.has_value()) {
+        } else if (getFeatures().ExternalBlob.enabled() || info->boundColorBuffer.has_value()) {
             // A ColorBuffer's memory must always be exported for scanout, regardless of
             // ExternalBlob (which only governs the map_blob transport for non-scanout memory).
 #ifdef __APPLE__
-            if (m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::Metal) {
+            if (m_vkEmulation &&
+                m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::Metal) {
                 GFXSTREAM_FATAL("ExternalBlob feature is not supported with external memory metal");
             }
 #endif
@@ -9793,13 +9837,17 @@ class VkDecoderGlobalState::Impl {
                 .memoryIndex = info->memoryIndex,
             };
 
-            auto deviceUuidOpt = m_vkEmulation->getDeviceUuid();
-            if (deviceUuidOpt) {
-                memcpy(vulkanInfo.deviceUUID, deviceUuidOpt->data(), sizeof(vulkanInfo.deviceUUID));
-            }
-            auto driverUuidOpt = m_vkEmulation->getDriverUuid();
-            if (driverUuidOpt) {
-                memcpy(vulkanInfo.driverUUID, driverUuidOpt->data(), sizeof(vulkanInfo.driverUUID));
+            if (m_vkEmulation) {
+                auto deviceUuidOpt = m_vkEmulation->getDeviceUuid();
+                if (deviceUuidOpt) {
+                    memcpy(vulkanInfo.deviceUUID, deviceUuidOpt->data(),
+                           sizeof(vulkanInfo.deviceUUID));
+                }
+                auto driverUuidOpt = m_vkEmulation->getDriverUuid();
+                if (driverUuidOpt) {
+                    memcpy(vulkanInfo.driverUUID, driverUuidOpt->data(),
+                           sizeof(vulkanInfo.driverUUID));
+                }
             }
 
             if (snapshotsEnabled() && !info->needUnmap) {
@@ -9825,16 +9873,16 @@ class VkDecoderGlobalState::Impl {
                 virtioGpuContextId, hostBlobId, std::move(descriptor),
                 exportedMemory.streamHandleType, info->caching,
                 std::optional<VulkanInfo>(vulkanInfo));
-        } else if (!info->needUnmap) {
-            VkResult mapResult = vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr);
-            if (mapResult != VK_SUCCESS) {
-                return VK_ERROR_OUT_OF_HOST_MEMORY;
+        } else {
+            if (!info->needUnmap) {
+                VkResult mapResult = vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr);
+                if (mapResult != VK_SUCCESS) {
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+
+                info->needUnmap = true;
             }
 
-            info->needUnmap = true;
-        }
-
-        if (info->needUnmap) {
             constexpr uint64_t kPageSizeforBlob = 4096;
             constexpr uint64_t kPageMaskForBlob = ~(0xfff);
             uint64_t hva = (uint64_t)(uintptr_t)(info->ptr);
@@ -9855,6 +9903,11 @@ class VkDecoderGlobalState::Impl {
             ExternalObjectManager::get()->addMapping(virtioGpuContextId, hostBlobId,
                                                      (void*)(uintptr_t)alignedHva, info->caching);
             info->virtioGpuMapped = true;
+            info->hostmemId = hostBlobId;
+        }
+
+        if (trackForCoherentSync && info->ptr) {
+            trackEmulatedCoherentMemoryLocked(device, memory);
         }
 
         return VK_SUCCESS;
@@ -10130,7 +10183,7 @@ class VkDecoderGlobalState::Impl {
 
         // Update status for signal semaphores when virtual queue is enabled
         // to be able to handle wait-before-signal conditions
-        if (m_vkEmulation->getFeatures().VulkanVirtualQueue.enabled()) {
+        if (getFeatures().VulkanVirtualQueue.enabled()) {
             for (uint32_t submitIndex = 0; submitIndex < submitCount; submitIndex++) {
                 const auto& submit = pSubmits[submitIndex];
                 for (uint32_t semaphoreIndex = 0; semaphoreIndex < getSignalSemaphoreCount(submit);
@@ -10165,7 +10218,7 @@ class VkDecoderGlobalState::Impl {
 
         // Update status for signal semaphores when virtual queue is enabled
         // to be able to handle wait-before-signal conditions
-        if (m_vkEmulation->getFeatures().VulkanVirtualQueue.enabled()) {
+        if (getFeatures().VulkanVirtualQueue.enabled()) {
             for (uint32_t i = 0; i < submitCount; i++) {
                 const auto& s = pSubmits[i];
                 for (uint32_t j = 0; j < s.signalSemaphoreInfoCount; j++) {
@@ -10258,7 +10311,7 @@ class VkDecoderGlobalState::Impl {
         {
             std::lock_guard<std::mutex> lock(mMutex);
 
-            if (!m_vkEmulation->getFeatures().GuestVulkanOnly.enabled()) {
+            if (!getFeatures().GuestVulkanOnly.enabled()) {
                 for (uint32_t i = 0; i < submitCount; i++) {
                     for (int j = 0; j < getCommandBufferCount(pSubmits[i]); j++) {
                         VkCommandBuffer cmdBuffer = getCommandBuffer(pSubmits[i], j);
@@ -10332,40 +10385,13 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
-        for (HandleType cb : acquiredColorBuffers) {
-            m_vkEmulation->getGlobalState()->invalidateColorBuffer(cb);
-        }
-
-        if (m_vkEmulation->getFeatures().VulkanDisableCoherentMemoryAndEmulate.enabled()) {
-            std::lock_guard<std::mutex> lock(mMutex);
-            std::vector<VkMappedMemoryRange> memoryRangesToFlush;
-            for (auto& it: mMemoryInfo) {
-                auto pMemory = it.first;
-                auto& mappedData = it.second;
-                if (mappedData.device != device) {
-                    continue;
-                }
-                if (mappedData.bufferMemoryRanges.empty()) {
-                    continue;
-                }
-                // TODO(b/424729656): this logic should run only for emulated memory
-                for (const auto& pair : mappedData.bufferMemoryRanges) {
-                    memoryRangesToFlush.push_back({
-                        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-                        .pNext = nullptr,
-                        .memory = pMemory,
-                        .offset = pair.second.offset,
-                        .size = pair.second.size,
-                    });
-                }
-            }
-
-            if (!memoryRangesToFlush.empty()) {
-                // TODO(b/424729656): Invalidate might be necessary around a fence.
-                vk->vkFlushMappedMemoryRanges(device, static_cast<uint32_t>(memoryRangesToFlush.size()),
-                                              memoryRangesToFlush.data());
+        if (m_vkEmulation) {
+            for (HandleType cb : acquiredColorBuffers) {
+                m_vkEmulation->getGlobalState()->invalidateColorBuffer(cb);
             }
         }
+
+        syncEmulatedCoherentMemory(device, vk, CoherentEmulationSyncDirection::kFlushToDevice);
 
         VkFence usedFence = fence;
         DeviceOpBuilder builder(*deviceOpTracker);
@@ -10588,11 +10614,13 @@ class VkDecoderGlobalState::Impl {
         if (!queue) return VK_SUCCESS;
 
         std::shared_ptr<std::mutex> queueMutex;
+        VkDevice device = VK_NULL_HANDLE;
         {
             std::lock_guard<std::mutex> lock(mMutex);
             auto* queueInfo = gfxstream::base::find(mQueueInfo, queue);
             if (!queueInfo) return VK_SUCCESS;
             queueMutex = queueInfo->queueMutex;
+            device = queueInfo->device;
         }
 
         // TODO(b/379862480): register and track gpu workload to wait only for the
@@ -10600,8 +10628,16 @@ class VkDecoderGlobalState::Impl {
         // other fences/work. It should not hold the queue lock/ql while waiting to allow
         // submissions and other operations on the virtualized queue
 
-        std::lock_guard<std::mutex> queueLock(*queueMutex);
-        return vk->vkQueueWaitIdle(queue);
+        VkResult res;
+        {
+            std::lock_guard<std::mutex> queueLock(*queueMutex);
+            res = vk->vkQueueWaitIdle(queue);
+        }
+        if (res == VK_SUCCESS && device != VK_NULL_HANDLE) {
+            syncEmulatedCoherentMemory(device, vk,
+                                       CoherentEmulationSyncDirection::kInvalidateToHost);
+        }
+        return res;
     }
 
     VkResult on_vkResetCommandBuffer(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
@@ -12499,6 +12535,141 @@ class VkDecoderGlobalState::Impl {
         GFXSTREAM_FATAL("Encountered device lost.");
     }
 
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+    static uintptr_t getCpuCacheLineSize() {
+        uint64_t ctr = 0;
+        __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
+        return static_cast<uintptr_t>(4u) << ((ctr >> 16) & 0xfu);
+    }
+#endif
+
+    static void RawCpuFlush(void* ptr, VkDeviceSize size) {
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+        if (!ptr || size == 0) {
+            return;
+        }
+        const uintptr_t lineSize = getCpuCacheLineSize();
+        if (lineSize == 0) {
+            return;
+        }
+        const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~(lineSize - 1);
+        const uintptr_t rawEnd = reinterpret_cast<uintptr_t>(ptr) + static_cast<uintptr_t>(size);
+        const uintptr_t end = (rawEnd < start) ? std::numeric_limits<uintptr_t>::max() : rawEnd;
+        for (uintptr_t addr = start; addr < end; addr += lineSize) {
+            __asm__ __volatile__("dc cvac, %0" : : "r"(addr) : "memory");
+            if (addr > std::numeric_limits<uintptr_t>::max() - lineSize) {
+                break;
+            }
+        }
+        __asm__ __volatile__("dsb sy" : : : "memory");
+#else
+        (void)ptr;
+        (void)size;
+#endif
+    }
+
+    static void RawCpuInvalidate(void* ptr, VkDeviceSize size) {
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+        if (!ptr || size == 0) {
+            return;
+        }
+        const uintptr_t lineSize = getCpuCacheLineSize();
+        if (lineSize == 0) {
+            return;
+        }
+        const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~(lineSize - 1);
+        const uintptr_t rawEnd = reinterpret_cast<uintptr_t>(ptr) + static_cast<uintptr_t>(size);
+        const uintptr_t end = (rawEnd < start) ? std::numeric_limits<uintptr_t>::max() : rawEnd;
+        for (uintptr_t addr = start; addr < end; addr += lineSize) {
+            __asm__ __volatile__("dc civac, %0" : : "r"(addr) : "memory");
+            if (addr > std::numeric_limits<uintptr_t>::max() - lineSize) {
+                break;
+            }
+        }
+        __asm__ __volatile__("dsb sy" : : : "memory");
+#else
+        (void)ptr;
+        (void)size;
+#endif
+    }
+
+    bool useRawCpuCacheOps() const {
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+        return m_vkEmulation && m_vkEmulation->isArm();
+#else
+        return false;
+#endif
+    }
+
+    void syncEmulatedCoherentMemory(VkDevice unboxed_device, VulkanDispatch* vk,
+                                    CoherentEmulationSyncDirection direction) {
+        if (!getFeatures().VulkanDisableCoherentMemoryAndEmulate.enabled()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto* deviceInfo = gfxstream::base::find(mDeviceInfo, unboxed_device);
+        if (!deviceInfo || deviceInfo->emulatedCoherentMemories.empty()) {
+            return;
+        }
+
+        if (useRawCpuCacheOps()) {
+            for (VkDeviceMemory memory : deviceInfo->emulatedCoherentMemories) {
+                const auto* mappedData = gfxstream::base::find(mMemoryInfo, memory);
+                if (!mappedData || mappedData->device != unboxed_device || !mappedData->ptr) {
+                    continue;
+                }
+                if (direction == CoherentEmulationSyncDirection::kFlushToDevice) {
+                    RawCpuFlush(mappedData->ptr, mappedData->size);
+                } else {
+                    RawCpuInvalidate(mappedData->ptr, mappedData->size);
+                }
+            }
+            return;
+        }
+
+        std::vector<VkMappedMemoryRange> driverRanges;
+        driverRanges.reserve(deviceInfo->emulatedCoherentMemories.size());
+        for (VkDeviceMemory memory : deviceInfo->emulatedCoherentMemories) {
+            const auto* mappedData = gfxstream::base::find(mMemoryInfo, memory);
+            if (!mappedData || mappedData->device != unboxed_device || !mappedData->needUnmap ||
+                !mappedData->ptr) {
+                continue;
+            }
+            driverRanges.push_back({
+                .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                .pNext = nullptr,
+                .memory = memory,
+                .offset = 0,
+                .size = VK_WHOLE_SIZE,
+            });
+        }
+
+        if (driverRanges.empty() || !vk) {
+            return;
+        }
+        if (direction == CoherentEmulationSyncDirection::kFlushToDevice) {
+            if (vk->vkFlushMappedMemoryRanges) {
+                vk->vkFlushMappedMemoryRanges(unboxed_device,
+                                              static_cast<uint32_t>(driverRanges.size()),
+                                              driverRanges.data());
+            }
+        } else {
+            // Flush pending host CPU writes before invalidating so a driver that implements
+            // vkInvalidateMappedMemoryRanges via non-cleaning invalidate cannot discard dirty
+            // lines belonging to unsubmitted writes on other tracked allocations.
+            if (vk->vkFlushMappedMemoryRanges) {
+                vk->vkFlushMappedMemoryRanges(unboxed_device,
+                                              static_cast<uint32_t>(driverRanges.size()),
+                                              driverRanges.data());
+            }
+            if (vk->vkInvalidateMappedMemoryRanges) {
+                vk->vkInvalidateMappedMemoryRanges(unboxed_device,
+                                                   static_cast<uint32_t>(driverRanges.size()),
+                                                   driverRanges.data());
+            }
+        }
+    }
+
     VkResult waitForFences(VkDevice unboxed_device, VulkanDispatch* vk, uint32_t fenceCount,
                            const VkFence* pFences, VkBool32 waitAll, uint64_t timeout,
                            bool checkWaitState, ScopedAsyncDeviceOp asyncOp = {}) {
@@ -12569,13 +12740,18 @@ class VkDecoderGlobalState::Impl {
             (timeout == UINT64_MAX) ? UINT64_MAX : ((timeout > timePassed) ? timeout - timePassed : 0);
         const uint64_t stepSliceNs =
             checkWaitState ? (100ULL * 1000ULL * 1000ULL) : (1ULL * 1000ULL * 1000ULL * 1000ULL);
-        return waitWithProcessDeathCheck(
+        VkResult res = waitWithProcessDeathCheck(
             timeoutLeft,
             [&](uint64_t stepTimeoutNs) {
                 return vk->vkWaitForFences(unboxed_device, fenceCount, pFences, waitAll,
                                            stepTimeoutNs);
             },
             [&]() { return asyncOp.isClosing(); }, stepSliceNs);
+        if (res == VK_SUCCESS) {
+            syncEmulatedCoherentMemory(unboxed_device, vk,
+                                       CoherentEmulationSyncDirection::kInvalidateToHost);
+        }
+        return res;
     }
 
     // Called with mMutex held whenever an exportable host fence is bound to a boxed handle.
