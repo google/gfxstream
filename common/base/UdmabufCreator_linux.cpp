@@ -13,10 +13,12 @@
 // limitations under the License.
 
 #include <fcntl.h>
+#include <linux/dma-buf.h>
 #include <linux/udmabuf.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 
@@ -60,6 +62,24 @@ std::optional<DescriptorType> UdmabufCreator::handleFromSharedMemory(SharedMemor
     DescriptorType udmabuf = ioctl(*mOsHandleCreator.get(), UDMABUF_CREATE, &create);
     if (udmabuf < 0) {
         return std::nullopt;
+    }
+
+    // UDMABUF_CREATE faults in zero-initialized memfd pages via the CPU, which
+    // can leave dirty zero cache lines in CPU caches on non-IO-coherent hosts.
+    // Clean those lines to DRAM before device use so later CPU cache evictions
+    // cannot overwrite GPU/DMA writes with stale zero cache lines.
+    auto syncDmaBuf = [udmabuf](uint64_t flags) {
+        struct dma_buf_sync sync = {
+            .flags = flags,
+        };
+        int ret = 0;
+        do {
+            ret = ioctl(udmabuf, DMA_BUF_IOCTL_SYNC, &sync);
+        } while (ret < 0 && errno == EINTR);
+        return ret;
+    };
+    if (syncDmaBuf(DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) == 0) {
+        syncDmaBuf(DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     }
 
     std::optional<DescriptorType> descriptorOpt = std::make_optional(udmabuf);
