@@ -3437,6 +3437,252 @@ TEST_F(FrameBufferTest, PostPixelFoldOuterDisplay6AndIgnoresVirtualDisplay) {
     mFb->closeColorBuffer(innerHandle);
 }
 
+class FrameBufferGuestVulkanOnlyTest : public ::testing::Test {
+   protected:
+    static void SetUpTestSuite() {
+        ASSERT_THAT(gfxstream::testing::SetupGraphicsTestEnvironment(), ::testing::IsTrue())
+            << "Failed to configure graphics test environment!";
+    }
+
+    void SetUp() override {
+        if (!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver()) {
+            GTEST_SKIP() << "Skipping Vulkan test without a graphics test Vulkan driver.";
+        }
+        gfxstream::base::setEnvironmentVariable("ANDROID_EMU_HEADLESS", "1");
+    }
+
+    void TearDown() override {
+        if (mFb) {
+            FrameBuffer::finalize();
+            mFb = nullptr;
+        }
+    }
+
+    bool initFrameBuffer(int width, int height, bool vulkanNativeSwapchain = true) {
+        FeatureSet features = {};
+        features.Vulkan.setEnabled(true);
+        features.GuestVulkanOnly.setEnabled(true);
+        features.VulkanNativeSwapchain.setEnabled(vulkanNativeSwapchain);
+        features.HostComposition.setEnabled(true);
+        features.HwcMultiConfigs.setEnabled(true);
+        features.Surfaceless.setEnabled(true);
+        if (!FrameBuffer::initialize(width, height, features, /*useSubWindow=*/false)) {
+            return false;
+        }
+        mFb = FrameBuffer::getFB();
+        return mFb != nullptr;
+    }
+
+    struct PostCapture {
+        int count = 0;
+        int width = 0;
+        int height = 0;
+        std::vector<uint8_t> pixels;
+    };
+
+    static void onPostCb(void* context, uint32_t /*displayId*/, int width, int height, int /*ydir*/,
+                         int /*format*/, int /*type*/, unsigned char* pixels) {
+        auto* cap = static_cast<PostCapture*>(context);
+        ++cap->count;
+        cap->width = width;
+        cap->height = height;
+        if (pixels != nullptr && width > 0 && height > 0) {
+            const size_t bytes = static_cast<size_t>(width) * height * 4;
+            cap->pixels.assign(pixels, pixels + bytes);
+        }
+    }
+
+    FrameBuffer* mFb = nullptr;
+};
+
+TEST_F(FrameBufferGuestVulkanOnlyTest, PostCallbackDeliversRgbaAndBgraFromColorBufferVk) {
+    constexpr int kWidth = 4;
+    constexpr int kHeight = 2;
+    ASSERT_TRUE(initFrameBuffer(kWidth, kHeight));
+    EXPECT_FALSE(mFb->hasEmulationGl());
+    EXPECT_TRUE(mFb->hasEmulationVk());
+    EXPECT_FALSE(mFb->asyncReadbackSupported());
+
+    HandleType rgbaCb = mFb->createColorBuffer(kWidth, kHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE(HandleType{0}, rgbaCb);
+    ASSERT_EQ(0, mFb->openColorBuffer(rgbaCb));
+
+    // Row 0 = (R=0x11, G=0x22, B=0x33, A=0x44), Row 1 = (R=0xaa, G=0xbb, B=0xcc, A=0xdd)
+    std::vector<uint8_t> srcRgba(kWidth * kHeight * 4);
+    for (int y = 0; y < kHeight; ++y) {
+        for (int x = 0; x < kWidth; ++x) {
+            const size_t i = (static_cast<size_t>(y) * kWidth + x) * 4;
+            srcRgba[i + 0] = (y == 0) ? 0x11 : 0xaa;
+            srcRgba[i + 1] = (y == 0) ? 0x22 : 0xbb;
+            srcRgba[i + 2] = (y == 0) ? 0x33 : 0xcc;
+            srcRgba[i + 3] = (y == 0) ? 0x44 : 0xdd;
+        }
+    }
+    ASSERT_TRUE(mFb->updateColorBuffer(rgbaCb, 0, 0, kWidth, kHeight,
+                                       GfxstreamFormat::R8G8B8A8_UNORM, srcRgba.data()));
+
+    // BGRA readback (used by goldfish_gpu): R8G8B8A8 -> B8G8R8A8.
+    PostCapture bgraCapture;
+    mFb->setPostCallback(&onPostCb, &bgraCapture, /*displayId=*/0, /*useBgraReadback=*/true);
+    EXPECT_TRUE(mFb->post(rgbaCb));
+    ASSERT_EQ(1, bgraCapture.count);
+    EXPECT_EQ(kWidth, bgraCapture.width);
+    EXPECT_EQ(kHeight, bgraCapture.height);
+    ASSERT_EQ(srcRgba.size(), bgraCapture.pixels.size());
+    EXPECT_EQ(0x33u, bgraCapture.pixels[0]);
+    EXPECT_EQ(0x22u, bgraCapture.pixels[1]);
+    EXPECT_EQ(0x11u, bgraCapture.pixels[2]);
+    EXPECT_EQ(0x44u, bgraCapture.pixels[3]);
+    const size_t row1 = static_cast<size_t>(kWidth) * 4;
+    EXPECT_EQ(0xccu, bgraCapture.pixels[row1 + 0]);
+    EXPECT_EQ(0xbbu, bgraCapture.pixels[row1 + 1]);
+    EXPECT_EQ(0xaau, bgraCapture.pixels[row1 + 2]);
+    EXPECT_EQ(0xddu, bgraCapture.pixels[row1 + 3]);
+
+    // flushReadPipeline and getPixels are safe no-ops in headless Vulkan-only mode.
+    mFb->flushReadPipeline(0);
+    EXPECT_EQ(1, bgraCapture.count);
+    std::vector<uint8_t> getPixelsBuf(srcRgba.size(), 0x5a);
+    mFb->getPixels(getPixelsBuf.data(), static_cast<uint32_t>(getPixelsBuf.size()),
+                   /*displayId=*/0);
+    EXPECT_THAT(getPixelsBuf, ::testing::Each(0x5au));
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+
+    // RGBA readback: R8G8B8A8 stays in RGBA order.
+    PostCapture rgbaCapture;
+    mFb->setPostCallback(&onPostCb, &rgbaCapture, /*displayId=*/0, /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->post(rgbaCb));
+    ASSERT_EQ(1, rgbaCapture.count);
+    EXPECT_EQ(srcRgba, rgbaCapture.pixels);
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+
+    // B8G8R8A8 source buffer: BGRA stays BGRA, RGBA swaps to RGBA.
+    HandleType bgraCb = mFb->createColorBuffer(kWidth, kHeight, GfxstreamFormat::B8G8R8A8_UNORM);
+    ASSERT_NE(HandleType{0}, bgraCb);
+    ASSERT_EQ(0, mFb->openColorBuffer(bgraCb));
+    std::vector<uint8_t> srcBgra(kWidth * kHeight * 4);
+    for (size_t i = 0; i < srcBgra.size(); i += 4) {
+        srcBgra[i + 0] = 0x33;  // B
+        srcBgra[i + 1] = 0x22;  // G
+        srcBgra[i + 2] = 0x11;  // R
+        srcBgra[i + 3] = 0xff;  // A
+    }
+    ASSERT_TRUE(mFb->updateColorBuffer(bgraCb, 0, 0, kWidth, kHeight,
+                                       GfxstreamFormat::B8G8R8A8_UNORM, srcBgra.data()));
+
+    PostCapture directBgra;
+    mFb->setPostCallback(&onPostCb, &directBgra, /*displayId=*/0, /*useBgraReadback=*/true);
+    EXPECT_TRUE(mFb->post(bgraCb));
+    ASSERT_EQ(1, directBgra.count);
+    EXPECT_EQ(srcBgra, directBgra.pixels);
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+
+    PostCapture swappedRgba;
+    mFb->setPostCallback(&onPostCb, &swappedRgba, /*displayId=*/0, /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->post(bgraCb));
+    ASSERT_EQ(1, swappedRgba.count);
+    ASSERT_EQ(srcBgra.size(), swappedRgba.pixels.size());
+    EXPECT_EQ(0x11u, swappedRgba.pixels[0]);
+    EXPECT_EQ(0x22u, swappedRgba.pixels[1]);
+    EXPECT_EQ(0x33u, swappedRgba.pixels[2]);
+    EXPECT_EQ(0xffu, swappedRgba.pixels[3]);
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+
+    mFb->closeColorBuffer(bgraCb);
+
+    // R8G8B8_UNORM source buffer is promoted internally to 4-bpp R8G8B8A8_UNORM by VkEmulation.
+    HandleType rgbCb = mFb->createColorBuffer(kWidth, kHeight, GfxstreamFormat::R8G8B8_UNORM);
+    ASSERT_NE(HandleType{0}, rgbCb);
+    ASSERT_EQ(0, mFb->openColorBuffer(rgbCb));
+    std::vector<uint8_t> srcRgb(kWidth * kHeight * 3);
+    for (size_t i = 0; i < srcRgb.size(); i += 3) {
+        srcRgb[i + 0] = 0x12;  // R
+        srcRgb[i + 1] = 0x34;  // G
+        srcRgb[i + 2] = 0x56;  // B
+    }
+    ASSERT_TRUE(mFb->updateColorBuffer(rgbCb, 0, 0, kWidth, kHeight, GfxstreamFormat::R8G8B8_UNORM,
+                                       srcRgb.data()));
+
+    PostCapture rgbAsBgra;
+    mFb->setPostCallback(&onPostCb, &rgbAsBgra, /*displayId=*/0, /*useBgraReadback=*/true);
+    EXPECT_TRUE(mFb->post(rgbCb));
+    ASSERT_EQ(1, rgbAsBgra.count);
+    ASSERT_EQ(static_cast<size_t>(kWidth) * kHeight * 4, rgbAsBgra.pixels.size());
+    EXPECT_EQ(0x56u, rgbAsBgra.pixels[0]);
+    EXPECT_EQ(0x34u, rgbAsBgra.pixels[1]);
+    EXPECT_EQ(0x12u, rgbAsBgra.pixels[2]);
+    EXPECT_EQ(0xffu, rgbAsBgra.pixels[3]);
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(rgbCb);
+
+    // Unsupported Vulkan ColorBuffer format (R5G6B5_UNORM) is skipped without invoking onPost.
+    HandleType rgb565Cb = mFb->createColorBuffer(kWidth, kHeight, GfxstreamFormat::R5G6B5_UNORM);
+    ASSERT_NE(HandleType{0}, rgb565Cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(rgb565Cb));
+    PostCapture unsupportedCapture;
+    mFb->setPostCallback(&onPostCb, &unsupportedCapture, /*displayId=*/0,
+                         /*useBgraReadback=*/true);
+    EXPECT_TRUE(mFb->post(rgb565Cb));
+    EXPECT_EQ(0, unsupportedCapture.count);
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(rgb565Cb);
+
+    mFb->closeColorBuffer(rgbaCb);
+}
+
+TEST_F(FrameBufferGuestVulkanOnlyTest, ComposeWithNeedPostAndDisplayConfigResize) {
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 16;
+    constexpr int kLargeWidth = 32;
+    constexpr int kLargeHeight = 24;
+    ASSERT_TRUE(initFrameBuffer(kWidth, kHeight, /*vulkanNativeSwapchain=*/false));
+    ASSERT_FALSE(mFb->hasEmulationGl());
+
+    PostCapture cap;
+    mFb->setPostCallback(&onPostCb, &cap, /*displayId=*/0, /*useBgraReadback=*/true);
+
+    // Growing display 0 config after setPostCallback must resize m_onPost[0] without touching
+    // a null GL ReadbackWorker.
+    mFb->setDisplayConfigs(1, kLargeWidth, kLargeHeight, 160, 160);
+
+    HandleType target =
+        mFb->createColorBuffer(kLargeWidth, kLargeHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE(HandleType{0}, target);
+    ASSERT_EQ(0, mFb->openColorBuffer(target));
+
+    std::vector<uint8_t> composeBuf(sizeof(ComposeDevice_v2) + sizeof(ComposeLayer), 0);
+    auto* composeDev = reinterpret_cast<ComposeDevice_v2*>(composeBuf.data());
+    composeDev->version = 2;
+    composeDev->displayId = 0;
+    composeDev->targetHandle = target;
+    composeDev->numLayers = 1;
+    composeDev->layer[0].cbHandle = 0;
+    composeDev->layer[0].composeMode = HWC2_COMPOSITION_SOLID_COLOR;
+    composeDev->layer[0].displayFrame = {0, 0, kLargeWidth, kLargeHeight};
+    composeDev->layer[0].crop = {0.0f, 0.0f, static_cast<float>(kLargeWidth),
+                                 static_cast<float>(kLargeHeight)};
+    composeDev->layer[0].blendMode = HWC2_BLEND_MODE_NONE;
+    composeDev->layer[0].alpha = 1.0f;
+    composeDev->layer[0].color = {0xfe, 0x80, 0x10, 0xff};
+    composeDev->layer[0].transform = HWC_TRANSFORM_NONE;
+
+    ASSERT_TRUE(
+        mFb->compose(static_cast<uint32_t>(composeBuf.size()), composeBuf.data(), /*post=*/true));
+    ASSERT_EQ(1, cap.count);
+    EXPECT_EQ(kLargeWidth, cap.width);
+    EXPECT_EQ(kLargeHeight, cap.height);
+    ASSERT_EQ(static_cast<size_t>(kLargeWidth) * kLargeHeight * 4, cap.pixels.size());
+    // Solid color RGBA {0xfe, 0x80, 0x10, 0xff} read back as BGRA -> {0x10, 0x80, 0xfe, 0xff}.
+    EXPECT_NEAR(0x10, cap.pixels[0], 1);
+    EXPECT_NEAR(0x80, cap.pixels[1], 1);
+    EXPECT_NEAR(0xfe, cap.pixels[2], 1);
+    EXPECT_EQ(0xffu, cap.pixels[3]);
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(target);
+}
+
 }  // namespace
 }  // namespace host
 }  // namespace gfxstream
