@@ -2130,6 +2130,17 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
+#if defined(__APPLE__)
+        // TODO(b/589726678): Emulated VK_EXT_primitive_topology_list_restart on
+        // KosmicKrisp causes GPU stalls and progress timeouts (b/586468030).
+        if (auto* listRestartFeatures =
+                vk_find_struct<VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT>(
+                    pFeatures)) {
+            listRestartFeatures->primitiveTopologyListRestart = VK_FALSE;
+            listRestartFeatures->primitiveTopologyPatchListRestart = VK_FALSE;
+        }
+#endif
+
         // Host image copies need the guest to send the memory referenced by pHostPointer in
         // VkHostPointerResolveGOOGLE. Older guests send guest addresses instead, so hide the
         // feature from them regardless of BypassVulkanDeviceFeatureOverrides.
@@ -2660,6 +2671,12 @@ class VkDecoderGlobalState::Impl {
         if (m_vkEmulation->isShaderFloatControls2Disabled()) {
             allowedDeviceExtensions.erase(VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME);
         }
+
+#if defined(__APPLE__)
+        // TODO(b/589726678): Emulated VK_EXT_primitive_topology_list_restart on
+        // KosmicKrisp causes GPU stalls and progress timeouts (b/586468030).
+        allowedDeviceExtensions.erase(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
+#endif
 
         properties.erase(
             std::remove_if(properties.begin(), properties.end(),
