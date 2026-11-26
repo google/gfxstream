@@ -2221,11 +2221,24 @@ AHardwareBuffer* VkEmulation::allocAhb(const VkImageCreateInfo* imageCreateInfo)
         .usage = shape.ahbUsage,
     };
 
+    const uint64_t initialUsage = desc.usage;
     AHardwareBuffer* ahb = nullptr;
     int ahbRes = AHardwareBuffer_allocate(&desc, &ahb);
+    if ((ahbRes != 0 || !ahb) && (desc.usage & AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER) != 0) {
+        // Some Gralloc implementations register high-bit-depth formats (such as RGBA_FP16 or
+        // RGB10A2) only under GPU_SAMPLED_IMAGE and reject GPU_FRAMEBUFFER, even though the host
+        // Vulkan driver supports rendering to the imported buffer.
+        desc.usage = (desc.usage & ~AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER) |
+                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+        ahb = nullptr;
+        ahbRes = AHardwareBuffer_allocate(&desc, &ahb);
+    }
     if (ahbRes != 0 || !ahb) {
-        GFXSTREAM_WARNING("AHardwareBuffer_allocate failed (err=%d) for %ux%u.", ahbRes,
-                          imageCreateInfo->extent.width, imageCreateInfo->extent.height);
+        GFXSTREAM_WARNING(
+            "AHardwareBuffer_allocate failed (err=%d) for %ux%u format=0x%x "
+            "initialUsage=0x%" PRIx64 " finalUsage=0x%" PRIx64 ".",
+            ahbRes, imageCreateInfo->extent.width, imageCreateInfo->extent.height, shape.ahbFormat,
+            initialUsage, desc.usage);
         return nullptr;
     }
     return ahb;
