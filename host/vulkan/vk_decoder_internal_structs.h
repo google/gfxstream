@@ -202,6 +202,42 @@ struct BoundMemoryRange {
    VkDeviceSize size;
 };
 
+// Coordinates one-shot, thread-safe publication and teardown of a direct-mapped
+// KVM/hypervisor memory region shared between MemoryInfo and the
+// goldfish_address_space deallocation callback.
+struct DirectMapState {
+    enum State : uint8_t {
+        kMapping = 0,
+        kCancelPending = 1,
+        kMapped = 2,
+        kUnmapping = 3,
+        kUnmapped = 4,
+    };
+
+    const uint64_t gpa;
+    const uint64_t sizeToPage;
+    const bool hasDeallocationCallback;
+
+    std::atomic<uint8_t> unmapState{kMapping};
+    std::atomic<bool> callbackFinished{false};
+    // Guarded by VkDecoderGlobalState::Impl::mDirectMappedGpasMutex.
+    bool callbacksClaimed = false;
+    // Written only while holding both VkDecoderGlobalState::Impl::mDirectMappedGpasMutex and
+    // doneMutex (in that order); may be read while holding either mutex.
+    bool cleanupInProgress = false;
+    // Guarded by doneMutex. Set once the claiming on_vkFreeMemory() finishes freeMemoryLocked()
+    // (or observes the entry already extracted), so concurrent on_vkFreeMemorySyncGOOGLE()
+    // callers wait until the Vulkan driver free has completed.
+    bool memoryFreeFinished = false;
+    std::mutex doneMutex;
+    std::condition_variable doneCv;
+
+    DirectMapState(uint64_t gpa, uint64_t sizeToPage, bool hasDeallocationCallback)
+        : gpa(gpa),
+          sizeToPage(sizeToPage),
+          hasDeallocationCallback(hasDeallocationCallback) {}
+};
+
 // We always map the whole size on host.
 // This makes it much easier to implement
 // the memory map API.
@@ -217,6 +253,10 @@ struct MemoryInfo {
     VkDeviceSize size;
     // GLDirectMem info
     bool directMapped = false;
+    // Set under mMutex when on_vkFreeMemory() claims freeing ownership across an out-of-lock
+    // direct-map teardown, preventing concurrent frees from racing into a reused raw handle (ABA).
+    bool freeing = false;
+    std::shared_ptr<DirectMapState> directMapState;
     bool virtioGpuMapped = false;
     uint32_t caching = 0;
     uint64_t guestPhysAddr = 0;

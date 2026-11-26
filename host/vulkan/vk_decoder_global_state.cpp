@@ -30,10 +30,12 @@
 #include <vulkan/vulkan_core.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <functional>
 #include <limits>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -406,7 +408,13 @@ class VkDecoderGlobalState::Impl {
         mCommandPoolInfo.clear();
         mQueueInfo.clear();
         mBufferInfo.clear();
+        // Live direct mappings must already have been torn down by drainAllDirectMappings(),
+        // which runs without mMutex because unmapping may take QEMU's VmLock (BQL).
         mMemoryInfo.clear();
+        {
+            std::lock_guard<std::mutex> lock(mDirectMappedGpasMutex);
+            mDirectMappedGpas.clear();
+        }
         mShaderModuleInfo.clear();
         mSamplerYcbcrConversionInfo.clear();
         mPipelineCacheInfo.clear();
@@ -1009,6 +1017,7 @@ class VkDecoderGlobalState::Impl {
 
         // destroy all current internal data structures
         GFXSTREAM_DEBUG("snapshot load: setup internal structures");
+        drainAllDirectMappings();
         {
             std::lock_guard<std::mutex> lock(mMutex);
 
@@ -4121,6 +4130,8 @@ class VkDecoderGlobalState::Impl {
     }
 
     void destroyDevice(VkDevice device) EXCLUDES(mMutex) {
+        // Extract under mMutex, then destroy outside it: tearing down direct-mapped memory calls
+        // into VM / address-space ops which may take QEMU's VmLock (BQL).
         InstanceObjects::DeviceObjects deviceObjects;
         {
             std::lock_guard<std::mutex> lock(mMutex);
@@ -9773,55 +9784,365 @@ class VkDecoderGlobalState::Impl {
         on_vkCmdWaitEvents2(pool, {}, boxed_commandBuffer, eventCount, pEvents, pDependencyInfos);
     }
 
-    bool mapHostVisibleMemoryToGuestPhysicalAddressLocked(VulkanDispatch* vk, VkDevice device,
-                                                          VkDeviceMemory memory, uint64_t physAddr)
-        REQUIRES(mMutex) {
+    bool isDirectMapStateRetiredLocked(const DirectMapState& state) const
+        REQUIRES(mDirectMappedGpasMutex) {
+        return !state.cleanupInProgress &&
+               state.unmapState.load(std::memory_order_acquire) == DirectMapState::kUnmapped &&
+               (!state.hasDeallocationCallback ||
+                state.callbackFinished.load(std::memory_order_acquire));
+    }
+
+    struct PendingDirectMap {
+        std::shared_ptr<DirectMapState> state;
+        Boxed<VkDeviceMemory> expectedBoxed;
+        void* pageAlignedHva = nullptr;
+        void* rawPtr = nullptr;
+        uint64_t subPageOffset = 0;
+        uint64_t newLast = 0;
+    };
+
+    static void unmapDirectMapState(DirectMapState& state, bool waitForCompletion) {
+        uint8_t cur = state.unmapState.load(std::memory_order_acquire);
+        while (true) {
+            if (cur == DirectMapState::kUnmapped) {
+                return;
+            }
+            if (cur == DirectMapState::kMapping) {
+                if (state.unmapState.compare_exchange_weak(
+                        cur, DirectMapState::kCancelPending, std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    // The mapping thread owns completing cancellation (skipping or undoing
+                    // map_user_memory) and transitioning to kUnmapped.
+                    cur = DirectMapState::kCancelPending;
+                    break;
+                }
+                continue;
+            }
+            if (cur == DirectMapState::kMapped) {
+                if (state.unmapState.compare_exchange_weak(
+                        cur, DirectMapState::kUnmapping, std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    if (auto unmapUserMemory = get_gfxstream_vm_operations().unmap_user_memory) {
+                        unmapUserMemory(state.gpa, state.sizeToPage);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(state.doneMutex);
+                        state.unmapState.store(DirectMapState::kUnmapped,
+                                               std::memory_order_release);
+                    }
+                    state.doneCv.notify_all();
+                    return;
+                }
+                continue;
+            }
+            // cur is kCancelPending or kUnmapping.
+            break;
+        }
+        // Only the destroy/teardown path may wait here. The address-space deallocation
+        // callback may run with QEMU's VmLock (BQL) already held during guest MMIO, so
+        // waiting on a thread trying to take VmLock inside map_user_memory()/unmap_user_memory()
+        // would deadlock.
+        if (waitForCompletion &&
+            (cur == DirectMapState::kUnmapping || cur == DirectMapState::kCancelPending)) {
+            std::unique_lock<std::mutex> lock(state.doneMutex);
+            state.doneCv.wait(lock, [&state] {
+                return state.unmapState.load(std::memory_order_acquire) ==
+                       DirectMapState::kUnmapped;
+            });
+        }
+    }
+
+    // Validates and reserves a direct mapping under mMutex (in kMapping state) without invoking
+    // VM or address-space ops while mMutex is held. Snapshot replay records
+    // vkMapMemoryIntoAddressSpaceGOOGLE() keyed only by memory and never observes the guest's
+    // DEALLOCATE_BLOCK, so a guest that deallocated a block and reused (part of) its GPA range
+    // for another memory replays as overlapping maps. While loading, if the map is blocked only
+    // by such stale replayed mappings and `outStaleStates` is non-null, this returns false without
+    // changing any state and fills `*outStaleStates`; the caller must tear them down with
+    // teardownDirectMapState() outside mMutex (replaying the missing DEALLOCATE_BLOCK) and retry.
+    bool reserveDirectMappingLocked(
+        VkDevice device, VkDeviceMemory memory, uint64_t physAddr,
+        std::vector<std::shared_ptr<DirectMapState>>* outStaleStates,
+        PendingDirectMap* outPending) REQUIRES(mMutex) {
         auto* info = gfxstream::base::find(mMemoryInfo, memory);
         if (!info) return false;
 
-        info->guestPhysAddr = physAddr;
+        if (info->device != device) {
+            GFXSTREAM_ERROR("%s: refusing direct mapping for VkDeviceMemory:%p owned by "
+                            "VkDevice:%p through mismatched VkDevice:%p",
+                            __func__, memory, info->device, device);
+            return false;
+        }
+
+        if (!info->ptr) {
+            GFXSTREAM_ERROR("%s: refusing direct mapping for unmapped/non-host-visible memory %p",
+                            __func__, memory);
+            return false;
+        }
+
+        if (info->freeing) {
+            GFXSTREAM_ERROR("%s: refusing direct mapping for freeing memory %p", __func__, memory);
+            return false;
+        }
+
+        if (info->directMapped) {
+            GFXSTREAM_ERROR("%s: memory %p is already direct mapped at gpa 0x%llx", __func__,
+                            memory, (unsigned long long)info->guestPhysAddr);
+            return false;
+        }
+
+        if (physAddr == 0 || info->size == 0) {
+            GFXSTREAM_ERROR("%s: invalid direct map parameters (gpa=0x%llx size=0x%llx)",
+                            __func__, (unsigned long long)physAddr, (unsigned long long)info->size);
+            return false;
+        }
 
         const size_t pageSize = gfxstream::host::get_gfxstream_guest_page_size();
-        const size_t pageOffsetMask = pageSize - 1;
-
-        uintptr_t addr = reinterpret_cast<uintptr_t>(info->ptr);
-        uintptr_t pageOffset = addr & pageOffsetMask;
-
-        info->pageAlignedHva = reinterpret_cast<void*>(addr - pageOffset);
-        info->sizeToPage = (info->size + pageOffset + pageSize - 1) & ~pageOffsetMask;
-
-        if (mLogging) {
-            GFXSTREAM_VERBOSE("%s: map: %p, %p -> [0x%llx 0x%llx]", __func__, info->ptr,
-                           info->pageAlignedHva, (unsigned long long)info->guestPhysAddr,
-                           (unsigned long long)info->guestPhysAddr + info->sizeToPage);
+        if (pageSize == 0 || (pageSize & (pageSize - 1)) != 0) {
+            GFXSTREAM_ERROR("%s: invalid guest page size %zu", __func__, pageSize);
+            return false;
+        }
+        const uint64_t pageOffsetMask = static_cast<uint64_t>(pageSize) - 1;
+        if ((physAddr & pageOffsetMask) != 0) {
+            GFXSTREAM_ERROR("%s: refusing unaligned direct map gpa 0x%llx (pageSize=%zu)",
+                            __func__, (unsigned long long)physAddr, pageSize);
+            return false;
         }
 
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(info->ptr);
+        const uintptr_t pageOffset = addr & static_cast<uintptr_t>(pageOffsetMask);
+        void* const pageAlignedHva = reinterpret_cast<void*>(addr - pageOffset);
+        if (!pageAlignedHva) {
+            GFXSTREAM_ERROR("%s: refusing direct mapping with null page-aligned host VA (ptr=%p)",
+                            __func__, info->ptr);
+            return false;
+        }
+
+        const uint64_t pageOffsetU64 = static_cast<uint64_t>(pageOffset);
+        if (info->size > std::numeric_limits<uint64_t>::max() - pageOffsetU64 ||
+            info->size + pageOffsetU64 > std::numeric_limits<uint64_t>::max() - pageOffsetMask) {
+            GFXSTREAM_ERROR("%s: size overflow aligning direct map size 0x%llx (pageOffset=0x%llx)",
+                            __func__, (unsigned long long)info->size,
+                            (unsigned long long)pageOffsetU64);
+            return false;
+        }
+        const uint64_t sizeToPage = (info->size + pageOffsetU64 + pageOffsetMask) & ~pageOffsetMask;
+        if (sizeToPage == 0 ||
+            (sizeToPage - 1) > std::numeric_limits<uint64_t>::max() - physAddr) {
+            GFXSTREAM_ERROR("%s: gpa range overflow [0x%llx, +0x%llx)", __func__,
+                            (unsigned long long)physAddr, (unsigned long long)sizeToPage);
+            return false;
+        }
+        const uint64_t newLast = physAddr + (sizeToPage - 1);
+
+        const auto& asOps = get_gfxstream_address_space_ops();
+        const bool registerCallback =
+            !mUseOldMemoryCleanupPath && asOps.register_deallocation_callback != nullptr;
+        auto directMapState =
+            std::make_shared<DirectMapState>(physAddr, sizeToPage, registerCallback);
+
+        {
+            std::lock_guard<std::mutex> gpaLock(mDirectMappedGpasMutex);
+            std::vector<decltype(mDirectMappedGpas)::iterator> overlapping;
+            auto it = mDirectMappedGpas.lower_bound(physAddr);
+            if (it != mDirectMappedGpas.begin()) {
+                auto prev = std::prev(it);
+                if (prev->first + (prev->second->sizeToPage - 1) >= physAddr) {
+                    overlapping.push_back(prev);
+                }
+            }
+            for (; it != mDirectMappedGpas.end() && it->first <= newLast; ++it) {
+                overlapping.push_back(it);
+            }
+
+            // Validate every overlapping entry before changing anything, so a rejected map
+            // leaves all existing mappings untouched.
+            const bool canTearDownStale =
+                outStaleStates != nullptr && mSnapshotState == SnapshotState::Loading;
+            std::vector<std::shared_ptr<DirectMapState>> staleStates;
+            for (const auto& entry : overlapping) {
+                const std::shared_ptr<DirectMapState>& state = entry->second;
+                if (isDirectMapStateRetiredLocked(*state)) {
+                    continue;
+                }
+                const uint64_t last = entry->first + (state->sizeToPage - 1);
+                if (canTearDownStale && !state->cleanupInProgress &&
+                    state->unmapState.load(std::memory_order_acquire) == DirectMapState::kMapped) {
+                    GFXSTREAM_WARNING(
+                        "%s: snapshot load: tearing down stale replayed mapping [0x%llx, 0x%llx] "
+                        "overlapping [0x%llx, 0x%llx]",
+                        __func__, (unsigned long long)entry->first, (unsigned long long)last,
+                        (unsigned long long)physAddr, (unsigned long long)newLast);
+                    staleStates.push_back(state);
+                    continue;
+                }
+                GFXSTREAM_ERROR(
+                    "%s: gpa range [0x%llx, 0x%llx] overlaps active mapping [0x%llx, 0x%llx]",
+                    __func__, (unsigned long long)physAddr, (unsigned long long)newLast,
+                    (unsigned long long)entry->first, (unsigned long long)last);
+                return false;
+            }
+            if (!staleStates.empty()) {
+                *outStaleStates = std::move(staleStates);
+                return false;
+            }
+
+            // Only retired entries overlap at this point.
+            for (const auto& entry : overlapping) {
+                mDirectMappedGpas.erase(entry);
+            }
+            mDirectMappedGpas.emplace(physAddr, directMapState);
+        }
+
+        info->guestPhysAddr = physAddr;
+        info->pageAlignedHva = pageAlignedHva;
+        info->sizeToPage = sizeToPage;
         info->directMapped = true;
-        uint64_t gpa = info->guestPhysAddr;
-        void* hva = info->pageAlignedHva;
-        size_t sizeToPage = info->sizeToPage;
+        info->directMapState = directMapState;
 
-        get_gfxstream_vm_operations().map_user_memory(gpa, hva, sizeToPage);
-
-        if (mLogging) {
-            GFXSTREAM_VERBOSE("%s: registering gpa 0x%llx", __func__, (unsigned long long)gpa);
-        }
-
-        if (!mUseOldMemoryCleanupPath) {
-            get_gfxstream_address_space_ops().register_deallocation_callback(
-                (void*)(new uint64_t(sizeToPage)), gpa, [](void* thisPtr, uint64_t gpa) {
-                    uint64_t* sizePtr = (uint64_t*)thisPtr;
-                    get_gfxstream_vm_operations().unmap_user_memory(gpa, *sizePtr);
-                    delete sizePtr;
-                });
-        }
-
+        outPending->state = std::move(directMapState);
+        outPending->expectedBoxed = info->boxed;
+        outPending->pageAlignedHva = pageAlignedHva;
+        outPending->rawPtr = info->ptr;
+        // Only the sub-page offset relative to `pageAlignedHva` is used by the guest
+        // (`GoldfishAddressSpaceBlock::guestPtr()` adds `host_addr & (kPageSize - 1)`).
+        // Return just that offset so upper host virtual address bits are never leaked.
+        outPending->subPageOffset =
+            static_cast<uint64_t>(addr - reinterpret_cast<uintptr_t>(pageAlignedHva));
+        outPending->newLast = newLast;
         return true;
     }
 
-    // Only call this from the address space device deallocation operation's
-    // context, or it's possible that the guest/host view of which gpa's are
-    // occupied goes out of sync.
+    void unmapDirectMappedMemory(MemoryInfo& memoryInfo) {
+        if (!memoryInfo.directMapped) {
+            return;
+        }
+
+        std::shared_ptr<DirectMapState> state = std::move(memoryInfo.directMapState);
+        if (!state) {
+            // Fallback for synthetic MemoryInfo entries (e.g. unit tests) that mark
+            // directMapped without going through reserveDirectMappingLocked.
+            if (memoryInfo.guestPhysAddr != 0 && memoryInfo.sizeToPage != 0) {
+                unmapMemoryAtGpa(memoryInfo.guestPhysAddr, memoryInfo.sizeToPage);
+            }
+            memoryInfo.directMapped = false;
+            return;
+        }
+
+        teardownDirectMapState(state);
+        memoryInfo.directMapped = false;
+    }
+
+    // Tears down `state`'s VM mapping, draining its pending deallocation callback (if any), and
+    // removes it from mDirectMappedGpas. Safe to call concurrently and repeatedly for the same
+    // state: it returns only once the mapping is unmapped and any in-flight callback drain for
+    // `state` has completed. Must not be called with mMutex held while the mapping may still be
+    // live: unmapping calls into VM / address-space ops which may take QEMU's VmLock (BQL).
+    void teardownDirectMapState(const std::shared_ptr<DirectMapState>& state) {
+        // Tear down the VM mapping BEFORE invoking run_deallocation_callbacks(state->gpa) so
+        // state->unmapState is already kUnmapped outside any embedder address-space lock: even
+        // if an embedder holds an internal context lock while running callbacks, the callback
+        // sees kUnmapped and skips unmap_user_memory() (avoiding context-lock -> VmLock/BQL
+        // lock-order inversion). This also cancels and waits for any in-flight kMapping to
+        // settle before draining callbacks.
+        unmapDirectMapState(*state, /*waitForCompletion=*/true);
+
+        bool shouldRunCallbacks = false;
+        if (state->hasDeallocationCallback) {
+            std::lock_guard<std::mutex> gpaLock(mDirectMappedGpasMutex);
+            auto it = mDirectMappedGpas.find(state->gpa);
+            if (it != mDirectMappedGpas.end() && it->second == state &&
+                !state->callbacksClaimed &&
+                !state->callbackFinished.load(std::memory_order_acquire)) {
+                state->callbacksClaimed = true;
+                {
+                    std::lock_guard<std::mutex> doneLock(state->doneMutex);
+                    state->cleanupInProgress = true;
+                }
+                shouldRunCallbacks = true;
+            }
+        }
+
+        if (shouldRunCallbacks) {
+            const auto& asOps = get_gfxstream_address_space_ops();
+            if (asOps.run_deallocation_callbacks) {
+                asOps.run_deallocation_callbacks(state->gpa);
+            }
+            {
+                std::lock_guard<std::mutex> gpaLock(mDirectMappedGpasMutex);
+                {
+                    std::lock_guard<std::mutex> doneLock(state->doneMutex);
+                    state->cleanupInProgress = false;
+                }
+                auto it = mDirectMappedGpas.find(state->gpa);
+                if (it != mDirectMappedGpas.end() && it->second == state) {
+                    mDirectMappedGpas.erase(it);
+                }
+            }
+            state->doneCv.notify_all();
+            return;
+        }
+
+        // Another thread claimed callback draining for this state; wait for its
+        // run_deallocation_callbacks(state->gpa) to complete before returning so callers such as
+        // drainAllDirectMappings() cannot clear mDirectMappedGpas and allow GPA reuse while those
+        // callbacks are still in flight.
+        {
+            std::unique_lock<std::mutex> doneLock(state->doneMutex);
+            state->doneCv.wait(doneLock, [&state] { return !state->cleanupInProgress; });
+        }
+
+        {
+            std::lock_guard<std::mutex> gpaLock(mDirectMappedGpasMutex);
+            if (!state->cleanupInProgress) {
+                auto it = mDirectMappedGpas.find(state->gpa);
+                if (it != mDirectMappedGpas.end() && it->second == state) {
+                    mDirectMappedGpas.erase(it);
+                }
+            }
+        }
+    }
+
+    // Tears down every live direct mapping (e.g. before snapshot load resets all tracking).
+    // Must be called without mMutex: unmapping calls into VM / address-space ops which may take
+    // QEMU's VmLock (BQL).
+    void drainAllDirectMappings() EXCLUDES(mMutex) {
+        std::vector<MemoryInfo> directMappedMemories;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            for (auto it = mMemoryInfo.begin(); it != mMemoryInfo.end();) {
+                if (it->second.directMapped) {
+                    directMappedMemories.push_back(std::move(it->second));
+                    it = mMemoryInfo.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& memoryInfo : directMappedMemories) {
+            unmapDirectMappedMemory(memoryInfo);
+        }
+
+        // Any remaining states are no longer owned by a MemoryInfo. Erase already-retired entries
+        // under mDirectMappedGpasMutex and tear down any still-live ones through
+        // teardownDirectMapState() so callback claiming stays one-shot.
+        std::vector<std::shared_ptr<DirectMapState>> liveStates;
+        {
+            std::lock_guard<std::mutex> gpaLock(mDirectMappedGpasMutex);
+            for (auto it = mDirectMappedGpas.begin(); it != mDirectMappedGpas.end();) {
+                if (!it->second || isDirectMapStateRetiredLocked(*it->second)) {
+                    it = mDirectMappedGpas.erase(it);
+                } else {
+                    liveStates.push_back(it->second);
+                    ++it;
+                }
+            }
+        }
+        for (const auto& state : liveStates) {
+            teardownDirectMapState(state);
+        }
+    }
+
     void unmapMemoryAtGpa(uint64_t gpa, uint64_t size) {
         // DO NOT place any additional locks in here, as it may cause a deadlock due to mismatched
         // lock ordering, as VM operations will typically have its own mutex already.
@@ -9830,8 +10151,9 @@ class VkDecoderGlobalState::Impl {
                            (unsigned long long)gpa);
         }
 
-        // Just blindly unmap here. Let the VM implementation deal with invalid addresses.
-        get_gfxstream_vm_operations().unmap_user_memory(gpa, size);
+        if (auto unmapUserMemory = get_gfxstream_vm_operations().unmap_user_memory) {
+            unmapUserMemory(gpa, size);
+        }
     }
 
     class EmulationExternalMemoryProvider final : public VkExternalMemoryProvider {
@@ -10117,19 +10439,11 @@ class VkDecoderGlobalState::Impl {
     void destroyMemoryWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
                                         VkDeviceMemory memory, MemoryInfo& memoryInfo,
                                         DeviceOpTracker* deviceOpTracker) {
+        // Never leave a direct-mapped VM slot referencing memoryInfo.ptr across
+        // vkUnmapMemory()/vkFreeMemory(): tear down/drain our mapping before
+        // releasing the host VA back to the Vulkan ICD.
         if (memoryInfo.directMapped) {
-            // if direct mapped, we leave it up to the guest address space driver
-            // to control the unmapping of kvm slot on the host side
-            // in order to avoid situations where
-            //
-            // 1. we try to unmap here and deadlock
-            //
-            // 2. unmapping at the wrong time (possibility of a parallel call
-            // to unmap vs. address space allocate and mapMemory leading to
-            // mapping the same gpa twice)
-            if (mUseOldMemoryCleanupPath) {
-                unmapMemoryAtGpa(memoryInfo.guestPhysAddr, memoryInfo.sizeToPage);
-            }
+            unmapDirectMappedMemory(memoryInfo);
         }
 
         if (memoryInfo.needUnmap && memoryInfo.ptr) {
@@ -10171,6 +10485,8 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
+    // Must not be called while `memory` still has a live direct mapping: that has to be torn down
+    // outside mMutex first (see on_vkFreeMemory()).
     void freeMemoryLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkDeviceMemory memory)
         REQUIRES(mMutex) {
         auto memoryInfoIt = mMemoryInfo.find(memory);
@@ -10192,10 +10508,95 @@ class VkDecoderGlobalState::Impl {
                          Boxed<VkDevice> boxed_device, VkDeviceMemory memory,
                          const VkAllocationCallbacks*) {
         auto device = unbox_VkDevice(boxed_device);
-        auto deviceDispatch = dispatch_VkDevice(boxed_device);
-        if (!device || !deviceDispatch) return;
+        if (!device) return;
+
+        // Tear down a direct mapping first, without mMutex: unmapping calls into VM /
+        // address-space ops which may take QEMU's VmLock (BQL). Claim freeing ownership on
+        // MemoryInfo before dropping mMutex so a concurrent free of the same handle only waits
+        // for the teardown and driver free to complete (preserving on_vkFreeMemorySyncGOOGLE()
+        // ordering) and cannot race into a reused raw VkDeviceMemory handle (ABA). The MemoryInfo
+        // stays tracked meanwhile, so a concurrent vkDestroyDevice() / process cleanup still
+        // extracts and owns it (waiting for this in-flight unmap through its DirectMapState)
+        // instead of destroying the device underneath this thread.
+        std::shared_ptr<DirectMapState> directMapState;
+        Boxed<VkDeviceMemory> expectedBoxed;
+        bool claimedFree = false;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+            if (!deviceInfo) return;
+            auto memoryInfoIt = mMemoryInfo.find(memory);
+            if (memoryInfoIt == mMemoryInfo.end()) return;
+            MemoryInfo& memoryInfo = memoryInfoIt->second;
+            if (memoryInfo.device != device) {
+                GFXSTREAM_ERROR(
+                    "%s: refusing to free VkDeviceMemory:%p owned by VkDevice:%p through "
+                    "mismatched VkDevice:%p",
+                    __func__, memory, memoryInfo.device, device);
+                return;
+            }
+            if (memoryInfo.freeing) {
+                // Another on_vkFreeMemory() already owns freeing this entry. Wait for its
+                // direct-map teardown and freeMemoryLocked() to finish (e.g. for
+                // vkFreeMemorySyncGOOGLE) without re-entering mMemoryInfo, avoiding an ABA race
+                // if the ICD reuses `memory`.
+                directMapState = memoryInfo.directMapState;
+            } else if (memoryInfo.directMapped && memoryInfo.directMapState) {
+                memoryInfo.freeing = true;
+                expectedBoxed = memoryInfo.boxed;
+                directMapState = memoryInfo.directMapState;
+                claimedFree = true;
+            } else {
+                auto* deviceDispatch = dispatch_VkDevice(deviceInfo->boxed);
+                if (!deviceDispatch) return;
+                freeMemoryLocked(device, deviceDispatch, memory);
+                return;
+            }
+        }
+
+        if (directMapState) {
+            teardownDirectMapState(directMapState);
+        }
+        if (!claimedFree) {
+            if (directMapState) {
+                std::unique_lock<std::mutex> doneLock(directMapState->doneMutex);
+                directMapState->doneCv.wait(
+                    doneLock, [&directMapState] { return directMapState->memoryFreeFinished; });
+            }
+            return;
+        }
+
+        // Declared before the mMutex lock guard so mMutex is released before signaling waiters.
+        struct ScopedFreeFinishedNotifier {
+            DirectMapState* state;
+            ~ScopedFreeFinishedNotifier() {
+                if (!state) return;
+                {
+                    std::lock_guard<std::mutex> doneLock(state->doneMutex);
+                    state->memoryFreeFinished = true;
+                }
+                state->doneCv.notify_all();
+            }
+        } freeFinishedNotifier{directMapState.get()};
 
         std::lock_guard<std::mutex> lock(mMutex);
+        auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+        if (!deviceInfo) return;
+        auto* deviceDispatch = dispatch_VkDevice(deviceInfo->boxed);
+        if (!deviceDispatch) return;
+        auto memoryInfoIt = mMemoryInfo.find(memory);
+        if (memoryInfoIt == mMemoryInfo.end()) return;
+        MemoryInfo& memoryInfo = memoryInfoIt->second;
+        // Verify this is still the exact MemoryInfo we claimed before dropping mMutex (guards
+        // against ABA if vkDestroyDevice()/snapshot load freed this entry and a new allocation
+        // reused the raw VkDeviceMemory handle).
+        if (memoryInfo.device != device || !memoryInfo.freeing ||
+            memoryInfo.boxed != expectedBoxed || memoryInfo.directMapState != directMapState) {
+            return;
+        }
+        // Already torn down above; nothing is unmapped under mMutex.
+        memoryInfo.directMapState.reset();
+        memoryInfo.directMapped = false;
         freeMemoryLocked(device, deviceDispatch, memory);
     }
 
@@ -10574,34 +10975,139 @@ class VkDecoderGlobalState::Impl {
         if (!pAddress) return VK_ERROR_MEMORY_MAP_FAILED;
 
         auto device = unbox_VkDevice(boxed_device);
-        auto vk = dispatch_VkDevice(boxed_device);
+        if (!device) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
         if (!getFeatures().GlDirectMem.enabled()) {
             GFXSTREAM_ERROR(
                 "FATAL: Tried to use direct mapping "
                 "while GlDirectMem is not enabled!");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        // At most two attempts: during snapshot load the first one may hand back stale replayed
+        // mappings that must be torn down without mMutex (unmapping may take QEMU's VmLock / BQL)
+        // before retrying; on the retry any remaining overlap is an error.
+        PendingDirectMap pending;
+        std::vector<std::shared_ptr<DirectMapState>> staleStates;
+        for (int attempt = 0;; ++attempt) {
+            bool reserved = false;
+            {
+                std::lock_guard<std::mutex> lock(mMutex);
 
-        if (mLogging) {
-            GFXSTREAM_INFO("%s: deviceMemory: 0x%llx pAddress: 0x%llx", __func__,
-                           (unsigned long long)memory, (unsigned long long)(*pAddress));
+                if (mLogging && attempt == 0) {
+                    GFXSTREAM_INFO("%s: deviceMemory: 0x%llx pAddress: 0x%llx", __func__,
+                                   (unsigned long long)memory, (unsigned long long)(*pAddress));
+                }
+
+                reserved = reserveDirectMappingLocked(device, memory, *pAddress,
+                                                      attempt == 0 ? &staleStates : nullptr,
+                                                      &pending);
+                if (!reserved && staleStates.empty()) {
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+            }
+
+            if (reserved) {
+                break;
+            }
+
+            for (const auto& state : staleStates) {
+                teardownDirectMapState(state);
+            }
+            staleStates.clear();
         }
 
-        if (!mapHostVisibleMemoryToGuestPhysicalAddressLocked(vk, device, memory, *pAddress)) {
+        // Perform address-space callback registration and map_user_memory() outside mMutex:
+        // map_user_memory() acquires QEMU's VmLock (BQL) and register_deallocation_callback()
+        // acquires the address-space context lock, while snapshot save/load and MMIO paths take
+        // VmLock -> mMutex. Register the callback BEFORE map_user_memory() so a racing guest
+        // DEALLOCATE_BLOCK observes the callback (cancelling kMapping -> kCancelPending) instead
+        // of missing it and leaving an orphaned callback/mapping.
+        auto finishCancelledMap = [&](bool callbackRegistered) {
+            if (!callbackRegistered) {
+                pending.state->callbackFinished.store(true, std::memory_order_release);
+            }
+            {
+                std::lock_guard<std::mutex> doneLock(pending.state->doneMutex);
+                pending.state->unmapState.store(DirectMapState::kUnmapped,
+                                                std::memory_order_release);
+            }
+            pending.state->doneCv.notify_all();
+            teardownDirectMapState(pending.state);
+            {
+                std::lock_guard<std::mutex> lock(mMutex);
+                auto* info = gfxstream::base::find(mMemoryInfo, memory);
+                if (info && info->device == device && info->boxed == pending.expectedBoxed &&
+                    !info->freeing && info->directMapState == pending.state) {
+                    info->directMapState.reset();
+                    info->directMapped = false;
+                    info->guestPhysAddr = 0;
+                    info->pageAlignedHva = nullptr;
+                    info->sizeToPage = 0;
+                }
+            }
+        };
+
+        if (pending.state->unmapState.load(std::memory_order_acquire) != DirectMapState::kMapping) {
+            finishCancelledMap(/*callbackRegistered=*/false);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
 
-        auto* info = gfxstream::base::find(mMemoryInfo, memory);
-        if (!info) return VK_ERROR_INITIALIZATION_FAILED;
+        bool callbackRegistered = false;
+        if (pending.state->hasDeallocationCallback) {
+            if (mLogging) {
+                GFXSTREAM_VERBOSE("%s: registering gpa 0x%llx", __func__,
+                                  (unsigned long long)pending.state->gpa);
+            }
+            const auto& asOps = get_gfxstream_address_space_ops();
+            if (asOps.register_deallocation_callback) {
+                auto* cbState = new std::shared_ptr<DirectMapState>(pending.state);
+                asOps.register_deallocation_callback(
+                    cbState, pending.state->gpa, [](void* thisPtr, uint64_t) {
+                        std::unique_ptr<std::shared_ptr<DirectMapState>> statePtr(
+                            static_cast<std::shared_ptr<DirectMapState>*>(thisPtr));
+                        if (!statePtr || !(*statePtr)) {
+                            return;
+                        }
+                        DirectMapState& state = *(*statePtr);
+                        unmapDirectMapState(state, /*waitForCompletion=*/false);
+                        state.callbackFinished.store(true, std::memory_order_release);
+                    });
+                callbackRegistered = true;
+            }
+        }
 
-        // Only the sub-page offset relative to `pageAlignedHva` is used by the
-        // guest (`GoldfishAddressSpaceBlock::guestPtr()` adds `host_addr & (kPageSize - 1)`).
-        // Return just that offset so upper host virtual address bits are never leaked.
-        *pAddress = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info->ptr) -
-                                          reinterpret_cast<uintptr_t>(info->pageAlignedHva));
+        if (pending.state->unmapState.load(std::memory_order_acquire) != DirectMapState::kMapping) {
+            finishCancelledMap(callbackRegistered);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
 
+        if (mLogging) {
+            GFXSTREAM_VERBOSE("%s: map: %p, %p -> [0x%llx, 0x%llx]", __func__, pending.rawPtr,
+                              pending.pageAlignedHva, (unsigned long long)pending.state->gpa,
+                              (unsigned long long)pending.newLast);
+        }
+
+        if (auto mapUserMemory = get_gfxstream_vm_operations().map_user_memory) {
+            mapUserMemory(pending.state->gpa, pending.pageAlignedHva, pending.state->sizeToPage);
+        }
+
+        uint8_t expected = DirectMapState::kMapping;
+        if (!pending.state->unmapState.compare_exchange_strong(
+                expected, DirectMapState::kMapped, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            // Cancelled concurrently while map_user_memory() was in flight (e.g. racing guest
+            // DEALLOCATE_BLOCK or vkFreeMemory/vkDestroyDevice): undo the VM mapping before
+            // marking kUnmapped and waking waiters.
+            pending.state->unmapState.store(DirectMapState::kUnmapping, std::memory_order_release);
+            if (auto unmapUserMemory = get_gfxstream_vm_operations().unmap_user_memory) {
+                unmapUserMemory(pending.state->gpa, pending.state->sizeToPage);
+            }
+            finishCancelledMap(callbackRegistered);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+
+        *pAddress = pending.subPageOffset;
         return VK_SUCCESS;
     }
 
@@ -16335,7 +16841,9 @@ class VkDecoderGlobalState::Impl {
             if (res != VK_SUCCESS && res != VK_ERROR_DEVICE_LOST) {
                 // Something went wrong.. Skip destroying the vulkan objects of the device
                 // to avoid further issues, but keep global counters and pool guards consistent
-                // since `deviceObjects` has already been extracted from global maps.
+                // since `deviceObjects` has already been extracted from global maps, and still
+                // tear down any direct-mapped VM memory slots before ~DeviceObjects() frees owned
+                // host backing and clean up mDirectMappedGpas.
                 for (auto& [image, imageInfo] : deviceObjects.images) {
                     if (std::holds_alternative<ImageInfo::ShadowedImageMemory>(
                             imageInfo.memoryState)) {
@@ -16354,6 +16862,11 @@ class VkDecoderGlobalState::Impl {
                     "Cannot destroy Vulkan device and objects. "
                     "vkDeviceWaitIdle failed with %s [%d].",
                     string_VkResult(res), res);
+                for (auto& [memory, memoryInfo] : deviceObjects.memories) {
+                    if (memoryInfo.directMapped) {
+                        unmapDirectMappedMemory(memoryInfo);
+                    }
+                }
                 return;
             }
             if (res == VK_ERROR_DEVICE_LOST) {
@@ -16789,6 +17302,12 @@ class VkDecoderGlobalState::Impl {
     std::unordered_map<VkDescriptorUpdateTemplate, DescriptorUpdateTemplateInfo>
         mDescriptorUpdateTemplateInfo GUARDED_BY(mMutex);
     std::unordered_map<VkDeviceMemory, MemoryInfo> mMemoryInfo GUARDED_BY(mMutex);
+    // Leaf lock protecting live/in-teardown direct-mapped GPA ranges. May be
+    // taken inside or outside mMutex, and must never be held across VM or
+    // address-space callbacks.
+    std::mutex mDirectMappedGpasMutex;
+    std::map<uint64_t, std::shared_ptr<DirectMapState>> mDirectMappedGpas
+        GUARDED_BY(mDirectMappedGpasMutex);
     std::unordered_map<VkFence, FenceInfo> mFenceInfo GUARDED_BY(mMutex);
     std::unordered_map<VkFramebuffer, FramebufferInfo> mFramebufferInfo GUARDED_BY(mMutex);
     std::unordered_map<VkImage, ImageInfo> mImageInfo GUARDED_BY(mMutex);

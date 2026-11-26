@@ -173,18 +173,24 @@ class AddressSpaceDeviceState {
     }
 
     void runDeallocationCallbacks(uint64_t gpa) {
-        std::lock_guard<std::mutex> lock(mContextsMutex);
+        std::vector<DeallocationCallbackEntry> callbacks;
+        {
+            std::lock_guard<std::mutex> lock(mContextsMutex);
 
-        auto it = mDeallocationCallbacks.find(gpa);
-        if (it == mDeallocationCallbacks.end()) return;
+            auto it = mDeallocationCallbacks.find(gpa);
+            if (it == mDeallocationCallbacks.end()) return;
 
-        auto& callbacks = it->second;
-
-        for (auto& entry: callbacks) {
-            entry.func(entry.context, gpa);
+            callbacks = std::move(it->second);
+            mDeallocationCallbacks.erase(it);
         }
 
-        mDeallocationCallbacks.erase(gpa);
+        // Invoke callbacks after dropping mContextsMutex to avoid re-entrancy
+        // and lock-order inversion with external VM locks.
+        for (auto& entry : callbacks) {
+            if (entry.func) {
+                entry.func(entry.context, gpa);
+            }
+        }
     }
 
     AddressSpaceDeviceContext* handleToContext(uint32_t handle) {
