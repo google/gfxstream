@@ -28,6 +28,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -17239,6 +17240,2909 @@ TEST_F(VkDecoderGlobalStateTest,
     EXPECT_EQ(VK_SUCCESS, queryRes);
 }
 
+struct ScopedGfxstreamVmAndAsOps {
+    gfxstream_vm_ops savedVmOps;
+    address_space_device_control_ops savedAsOps;
+
+    explicit ScopedGfxstreamVmAndAsOps(const gfxstream_vm_ops& vmOps,
+                                       const address_space_device_control_ops* asOps = nullptr)
+        : savedVmOps(get_gfxstream_vm_operations()),
+          savedAsOps(get_gfxstream_address_space_ops()) {
+        set_gfxstream_vm_operations(vmOps);
+        if (asOps) {
+            set_gfxstream_address_space_ops(*asOps);
+        }
+    }
+
+    ~ScopedGfxstreamVmAndAsOps() {
+        set_gfxstream_address_space_ops(savedAsOps);
+        set_gfxstream_vm_operations(savedVmOps);
+    }
+};
+
+struct ScopedDirectMapTestCleanup {
+    std::function<void()> fn;
+    ~ScopedDirectMapTestCleanup() {
+        if (fn) fn();
+    }
+};
+
+const AddressSpaceHwFuncs* getOldCleanupPathHwFuncs() {
+    static const AddressSpaceHwFuncs kHwFuncs = {
+        .allocSharedHostRegion = nullptr,
+        .freeSharedHostRegion = nullptr,
+        .allocSharedHostRegionLocked = nullptr,
+        .freeSharedHostRegionLocked = nullptr,
+        .getPhysAddrStart = []() -> uint64_t { return 0; },
+        .getPhysAddrStartLocked = []() -> uint64_t { return 0; },
+        .getGuestPageSize = []() -> uint32_t { return 4096; },
+        .allocSharedHostRegionFixedLocked = nullptr,
+    };
+    return &kHwFuncs;
+}
+
+const AddressSpaceHwFuncs* getNewCleanupPathHwFuncs() {
+    static const AddressSpaceHwFuncs kHwFuncs = {
+        .allocSharedHostRegion = nullptr,
+        .freeSharedHostRegion = nullptr,
+        .allocSharedHostRegionLocked = nullptr,
+        .freeSharedHostRegionLocked = nullptr,
+        .getPhysAddrStart = []() -> uint64_t { return 0x100000; },
+        .getPhysAddrStartLocked = []() -> uint64_t { return 0x100000; },
+        .getGuestPageSize = []() -> uint32_t { return 4096; },
+        .allocSharedHostRegionFixedLocked = nullptr,
+    };
+    return &kHwFuncs;
+}
+
+struct DirectMapEventRecorder {
+    struct Entry {
+        std::string kind;
+        uint64_t gpa = 0;
+        void* hva = nullptr;
+        uint64_t size = 0;
+        VkDevice device = VK_NULL_HANDLE;
+    };
+    std::mutex mutex;
+    std::vector<Entry> events;
+
+    void record(std::string kind, uint64_t gpa = 0, void* hva = nullptr, uint64_t size = 0,
+                VkDevice device = VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lock(mutex);
+        events.push_back(Entry{std::move(kind), gpa, hva, size, device});
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lock(mutex);
+        events.clear();
+    }
+
+    std::vector<Entry> snapshot() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return events;
+    }
+
+    int count(const std::string& kind) {
+        std::lock_guard<std::mutex> lock(mutex);
+        int n = 0;
+        for (const auto& e : events) {
+            if (e.kind == kind) ++n;
+        }
+        return n;
+    }
+
+    int countForDevice(const std::string& kind, VkDevice device) {
+        std::lock_guard<std::mutex> lock(mutex);
+        int n = 0;
+        for (const auto& e : events) {
+            if (e.kind == kind && e.device == device) ++n;
+        }
+        return n;
+    }
+
+    int unmapCountAt(uint64_t gpa) {
+        std::lock_guard<std::mutex> lock(mutex);
+        int n = 0;
+        for (const auto& e : events) {
+            if (e.kind == "unmap" && e.gpa == gpa) ++n;
+        }
+        return n;
+    }
+};
+
+struct DirectMapMockMem {
+    VkDeviceMemory boxed = VK_NULL_HANDLE;
+    VkDeviceMemory unboxed = VK_NULL_HANDLE;
+};
+
+class VkDecoderGlobalStateDirectMapTest : public ::testing::Test {
+   protected:
+    static void SetUpTestSuite() {
+        ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+            << "Failed to configure graphics test environment";
+    }
+
+    void SetUp() override {
+        mBaselineHandles = sBoxedHandleManager.getHandlesCount();
+        mVk = vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+        ASSERT_NE(mVk, nullptr);
+        sRecorder = nullptr;
+        sNextMemId = 0xb100'0000ULL;
+        sForcedRawMemHandle = VK_NULL_HANDLE;
+        sNextMappedPtr = nullptr;
+        sRealDeviceDispatches.clear();
+    }
+
+    void TearDown() override {
+        resetGlobalState();
+        sRecorder = nullptr;
+        sRealDeviceDispatches.clear();
+        EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+    }
+
+    void initGlobalState(bool glDirectMemEnabled, bool vulkanSnapshotsEnabled = false) {
+        resetGlobalState();
+        gfxstream::host::FeatureSet features;
+        features.GlDirectMem.setEnabled(glDirectMemEnabled);
+        features.VulkanSnapshots.setEnabled(vulkanSnapshotsEnabled);
+        features.VulkanQueueSubmitWithCommands.setEnabled(false);
+
+        gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+        mVkEmu = VkEmulation::create(mVk, {}, features);
+        ASSERT_NE(mVkEmu, nullptr);
+
+        VkDecoderGlobalState::initialize(mVkEmu.get());
+        mState = VkDecoderGlobalState::get();
+        ASSERT_NE(mState, nullptr);
+
+        mThreadInfo = std::make_unique<RenderThreadInfoVk>();
+        mThreadInfo->ctx_id = 1;
+    }
+
+    void resetGlobalState() {
+        for (VkDevice boxedDev : mExtraDevices) {
+            if (boxedDev != VK_NULL_HANDLE && mState) {
+                mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDev,
+                                           nullptr);
+            }
+        }
+        mExtraDevices.clear();
+        if (mBoxedDevice != VK_NULL_HANDLE && mState) {
+            mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+            mBoxedDevice = VK_NULL_HANDLE;
+        }
+        if (mBoxedInstance != VK_NULL_HANDLE && mState) {
+            mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance,
+                                         nullptr);
+            mBoxedInstance = VK_NULL_HANDLE;
+        }
+        mBoxedPhysDev = VK_NULL_HANDLE;
+        mHostVisibleMemTypeIdx = UINT32_MAX;
+        mThreadInfo.reset();
+        if (mState) {
+            VkDecoderGlobalState::reset();
+            mState = nullptr;
+        }
+        mVkEmu.reset();
+    }
+
+    void createInstanceAndPhysDev() {
+        const VkApplicationInfo appInfo = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "VkDecoderGlobalStateDirectMapTest",
+            .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+            .pEngineName = "gfxstream",
+            .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+            .apiVersion = VK_API_VERSION_1_1,
+        };
+        const VkInstanceCreateInfo instanceCi = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &appInfo,
+        };
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateInstance(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          &instanceCi, nullptr, &mBoxedInstance));
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedInstance);
+
+        uint32_t physDevCount = 0;
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkEnumeratePhysicalDevices(&mPool, kInvalidSnapshotApiCallHandle,
+                                                        mBoxedInstance, &physDevCount, nullptr));
+        ASSERT_GT(physDevCount, 0u);
+        std::vector<VkPhysicalDevice> physDevs(physDevCount, VK_NULL_HANDLE);
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkEnumeratePhysicalDevices(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance,
+                                  &physDevCount, physDevs.data()));
+        mBoxedPhysDev = physDevs[0];
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedPhysDev);
+
+        VkPhysicalDeviceMemoryProperties memProps = {};
+        mState->on_vkGetPhysicalDeviceMemoryProperties(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedPhysDev, &memProps);
+        mHostVisibleMemTypeIdx = UINT32_MAX;
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+            if (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+                mHostVisibleMemTypeIdx = i;
+                break;
+            }
+        }
+        ASSERT_NE(UINT32_MAX, mHostVisibleMemTypeIdx);
+    }
+
+    VkDevice createMockedDevice(bool trackInPrimary = true) {
+        const float queuePriority = 1.0f;
+        const VkDeviceQueueCreateInfo queueCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = 0,
+            .queueCount = 1,
+            .pQueuePriorities = &queuePriority,
+        };
+        const VkDeviceCreateInfo deviceCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount = 1,
+            .pQueueCreateInfos = &queueCi,
+        };
+        VkDevice boxedDevice = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS,
+                  mState->on_vkCreateDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedPhysDev,
+                                            &deviceCi, nullptr, &boxedDevice));
+        EXPECT_NE(VK_NULL_HANDLE, boxedDevice);
+        if (trackInPrimary) {
+            mBoxedDevice = boxedDevice;
+        } else {
+            mExtraDevices.push_back(boxedDevice);
+        }
+
+        const VkDevice unboxedDev = unbox_VkDevice(Boxed<VkDevice>(boxedDevice));
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(boxedDevice));
+        EXPECT_NE(nullptr, deviceVk);
+        sRealDeviceDispatches[unboxedDev] = *deviceVk;
+        deviceVk->vkSetDebugUtilsObjectNameEXT = nullptr;
+        deviceVk->vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo*,
+                                        const VkAllocationCallbacks*,
+                                        VkDeviceMemory* pMemory) -> VkResult {
+            if (sForcedRawMemHandle != VK_NULL_HANDLE) {
+                *pMemory = sForcedRawMemHandle;
+            } else {
+                *pMemory = reinterpret_cast<VkDeviceMemory>(sNextMemId.fetch_add(1));
+            }
+            return VK_SUCCESS;
+        };
+        deviceVk->vkMapMemory = [](VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize,
+                                   VkMemoryMapFlags, void** ppData) -> VkResult {
+            *ppData = sNextMappedPtr;
+            return VK_SUCCESS;
+        };
+        deviceVk->vkUnmapMemory = [](VkDevice device, VkDeviceMemory) {
+            if (sRecorder) {
+                sRecorder->record("vkUnmapMemory", 0, nullptr, 0, device);
+            }
+        };
+        deviceVk->vkFreeMemory = [](VkDevice device, VkDeviceMemory, const VkAllocationCallbacks*) {
+            if (sRecorder) {
+                sRecorder->record("vkFreeMemory", 0, nullptr, 0, device);
+            }
+        };
+        return boxedDevice;
+    }
+
+    DirectMapMockMem allocateMockMemory(VkDevice boxedDevice, VkDeviceSize size, void* hostPtr,
+                                        bool createUnmapped = false,
+                                        VkDeviceMemory forcedRawHandle = VK_NULL_HANDLE) {
+        sNextMappedPtr = hostPtr;
+        sForcedRawMemHandle = forcedRawHandle;
+        VkCreateBlobGOOGLE blobInfo = {
+            .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+            .pNext = nullptr,
+            .blobMem = STREAM_BLOB_MEM_HOST3D,
+            .blobFlags = 0,
+            .blobId = ++mNextBlobId,
+        };
+        VkMemoryAllocateInfo allocInfo = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = createUnmapped ? &blobInfo : nullptr,
+            .allocationSize = size,
+            .memoryTypeIndex = mHostVisibleMemTypeIdx,
+        };
+        DirectMapMockMem mem;
+        EXPECT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          boxedDevice, &allocInfo, nullptr,
+                                                          &mem.boxed));
+        sForcedRawMemHandle = VK_NULL_HANDLE;
+        mem.unboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(mem.boxed));
+        return mem;
+    }
+
+    void freeMockMemory(VkDevice boxedDevice, DirectMapMockMem& mem) {
+        mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, mem.unboxed,
+                                nullptr);
+        if (mem.boxed != VK_NULL_HANDLE) {
+            delete_VkDeviceMemory(Boxed<VkDeviceMemory>(mem.boxed));
+            mem.boxed = VK_NULL_HANDLE;
+        }
+    }
+
+    struct SnapshotSession {
+        VkDecoderGlobalStateDirectMapTest* fixture = nullptr;
+        gfxstream::host::FeatureSet features;
+        VkDecoder decoder;
+        std::shared_ptr<ProcessResources> resources;
+        GfxApiLogger logger;
+        std::atomic<bool> shouldExit{false};
+        VkDecoderContext ctx = {};
+        uint64_t instRaw = 0;
+        uint64_t physDevRaw = 0;
+        uint64_t devRaw = 0;
+
+        explicit SnapshotSession(VkDecoderGlobalStateDirectMapTest* f, const char* name)
+            : fixture(f) {
+            features.GlDirectMem.setEnabled(true);
+            features.VulkanSnapshots.setEnabled(true);
+            features.VulkanQueueSubmitWithCommands.setEnabled(false);
+            resources = ProcessResources::create();
+            ctx = {
+                .processName = name,
+                .gfxApiLogger = &logger,
+                .shouldExit = &shouldExit,
+            };
+        }
+
+        std::vector<uint8_t> sendPacket(uint32_t opcode,
+                                        const std::function<void(VulkanStream&)>& writePayload) {
+            RecordingIOStream payloadIo;
+            VulkanStream payloadStream(&payloadIo, features);
+            writePayload(payloadStream);
+            payloadStream.commitWrite();
+
+            const uint32_t packetLen = static_cast<uint32_t>(8 + payloadIo.bytes().size());
+            std::vector<uint8_t> pkt(packetLen);
+            std::memcpy(pkt.data(), &opcode, 4);
+            std::memcpy(pkt.data() + 4, &packetLen, 4);
+            if (!payloadIo.bytes().empty()) {
+                std::memcpy(pkt.data() + 8, payloadIo.bytes().data(), payloadIo.bytes().size());
+            }
+
+            RecordingIOStream replyIo;
+            const size_t consumed =
+                decoder.decode(pkt.data(), pkt.size(), &replyIo, resources.get(), ctx);
+            EXPECT_EQ(pkt.size(), consumed);
+            return replyIo.bytes();
+        }
+
+        void createInstanceAndDevice(const char* appName) {
+            ASSERT_NE(resources, nullptr);
+            VkApplicationInfo appInfo = {
+                .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                .pApplicationName = appName,
+                .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+                .pEngineName = "gfxstream",
+                .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+                .apiVersion = VK_API_VERSION_1_1,
+            };
+            VkInstanceCreateInfo instCi = {
+                .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                .pApplicationInfo = &appInfo,
+            };
+            auto reply = sendPacket(OP_vkCreateInstance, [&](VulkanStream& s) {
+                marshal_VkInstanceCreateInfo(&s, VK_STRUCTURE_TYPE_MAX_ENUM, &instCi);
+                s.putBe64(0);
+                s.putBe64(0);
+            });
+            VkResult vkRes = VK_ERROR_UNKNOWN;
+            std::memcpy(&instRaw, reply.data(), sizeof(instRaw));
+            std::memcpy(&vkRes, reply.data() + sizeof(instRaw), sizeof(vkRes));
+            ASSERT_EQ(VK_SUCCESS, vkRes);
+            fixture->mBoxedInstance = reinterpret_cast<VkInstance>(instRaw);
+
+            reply = sendPacket(OP_vkEnumeratePhysicalDevices, [&](VulkanStream& s) {
+                s.write(&instRaw, sizeof(instRaw));
+                s.putBe64(1);
+                uint32_t one = 1;
+                s.write(&one, sizeof(one));
+                s.putBe64(1);
+                s.putBe64(0);
+            });
+            std::memcpy(&physDevRaw, reply.data() + 8 + 4 + 8, sizeof(physDevRaw));
+            fixture->mBoxedPhysDev = reinterpret_cast<VkPhysicalDevice>(physDevRaw);
+
+            VkPhysicalDeviceMemoryProperties memProps = {};
+            fixture->mState->on_vkGetPhysicalDeviceMemoryProperties(
+                &fixture->mPool, kInvalidSnapshotApiCallHandle, fixture->mBoxedPhysDev, &memProps);
+            for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+                if (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+                    fixture->mHostVisibleMemTypeIdx = i;
+                    break;
+                }
+            }
+            ASSERT_NE(UINT32_MAX, fixture->mHostVisibleMemTypeIdx);
+
+            float priority = 1.0f;
+            VkDeviceQueueCreateInfo qCi = {
+                .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                .queueFamilyIndex = 0,
+                .queueCount = 1,
+                .pQueuePriorities = &priority,
+            };
+            VkDeviceCreateInfo devCi = {
+                .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                .queueCreateInfoCount = 1,
+                .pQueueCreateInfos = &qCi,
+            };
+            reply = sendPacket(OP_vkCreateDevice, [&](VulkanStream& s) {
+                s.write(&physDevRaw, sizeof(physDevRaw));
+                marshal_VkDeviceCreateInfo(&s, VK_STRUCTURE_TYPE_MAX_ENUM, &devCi);
+                s.putBe64(0);
+                s.putBe64(0);
+            });
+            std::memcpy(&devRaw, reply.data(), sizeof(devRaw));
+            std::memcpy(&vkRes, reply.data() + sizeof(devRaw), sizeof(vkRes));
+            ASSERT_EQ(VK_SUCCESS, vkRes);
+            fixture->mBoxedDevice = reinterpret_cast<VkDevice>(devRaw);
+        }
+
+        uint64_t allocateMemory(VkDeviceSize size) {
+            VkMemoryAllocateInfo allocCi = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = size,
+                .memoryTypeIndex = fixture->mHostVisibleMemTypeIdx,
+            };
+            auto allocReply = sendPacket(OP_vkAllocateMemory, [&](VulkanStream& s) {
+                s.write(&devRaw, sizeof(devRaw));
+                marshal_VkMemoryAllocateInfo(&s, VK_STRUCTURE_TYPE_MAX_ENUM, &allocCi);
+                s.putBe64(0);
+                s.putBe64(0);
+            });
+            uint64_t memRaw = 0;
+            VkResult res = VK_ERROR_UNKNOWN;
+            std::memcpy(&memRaw, allocReply.data(), sizeof(memRaw));
+            std::memcpy(&res, allocReply.data() + sizeof(memRaw), sizeof(res));
+            EXPECT_EQ(VK_SUCCESS, res);
+            return memRaw;
+        }
+
+        VkResult mapDirect(uint64_t memRaw, uint64_t gpa) {
+            auto mapReply = sendPacket(OP_vkMapMemoryIntoAddressSpaceGOOGLE, [&](VulkanStream& s) {
+                s.write(&devRaw, sizeof(devRaw));
+                s.write(&memRaw, sizeof(memRaw));
+                s.putBe64(1);
+                s.write(&gpa, sizeof(gpa));
+            });
+            VkResult res = VK_ERROR_UNKNOWN;
+            EXPECT_GE(mapReply.size(), 8 + 8 + sizeof(VkResult));
+            std::memcpy(&res, mapReply.data() + 16, sizeof(res));
+            return res;
+        }
+    };
+
+    void untrackDevice(VkDevice boxedDevice) {
+        if (mBoxedDevice == boxedDevice) {
+            mBoxedDevice = VK_NULL_HANDLE;
+        }
+        mExtraDevices.erase(std::remove(mExtraDevices.begin(), mExtraDevices.end(), boxedDevice),
+                            mExtraDevices.end());
+    }
+
+    uint64_t mBaselineHandles = 0;
+    VulkanDispatch* mVk = nullptr;
+    std::unique_ptr<VkEmulation> mVkEmu;
+    VkDecoderGlobalState* mState = nullptr;
+    std::unique_ptr<RenderThreadInfoVk> mThreadInfo;
+    gfxstream::base::BumpPool mPool;
+    VkInstance mBoxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice mBoxedPhysDev = VK_NULL_HANDLE;
+    VkDevice mBoxedDevice = VK_NULL_HANDLE;
+    std::vector<VkDevice> mExtraDevices;
+    uint32_t mHostVisibleMemTypeIdx = UINT32_MAX;
+    uint64_t mNextBlobId = 9000;
+
+    static inline DirectMapEventRecorder* sRecorder = nullptr;
+    static inline std::atomic<uint64_t> sNextMemId{0xb100'0000ULL};
+    static inline VkDeviceMemory sForcedRawMemHandle = VK_NULL_HANDLE;
+    static inline void* sNextMappedPtr = nullptr;
+    static inline std::unordered_map<VkDevice, VulkanDispatch> sRealDeviceDispatches;
+};
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, RejectsDisabledFeatureNullPtrZeroArgsOverflowAndRemap) {
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7f20'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x2000'0000ULL);
+    void* const validPtr = reinterpret_cast<void*>(kHostBase);
+    const uint64_t pageSize = gfxstream::host::get_gfxstream_guest_page_size();
+
+    // GlDirectMem disabled must fail closed without touching VM mappings.
+    {
+        initGlobalState(/*glDirectMemEnabled=*/false);
+        createInstanceAndPhysDev();
+        createMockedDevice();
+        DirectMapMockMem disabledMem = allocateMockMemory(mBoxedDevice, 2 * pageSize, validPtr);
+
+        uint64_t addr = 0x4000'0000ULL;
+        EXPECT_EQ(VK_ERROR_FEATURE_NOT_PRESENT,
+                  mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                      &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, disabledMem.unboxed,
+                      &addr));
+        EXPECT_EQ(0x4000'0000ULL, addr);
+        EXPECT_EQ(0, recorder.count("map"));
+        freeMockMemory(mBoxedDevice, disabledMem);
+        resetGlobalState();
+    }
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+    createMockedDevice();
+
+    DirectMapMockMem unmappedMem =
+        allocateMockMemory(mBoxedDevice, pageSize, nullptr, /*createUnmapped=*/true);
+    DirectMapMockMem zeroSizeMem = allocateMockMemory(mBoxedDevice, 0, validPtr);
+    DirectMapMockMem lowPtrMem =
+        allocateMockMemory(mBoxedDevice, pageSize, reinterpret_cast<void*>(static_cast<uintptr_t>(0x80)));
+    DirectMapMockMem overflowSizeMem =
+        allocateMockMemory(mBoxedDevice, std::numeric_limits<VkDeviceSize>::max(), validPtr);
+    DirectMapMockMem memA = allocateMockMemory(mBoxedDevice, 2 * pageSize, validPtr);
+    DirectMapMockMem memB = allocateMockMemory(mBoxedDevice, 2 * pageSize, validPtr);
+
+    // Non-HOST_VISIBLE / unmapped memory (ptr == nullptr).
+    uint64_t addr = 0x4000'0000ULL;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, unmappedMem.unboxed,
+                                                           &addr));
+
+    // Zero gpa, unaligned gpa, zero size, page-aligned-null ptr, size overflow, and GPA overflow.
+    uint64_t zeroAddr = 0;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, memA.unboxed, &zeroAddr));
+    uint64_t unalignedHalfPage = 0x4000'0000ULL + (pageSize / 2);
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, memA.unboxed,
+                                                           &unalignedHalfPage));
+    uint64_t unalignedByte = 0x4000'0000ULL + 1;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, memA.unboxed,
+                                                           &unalignedByte));
+    addr = 0x4000'0000ULL;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, zeroSizeMem.unboxed,
+                                                           &addr));
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, lowPtrMem.unboxed,
+                                                           &addr));
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, overflowSizeMem.unboxed,
+                                                           &addr));
+    uint64_t wrappingAddr = std::numeric_limits<uint64_t>::max() - (pageSize - 1);
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, memA.unboxed,
+                                                           &wrappingAddr));
+    EXPECT_EQ(0, recorder.count("map"));
+
+    // Valid map of memA at [kGpaA, kGpaA + 2 * pageSize).
+    const uint64_t kGpaA = 0x4000'0000ULL + pageSize;
+    addr = kGpaA;
+    EXPECT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, memA.unboxed,
+                              &addr));
+    EXPECT_EQ(0ULL, addr);
+    EXPECT_EQ(1, recorder.count("map"));
+
+    // Re-mapping already direct-mapped memory at either the same or a new GPA is rejected
+    // without invoking map_user_memory again.
+    uint64_t sameAddr = kGpaA;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, memA.unboxed, &sameAddr));
+    uint64_t otherAddr = 0x5000'0000ULL;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, memA.unboxed, &otherAddr));
+
+    // Mapping a different VkDeviceMemory to an exact or overlapping page-aligned GPA range is
+    // rejected.
+    uint64_t overlapExact = kGpaA;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, memB.unboxed,
+                                                           &overlapExact));
+    uint64_t overlapTail = kGpaA + pageSize;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, memB.unboxed,
+                                                           &overlapTail));
+    uint64_t overlapBefore = kGpaA - pageSize;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, memB.unboxed,
+                                                           &overlapBefore));
+    EXPECT_EQ(1, recorder.count("map"));
+
+    // Clean up memA so its registered deallocation callback is drained and kGpaA becomes reusable.
+    freeMockMemory(mBoxedDevice, memA);
+    EXPECT_EQ(1, recorder.count("unmap"));
+    EXPECT_EQ(1, recorder.unmapCountAt(kGpaA));
+
+    addr = kGpaA;
+    EXPECT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, memB.unboxed,
+                              &addr));
+    freeMockMemory(mBoxedDevice, memB);
+    EXPECT_EQ(2, recorder.count("unmap"));
+
+    freeMockMemory(mBoxedDevice, unmappedMem);
+    freeMockMemory(mBoxedDevice, zeroSizeMem);
+    freeMockMemory(mBoxedDevice, lowPtrMem);
+    freeMockMemory(mBoxedDevice, overflowSizeMem);
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, FreeWithoutDeallocateBlockUnmapsBeforeVkFreeMemory) {
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+    createMockedDevice();
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7f30'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x3000'0000ULL);
+    constexpr uint64_t kGpa = 0x6000'0000ULL;
+    DirectMapMockMem mem1 =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+
+    uint64_t addr = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem1.unboxed,
+                              &addr));
+
+    // Malicious or normal guest frees memory BEFORE calling DEALLOCATE_BLOCK.
+    freeMockMemory(mBoxedDevice, mem1);
+
+    const auto events = recorder.snapshot();
+    ASSERT_EQ(4u, events.size());
+    EXPECT_EQ("map", events[0].kind);
+    EXPECT_EQ(kGpa, events[0].gpa);
+    EXPECT_EQ(4096u, events[0].size);
+    EXPECT_EQ("unmap", events[1].kind);
+    EXPECT_EQ(kGpa, events[1].gpa);
+    EXPECT_EQ(4096u, events[1].size);
+    EXPECT_EQ("vkUnmapMemory", events[2].kind);
+    EXPECT_EQ("vkFreeMemory", events[3].kind);
+
+    // A subsequent guest DEALLOCATE_BLOCK must be an idempotent no-op (no double unmap).
+    get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa);
+    EXPECT_EQ(1, recorder.count("unmap"));
+
+    // The same GPA can now be mapped and freed again cleanly without leaking callbacks.
+    DirectMapMockMem mem2 =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+    addr = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem2.unboxed,
+                              &addr));
+    freeMockMemory(mBoxedDevice, mem2);
+    EXPECT_EQ(2, recorder.count("unmap"));
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, DeallocateBlockBeforeFreeDoesNotDisturbReusedGpa) {
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+    createMockedDevice();
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7f40'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x4000'0000ULL);
+    constexpr uint64_t kGpa = 0x7000'0000ULL;
+    DirectMapMockMem mem1 =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+    DirectMapMockMem mem2 =
+        allocateMockMemory(mBoxedDevice, 8192, reinterpret_cast<void*>(kHostBase + 0x10000));
+
+    uint64_t addr1 = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem1.unboxed,
+                              &addr1));
+
+    // Guest deallocates block BEFORE freeing mem1.
+    get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa);
+    EXPECT_EQ(1, recorder.count("unmap"));
+
+    // Guest reuses the freed GPA for mem2 while mem1 is not yet freed.
+    uint64_t addr2 = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem2.unboxed,
+                              &addr2));
+
+    // Freeing stale mem1 must NOT double-unmap or fire mem2's deallocation callback.
+    freeMockMemory(mBoxedDevice, mem1);
+    EXPECT_EQ(1, recorder.count("unmap"));
+
+    // Now freeing mem2 tears down mem2's mapping cleanly.
+    freeMockMemory(mBoxedDevice, mem2);
+    const auto events = recorder.snapshot();
+    EXPECT_EQ(2, recorder.count("unmap"));
+    ASSERT_GE(events.size(), 3u);
+    EXPECT_EQ(8192u, events[events.size() - 3].size);
+    EXPECT_EQ("unmap", events[events.size() - 3].kind);
+    EXPECT_EQ("vkUnmapMemory", events[events.size() - 2].kind);
+    EXPECT_EQ("vkFreeMemory", events[events.size() - 1].kind);
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, OldCleanupPathAndDeviceTeardownUnmapBeforeFree) {
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+    };
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7f50'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x5000'0000ULL);
+
+    // 1. Old memory cleanup path (getPhysAddrStartLocked() == 0, no deallocation callback).
+    {
+        address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+        asOps.control_get_hw_funcs = getOldCleanupPathHwFuncs;
+        ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+        initGlobalState(/*glDirectMemEnabled=*/true);
+        createInstanceAndPhysDev();
+        createMockedDevice();
+        DirectMapMockMem mem =
+            allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+        uint64_t addr = 0x8000'0000ULL;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem.unboxed,
+                                  &addr));
+        freeMockMemory(mBoxedDevice, mem);
+        EXPECT_EQ(1, recorder.count("unmap"));
+        const auto events = recorder.snapshot();
+        ASSERT_EQ(4u, events.size());
+        EXPECT_EQ("map", events[0].kind);
+        EXPECT_EQ("unmap", events[1].kind);
+        EXPECT_EQ("vkUnmapMemory", events[2].kind);
+        EXPECT_EQ("vkFreeMemory", events[3].kind);
+        resetGlobalState();
+    }
+
+    // 2. Device teardown with un-freed directMapped memory on new cleanup path.
+    {
+        recorder.clear();
+        address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+        asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+        ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+        initGlobalState(/*glDirectMemEnabled=*/true);
+        createInstanceAndPhysDev();
+        createMockedDevice();
+        DirectMapMockMem mem =
+            allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+
+        constexpr uint64_t kGpa = 0x8100'0000ULL;
+        uint64_t addr = kGpa;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem.unboxed,
+                                  &addr));
+
+        mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+        mBoxedDevice = VK_NULL_HANDLE;
+
+        const auto events = recorder.snapshot();
+        ASSERT_EQ(4u, events.size());
+        EXPECT_EQ("map", events[0].kind);
+        EXPECT_EQ("unmap", events[1].kind);
+        EXPECT_EQ(kGpa, events[1].gpa);
+        EXPECT_EQ("vkUnmapMemory", events[2].kind);
+        EXPECT_EQ("vkFreeMemory", events[3].kind);
+
+        // GPA is free to be reused on a new device.
+        createMockedDevice();
+        DirectMapMockMem mem2 =
+            allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+        addr = kGpa;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem2.unboxed,
+                                  &addr));
+        freeMockMemory(mBoxedDevice, mem2);
+        EXPECT_EQ(2, recorder.count("unmap"));
+    }
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, ConcurrentDeallocateWaitsForInFlightUnmapBeforeVkFree) {
+    struct BarrierState {
+        std::mutex m;
+        std::condition_variable cv;
+        bool unmapEntered = false;
+        bool allowUnmapFinish = false;
+        std::atomic<bool> unmapDone{false};
+        std::atomic<bool> vkFreeSawUnmapDone{false};
+        std::atomic<int> unmapCalls{0};
+    };
+    static BarrierState* sBarrier = nullptr;
+    BarrierState barrier;
+    sBarrier = &barrier;
+
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t, void*, uint64_t) {};
+    vmOps.unmap_user_memory = [](uint64_t, uint64_t) {
+        sBarrier->unmapCalls.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(sBarrier->m);
+            sBarrier->unmapEntered = true;
+        }
+        sBarrier->cv.notify_all();
+        std::unique_lock<std::mutex> lock(sBarrier->m);
+        sBarrier->cv.wait(lock, [] { return sBarrier->allowUnmapFinish; });
+        sBarrier->unmapDone.store(true, std::memory_order_release);
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+    createMockedDevice();
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(nullptr, deviceVk);
+    deviceVk->vkUnmapMemory = [](VkDevice, VkDeviceMemory) {
+        EXPECT_TRUE(sBarrier->unmapDone.load(std::memory_order_acquire));
+    };
+    deviceVk->vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
+        sBarrier->vkFreeSawUnmapDone.store(sBarrier->unmapDone.load(std::memory_order_acquire),
+                                           std::memory_order_release);
+    };
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7f60'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x6000'0000ULL);
+    DirectMapMockMem mem =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+
+    constexpr uint64_t kGpa = 0x8200'0000ULL;
+    uint64_t addr = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem.unboxed,
+                              &addr));
+
+    // Start guest DEALLOCATE_BLOCK; pause it mid-unmap_user_memory.
+    std::thread deallocThread;
+    std::thread freeThread;
+    ScopedDirectMapTestCleanup threadGuard{[&]() {
+        {
+            std::lock_guard<std::mutex> lock(barrier.m);
+            barrier.allowUnmapFinish = true;
+        }
+        barrier.cv.notify_all();
+        if (deallocThread.joinable()) deallocThread.join();
+        if (freeThread.joinable()) freeThread.join();
+        sBarrier = nullptr;
+    }};
+
+    deallocThread = std::thread(
+        [&]() { get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa); });
+    {
+        std::unique_lock<std::mutex> lock(barrier.m);
+        ASSERT_TRUE(barrier.cv.wait_for(lock, std::chrono::seconds(5),
+                                        [&]() { return barrier.unmapEntered; }));
+    }
+
+    // Start on_vkFreeMemory concurrently: it must wait until unmap_user_memory completes.
+    std::atomic<bool> freeDone{false};
+    freeThread = std::thread([&]() {
+        gfxstream::base::BumpPool localPool;
+        mState->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                mem.unboxed, nullptr);
+        freeDone.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_FALSE(freeDone.load(std::memory_order_acquire));
+
+    {
+        std::lock_guard<std::mutex> lock(barrier.m);
+        barrier.allowUnmapFinish = true;
+    }
+    barrier.cv.notify_all();
+
+    deallocThread.join();
+    freeThread.join();
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(mem.boxed));
+
+    EXPECT_EQ(1, barrier.unmapCalls.load());
+    EXPECT_TRUE(barrier.vkFreeSawUnmapDone.load());
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, RunDeallocationCallbacksDropsLockBeforeInvoking) {
+    constexpr uint64_t kGpa = 0x8300'0000ULL;
+    constexpr uint64_t kReenterGpa = 0x8300'1000ULL;
+    static int sOuterCalls = 0;
+    static int sInnerCalls = 0;
+    sOuterCalls = 0;
+    sInnerCalls = 0;
+
+    const auto& asOps = get_gfxstream_address_space_ops();
+    asOps.register_deallocation_callback(nullptr, kGpa, [](void*, uint64_t) {
+        ++sOuterCalls;
+        // Re-entering register/run inside the callback would deadlock if
+        // mContextsMutex were still held across callback execution.
+        const auto& ops = get_gfxstream_address_space_ops();
+        ops.register_deallocation_callback(nullptr, kReenterGpa,
+                                           [](void*, uint64_t) { ++sInnerCalls; });
+        ops.run_deallocation_callbacks(kReenterGpa);
+    });
+
+    asOps.run_deallocation_callbacks(kGpa);
+    EXPECT_EQ(1, sOuterCalls);
+    EXPECT_EQ(1, sInnerCalls);
+
+    // Second run is a no-op.
+    asOps.run_deallocation_callbacks(kGpa);
+    EXPECT_EQ(1, sOuterCalls);
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, DeallocationCallbackDoesNotBlockOnInFlightFreeUnmap) {
+    struct SyncState {
+        std::mutex vmLock;  // Simulates QEMU's BQL / VmLock.
+        std::atomic<bool> unmapStarted{false};
+        std::atomic<int> unmapCalls{0};
+        void* capturedCtx = nullptr;
+        address_space_device_deallocation_callback_t capturedFn = nullptr;
+        uint64_t capturedGpa = 0;
+    };
+    static SyncState* sSync = nullptr;
+    SyncState sync;
+    sSync = &sync;
+
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t, void*, uint64_t) {};
+    vmOps.unmap_user_memory = [](uint64_t, uint64_t) {
+        sSync->unmapStarted.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(sSync->vmLock);
+        sSync->unmapCalls.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    asOps.register_deallocation_callback =
+        [](void* ctx, uint64_t gpa, address_space_device_deallocation_callback_t fn) {
+            sSync->capturedCtx = ctx;
+            sSync->capturedFn = fn;
+            sSync->capturedGpa = gpa;
+        };
+    // Simulate a guest DEALLOCATE_BLOCK that popped the callback entry right
+    // before freeMemory() ran run_deallocation_callbacks().
+    asOps.run_deallocation_callbacks = [](uint64_t) {};
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+    createMockedDevice();
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7f70'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x7000'0000ULL);
+    DirectMapMockMem mem =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+
+    constexpr uint64_t kGpa = 0x8400'0000ULL;
+    uint64_t addr = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem.unboxed,
+                              &addr));
+    ASSERT_NE(nullptr, sync.capturedFn);
+
+    std::thread freeThread;
+    {
+        // Hold simulated VmLock (BQL) on the MMIO thread.
+        std::lock_guard<std::mutex> lock(sync.vmLock);
+        freeThread = std::thread([&]() {
+            gfxstream::base::BumpPool localPool;
+            mState->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                    mem.unboxed, nullptr);
+        });
+        const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!sync.unmapStarted.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < startDeadline) {
+            std::this_thread::yield();
+        }
+        EXPECT_TRUE(sync.unmapStarted.load(std::memory_order_acquire));
+        // Now freeThread owns kUnmapping and is blocked waiting for vmLock (BQL).
+        // The popped callback running under vmLock MUST NOT wait for freeThread.
+        sync.capturedFn(sync.capturedCtx, sync.capturedGpa);
+    }
+
+    freeThread.join();
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(mem.boxed));
+    EXPECT_EQ(1, sync.unmapCalls.load());
+    sSync = nullptr;
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, DeviceTeardownWaitIdleFailureAndClearLockedUnmap) {
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+    };
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7f80'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x8000'0000ULL);
+
+    // 1a. destroyDeviceObjects() early-return path (non-DEVICE_LOST vkDeviceWaitIdle failure)
+    // on both new and old cleanup paths.
+    for (bool useOldCleanupPath : {false, true}) {
+        recorder.clear();
+        address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+        asOps.control_get_hw_funcs =
+            useOldCleanupPath ? getOldCleanupPathHwFuncs : getNewCleanupPathHwFuncs;
+        ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+        initGlobalState(/*glDirectMemEnabled=*/true);
+        gfxstream::host::MemStream emptySnapshot;
+        ASSERT_TRUE(mState->save(&emptySnapshot));
+
+        createInstanceAndPhysDev();
+        createMockedDevice();
+        const VkDevice unboxedDev = unbox_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        ASSERT_NE(nullptr, deviceVk);
+        deviceVk->vkDeviceWaitIdle = [](VkDevice) -> VkResult {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+
+        const uint64_t idOffset = useOldCleanupPath ? 0x10'0000ULL : 0ULL;
+        const uint64_t kGpa = 0x8500'0000ULL + idOffset;
+        DirectMapMockMem mem1 =
+            allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+        uint64_t addr = kGpa;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem1.unboxed,
+                                  &addr));
+
+        mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+        mBoxedDevice = VK_NULL_HANDLE;
+
+        const auto events = recorder.snapshot();
+        ASSERT_EQ(2u, events.size());
+        EXPECT_EQ("map", events[0].kind);
+        EXPECT_EQ("unmap", events[1].kind);
+        EXPECT_EQ(kGpa, events[1].gpa);
+        EXPECT_EQ(0, recorder.count("vkUnmapMemory"));
+        EXPECT_EQ(0, recorder.count("vkFreeMemory"));
+
+        // Callback must already be drained (no double unmap).
+        get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa);
+        EXPECT_EQ(1, recorder.count("unmap"));
+
+        // The GPA must no longer be stuck in mDirectMappedGpas, so a subsequent map succeeds.
+        createMockedDevice();
+        DirectMapMockMem mem2 =
+            allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+        addr = kGpa;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem2.unboxed,
+                                  &addr));
+        freeMockMemory(mBoxedDevice, mem2);
+        EXPECT_EQ(2, recorder.count("unmap"));
+
+        // Clean up the second device normally, then release the first device's real driver handle
+        // skipped by the early return and clear the skipped boxed handles via empty snapshot load.
+        mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+        mBoxedDevice = VK_NULL_HANDLE;
+        auto realDestroyDev = sRealDeviceDispatches[unboxedDev].vkDestroyDevice
+                                  ? sRealDeviceDispatches[unboxedDev].vkDestroyDevice
+                                  : mVk->vkDestroyDevice;
+        realDestroyDev(unboxedDev, nullptr);
+        mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance,
+                                     nullptr);
+        mBoxedInstance = VK_NULL_HANDLE;
+        GfxApiLogger logger;
+        ASSERT_TRUE(mState->load(&emptySnapshot, logger));
+        resetGlobalState();
+    }
+
+    // 1b. VK_ERROR_DEVICE_LOST continues full cleanup and unmaps direct memory before freeing.
+    {
+        recorder.clear();
+        address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+        asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+        ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+        initGlobalState(/*glDirectMemEnabled=*/true);
+        createInstanceAndPhysDev();
+        createMockedDevice();
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        ASSERT_NE(nullptr, deviceVk);
+        deviceVk->vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_ERROR_DEVICE_LOST; };
+
+        constexpr uint64_t kGpa = 0x8650'0000ULL;
+        DirectMapMockMem mem =
+            allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+        uint64_t addr = kGpa;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem.unboxed,
+                                  &addr));
+
+        mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+        mBoxedDevice = VK_NULL_HANDLE;
+
+        const auto events = recorder.snapshot();
+        ASSERT_EQ(4u, events.size());
+        EXPECT_EQ("map", events[0].kind);
+        EXPECT_EQ("unmap", events[1].kind);
+        EXPECT_EQ(kGpa, events[1].gpa);
+        EXPECT_EQ("vkUnmapMemory", events[2].kind);
+        EXPECT_EQ("vkFreeMemory", events[3].kind);
+        resetGlobalState();
+    }
+
+    // 2. load() drains active direct-mapped memories and callbacks before clearLocked().
+    {
+        recorder.clear();
+        address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+        asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+        ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+        initGlobalState(/*glDirectMemEnabled=*/true);
+        gfxstream::host::MemStream emptySnapshot;
+        ASSERT_TRUE(mState->save(&emptySnapshot));
+
+        createInstanceAndPhysDev();
+        createMockedDevice();
+        const VkInstance unboxedInst = unbox_VkInstance(Boxed<VkInstance>(mBoxedInstance));
+        const VkDevice unboxedDev = unbox_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        VulkanDispatch* instVk = dispatch_VkInstance(Boxed<VkInstance>(mBoxedInstance));
+        auto realDestroyInst =
+            instVk->vkDestroyInstance ? instVk->vkDestroyInstance : mVk->vkDestroyInstance;
+        auto realDestroyDev = sRealDeviceDispatches[unboxedDev].vkDestroyDevice
+                                  ? sRealDeviceDispatches[unboxedDev].vkDestroyDevice
+                                  : mVk->vkDestroyDevice;
+
+        DirectMapMockMem mem =
+            allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+        constexpr uint64_t kGpa = 0x8700'0000ULL;
+        uint64_t addr = kGpa;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem.unboxed,
+                                  &addr));
+
+        GfxApiLogger logger;
+        ASSERT_TRUE(mState->load(&emptySnapshot, logger));
+        mBoxedDevice = VK_NULL_HANDLE;
+        mBoxedInstance = VK_NULL_HANDLE;
+        realDestroyDev(unboxedDev, nullptr);
+        realDestroyInst(unboxedInst, nullptr);
+
+        EXPECT_EQ(1, recorder.count("unmap"));
+
+        // Subsequent guest DEALLOCATE_BLOCK must be an idempotent no-op.
+        get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa);
+        EXPECT_EQ(1, recorder.count("unmap"));
+    }
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, UnmapNeverRunsUnderImplMutex) {
+    struct ProbeState {
+        VkDecoderGlobalState* state = nullptr;
+        std::atomic<int> unmapCalls{0};
+        std::atomic<int> unmapCallsWithMutexHeld{0};
+        std::mutex pendingThreadsMutex;
+        std::vector<std::thread> pendingProbeThreads;
+
+        void joinAll() {
+            std::vector<std::thread> toJoin;
+            {
+                std::lock_guard<std::mutex> lock(pendingThreadsMutex);
+                toJoin.swap(pendingProbeThreads);
+            }
+            for (auto& t : toJoin) {
+                if (t.joinable()) t.join();
+            }
+        }
+    };
+    static ProbeState* sProbe = nullptr;
+    ProbeState probe;
+    sProbe = &probe;
+
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t, void*, uint64_t) {};
+    vmOps.unmap_user_memory = [](uint64_t, uint64_t) {
+        sProbe->unmapCalls.fetch_add(1);
+        // Probe mMutex from another thread via a public method that acquires mMutex
+        // (getMappedHostPointer). If the caller of unmap_user_memory holds mMutex, the probe
+        // blocks until timeout instead of deadlocking the test forever.
+        auto done = std::make_shared<std::promise<void>>();
+        auto future = done->get_future();
+        VkDecoderGlobalState* state = sProbe->state;
+        std::thread probeThread([state, done]() {
+            (void)state->getMappedHostPointer(VK_NULL_HANDLE);
+            done->set_value();
+        });
+        if (future.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready) {
+            probeThread.join();
+        } else {
+            sProbe->unmapCallsWithMutexHeld.fetch_add(1);
+            std::lock_guard<std::mutex> lock(sProbe->pendingThreadsMutex);
+            sProbe->pendingProbeThreads.push_back(std::move(probeThread));
+        }
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    probe.state = mState;
+    gfxstream::host::MemStream emptySnapshot;
+    ASSERT_TRUE(mState->save(&emptySnapshot));
+
+    createInstanceAndPhysDev();
+    createMockedDevice();
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7f90'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x9000'0000ULL);
+
+    // 1. on_vkFreeMemory().
+    DirectMapMockMem memFree =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+    uint64_t addr = 0x8800'0000ULL;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, memFree.unboxed,
+                              &addr));
+    freeMockMemory(mBoxedDevice, memFree);
+    EXPECT_EQ(1, probe.unmapCalls.load());
+
+    // 2. on_vkDestroyDevice() with un-freed direct-mapped memory.
+    DirectMapMockMem memDevice =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+    addr = 0x8820'0000ULL;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                              memDevice.unboxed, &addr));
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+    mBoxedDevice = VK_NULL_HANDLE;
+    EXPECT_EQ(2, probe.unmapCalls.load());
+
+    // 3. load() -> drainAllDirectMappings().
+    createMockedDevice();
+    const VkInstance unboxedInst = unbox_VkInstance(Boxed<VkInstance>(mBoxedInstance));
+    const VkDevice unboxedDev = unbox_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    VulkanDispatch* instVk = dispatch_VkInstance(Boxed<VkInstance>(mBoxedInstance));
+    auto realDestroyInst =
+        instVk->vkDestroyInstance ? instVk->vkDestroyInstance : mVk->vkDestroyInstance;
+    auto realDestroyDev = sRealDeviceDispatches[unboxedDev].vkDestroyDevice
+                              ? sRealDeviceDispatches[unboxedDev].vkDestroyDevice
+                              : mVk->vkDestroyDevice;
+    DirectMapMockMem memDrain =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+    addr = 0x8810'0000ULL;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, memDrain.unboxed,
+                              &addr));
+    GfxApiLogger logger;
+    ASSERT_TRUE(mState->load(&emptySnapshot, logger));
+    mBoxedDevice = VK_NULL_HANDLE;
+    mBoxedInstance = VK_NULL_HANDLE;
+    realDestroyDev(unboxedDev, nullptr);
+    realDestroyInst(unboxedInst, nullptr);
+    EXPECT_EQ(3, probe.unmapCalls.load());
+
+    probe.joinAll();
+    EXPECT_EQ(0, probe.unmapCallsWithMutexHeld.load());
+    sProbe = nullptr;
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, SnapshotLoadReplayTearsDownStaleMappingAtReusedGpa) {
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true, /*vulkanSnapshotsEnabled=*/true);
+    SnapshotSession snap(this, "direct-map-snapshot-replay-test");
+    snap.createInstanceAndDevice("DirectMapSnapshotTest");
+
+    const uint64_t pageSize = gfxstream::host::get_gfxstream_guest_page_size();
+    constexpr uint64_t kGpa = 0x8900'0000ULL;
+
+    // Record: map(mem1, gpa); guest DEALLOCATE_BLOCK(gpa) (not recorded); map(mem2, gpa).
+    const uint64_t mem1Raw = snap.allocateMemory(pageSize);
+    const uint64_t mem2Raw = snap.allocateMemory(pageSize);
+    ASSERT_EQ(VK_SUCCESS, snap.mapDirect(mem1Raw, kGpa));
+    get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa);
+    ASSERT_EQ(VK_SUCCESS, snap.mapDirect(mem2Raw, kGpa));
+
+    gfxstream::host::MemStream snapshotStream;
+    ASSERT_TRUE(mState->save(&snapshotStream));
+
+    // Destroy original objects cleanly before snapshot load.
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+    mBoxedDevice = VK_NULL_HANDLE;
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance, nullptr);
+    mBoxedInstance = VK_NULL_HANDLE;
+
+    recorder.clear();
+    ASSERT_TRUE(mState->load(&snapshotStream, snap.logger));
+    mBoxedDevice = reinterpret_cast<VkDevice>(snap.devRaw);
+    mBoxedInstance = reinterpret_cast<VkInstance>(snap.instRaw);
+
+    // During load(), mem1's stale mapping was torn down (replaying the missing DEALLOCATE_BLOCK)
+    // before mem2 was mapped at the same GPA.
+    const VkDeviceMemory mem1Unboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(mem1Raw));
+    const VkDeviceMemory mem2Unboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(mem2Raw));
+    const uintptr_t mem2Ptr = reinterpret_cast<uintptr_t>(mState->getMappedHostPointer(mem2Unboxed));
+    ASSERT_NE(0u, mem2Ptr);
+    void* const expectedMem2AlignedHva =
+        reinterpret_cast<void*>(mem2Ptr & ~static_cast<uintptr_t>(pageSize - 1));
+
+    const auto events = recorder.snapshot();
+    ASSERT_EQ(3u, events.size());
+    EXPECT_EQ("map", events[0].kind);
+    EXPECT_EQ(kGpa, events[0].gpa);
+    EXPECT_EQ("unmap", events[1].kind);
+    EXPECT_EQ(kGpa, events[1].gpa);
+    EXPECT_EQ(pageSize, events[1].size);
+    EXPECT_EQ("map", events[2].kind);
+    EXPECT_EQ(kGpa, events[2].gpa);
+    EXPECT_EQ(expectedMem2AlignedHva, events[2].hva);
+
+    // Freeing the stale mem1 must not touch mem2's live mapping.
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem1Unboxed,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(mem1Raw));
+    EXPECT_EQ(1, recorder.count("unmap"));
+
+    // Guest DEALLOCATE_BLOCK(gpa) now only tears down mem2's mapping.
+    get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa);
+    EXPECT_EQ(2, recorder.count("unmap"));
+
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem2Unboxed,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(mem2Raw));
+    EXPECT_EQ(2, recorder.count("unmap"));
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest,
+       SnapshotLoadReplayTearsDownPartiallyOverlappingStaleMapping) {
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true, /*vulkanSnapshotsEnabled=*/true);
+    SnapshotSession snap(this, "direct-map-partial-overlap-snapshot-test");
+    snap.createInstanceAndDevice("DirectMapPartialOverlapTest");
+
+    const uint64_t pageSize = gfxstream::host::get_gfxstream_guest_page_size();
+    constexpr uint64_t kGpa = 0x8b00'0000ULL;
+
+    // Record: map(mem1, [gpa, gpa + 2 pages)); guest DEALLOCATE_BLOCK(gpa) (not recorded);
+    // map(mem2, [gpa + 1 page, gpa + 2 pages)).
+    const uint64_t mem1Raw = snap.allocateMemory(2 * pageSize);
+    const uint64_t mem2Raw = snap.allocateMemory(pageSize);
+    ASSERT_EQ(VK_SUCCESS, snap.mapDirect(mem1Raw, kGpa));
+    get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa);
+    ASSERT_EQ(VK_SUCCESS, snap.mapDirect(mem2Raw, kGpa + pageSize));
+
+    gfxstream::host::MemStream snapshotStream;
+    ASSERT_TRUE(mState->save(&snapshotStream));
+
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+    mBoxedDevice = VK_NULL_HANDLE;
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance, nullptr);
+    mBoxedInstance = VK_NULL_HANDLE;
+
+    recorder.clear();
+    ASSERT_TRUE(mState->load(&snapshotStream, snap.logger));
+    mBoxedDevice = reinterpret_cast<VkDevice>(snap.devRaw);
+    mBoxedInstance = reinterpret_cast<VkInstance>(snap.instRaw);
+
+    // All of mem1's old range is unmapped, including the page mem2 does not overlap.
+    const auto events = recorder.snapshot();
+    ASSERT_EQ(3u, events.size());
+    EXPECT_EQ("map", events[0].kind);
+    EXPECT_EQ(kGpa, events[0].gpa);
+    EXPECT_GE(events[0].size, 2 * pageSize);
+    EXPECT_EQ("unmap", events[1].kind);
+    EXPECT_EQ(kGpa, events[1].gpa);
+    EXPECT_EQ(events[0].size, events[1].size);
+    EXPECT_EQ("map", events[2].kind);
+    EXPECT_EQ(kGpa + pageSize, events[2].gpa);
+
+    // mem1's deallocation callback at the old GPA was consumed, not orphaned.
+    const VkDeviceMemory mem1Unboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(mem1Raw));
+    const VkDeviceMemory mem2Unboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(mem2Raw));
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem1Unboxed,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(mem1Raw));
+    EXPECT_EQ(1, recorder.count("unmap"));
+    get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa);
+    EXPECT_EQ(1, recorder.count("unmap"));
+
+    get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa + pageSize);
+    EXPECT_EQ(2, recorder.count("unmap"));
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem2Unboxed,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(mem2Raw));
+    EXPECT_EQ(2, recorder.count("unmap"));
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, RejectedMapLeavesOverlappingMappingsUntouched) {
+    struct BlockState {
+        std::mutex m;
+        std::condition_variable cv;
+        uint64_t blockGpa = 0;
+        bool entered = false;
+        bool release = false;
+        bool inReplayLoad = false;
+        uint64_t devRaw = 0;
+        uint64_t memBRaw = 0;
+        VkDecoderGlobalState* state = nullptr;
+        PFN_vkAllocateMemory realAllocateMemory = nullptr;
+        std::thread freeThread;
+    };
+    static BlockState* sBlock = nullptr;
+    BlockState block;
+    sBlock = &block;
+
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+        // During load() replay, right after memB is mapped at blockGpa, hook vkAllocateMemory on
+        // the replayed device so memC's allocation (which runs outside mMutex right before memC is
+        // direct-mapped) spawns a concurrent on_vkFreeMemory(memB) paused mid-unmap.
+        if (sBlock->inReplayLoad && gpa == sBlock->blockGpa) {
+            VulkanDispatch* devVk =
+                dispatch_VkDevice(Boxed<VkDevice>::fromRaw(sBlock->devRaw));
+            if (devVk && !sBlock->realAllocateMemory) {
+                sBlock->realAllocateMemory = devVk->vkAllocateMemory;
+                devVk->vkAllocateMemory = [](VkDevice device,
+                                             const VkMemoryAllocateInfo* pAllocInfo,
+                                             const VkAllocationCallbacks* pAllocator,
+                                             VkDeviceMemory* pMemory) -> VkResult {
+                    VulkanDispatch* vk =
+                        dispatch_VkDevice(Boxed<VkDevice>::fromRaw(sBlock->devRaw));
+                    auto realAlloc = sBlock->realAllocateMemory;
+                    vk->vkAllocateMemory = realAlloc;
+
+                    const VkDevice boxedDev = reinterpret_cast<VkDevice>(sBlock->devRaw);
+                    const VkDeviceMemory unboxedMemB =
+                        unbox_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(sBlock->memBRaw));
+                    sBlock->freeThread = std::thread([boxedDev, unboxedMemB]() {
+                        gfxstream::base::BumpPool localPool;
+                        sBlock->state->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle,
+                                                       boxedDev, unboxedMemB, nullptr);
+                    });
+                    {
+                        std::unique_lock<std::mutex> lock(sBlock->m);
+                        EXPECT_TRUE(sBlock->cv.wait_for(lock, std::chrono::seconds(5),
+                                                        []() { return sBlock->entered; }));
+                    }
+                    return realAlloc(device, pAllocInfo, pAllocator, pMemory);
+                };
+            }
+        }
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+        if (!sBlock->inReplayLoad || gpa != sBlock->blockGpa) return;
+        {
+            std::lock_guard<std::mutex> lock(sBlock->m);
+            sBlock->entered = true;
+        }
+        sBlock->cv.notify_all();
+        std::unique_lock<std::mutex> lock(sBlock->m);
+        sBlock->cv.wait(lock, [] { return sBlock->release; });
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true, /*vulkanSnapshotsEnabled=*/true);
+    block.state = mState;
+    SnapshotSession snap(this, "direct-map-rejected-overlap-test");
+    snap.createInstanceAndDevice("DirectMapRejectedOverlapTest");
+
+    const uint64_t pageSize = gfxstream::host::get_gfxstream_guest_page_size();
+    constexpr uint64_t kGpa = 0x8a00'0000ULL;
+
+    // Record in exact timestamp order:
+    // alloc(memA), map(memA, kGpa), alloc(memB), map(memB, kGpa + pageSize),
+    // [guest DEALLOCATE_BLOCK both - unrecorded], alloc(memC, 2*pageSize), map(memC, kGpa).
+    const uint64_t memARaw = snap.allocateMemory(pageSize);
+    ASSERT_EQ(VK_SUCCESS, snap.mapDirect(memARaw, kGpa));
+    const uint64_t memBRaw = snap.allocateMemory(pageSize);
+    ASSERT_EQ(VK_SUCCESS, snap.mapDirect(memBRaw, kGpa + pageSize));
+    get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa);
+    get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa + pageSize);
+    const uint64_t memCRaw = snap.allocateMemory(2 * pageSize);
+    ASSERT_EQ(VK_SUCCESS, snap.mapDirect(memCRaw, kGpa));
+
+    gfxstream::host::MemStream snapshotStream;
+    ASSERT_TRUE(mState->save(&snapshotStream));
+
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+    mBoxedDevice = VK_NULL_HANDLE;
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance, nullptr);
+    mBoxedInstance = VK_NULL_HANDLE;
+
+    recorder.clear();
+    block.blockGpa = kGpa + pageSize;
+    block.devRaw = snap.devRaw;
+    block.memBRaw = memBRaw;
+    block.inReplayLoad = true;
+    ScopedDirectMapTestCleanup threadGuard{[&]() {
+        {
+            std::lock_guard<std::mutex> lock(block.m);
+            block.release = true;
+        }
+        block.cv.notify_all();
+        if (block.freeThread.joinable()) block.freeThread.join();
+        sBlock = nullptr;
+    }};
+
+    // During load(), memC overlaps memA (stale-eligible) first, then memB (in teardown with
+    // unmapState == kUnmapping, which rejects memC). The rejected map must leave memA untouched.
+    ASSERT_TRUE(mState->load(&snapshotStream, snap.logger));
+    mBoxedDevice = reinterpret_cast<VkDevice>(snap.devRaw);
+    mBoxedInstance = reinterpret_cast<VkInstance>(snap.instRaw);
+
+    ASSERT_TRUE(block.entered);
+    EXPECT_EQ(0, recorder.unmapCountAt(kGpa));
+
+    {
+        std::lock_guard<std::mutex> lock(block.m);
+        block.release = true;
+    }
+    block.cv.notify_all();
+    ASSERT_TRUE(block.freeThread.joinable());
+    block.freeThread.join();
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(memBRaw));
+
+    // memA's mapping must still be live: freeing memA unmaps kGpa once.
+    EXPECT_EQ(0, recorder.unmapCountAt(kGpa));
+    EXPECT_EQ(1, recorder.unmapCountAt(kGpa + pageSize));
+    const VkDeviceMemory memAUnboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(memARaw));
+    const VkDeviceMemory memCUnboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(memCRaw));
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, memAUnboxed,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(memARaw));
+    EXPECT_EQ(1, recorder.unmapCountAt(kGpa));
+
+    // memC was rejected during load(), so freeing it must not unmap kGpa again.
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, memCUnboxed,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(memCRaw));
+    EXPECT_EQ(1, recorder.unmapCountAt(kGpa));
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, FreeMemoryRacingDeviceDestroyFreesBeforeDeviceDestroyed) {
+    struct BlockState {
+        std::mutex m;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+    };
+    static BlockState* sBlock = nullptr;
+    BlockState block;
+    sBlock = &block;
+
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+        {
+            std::lock_guard<std::mutex> lock(sBlock->m);
+            sBlock->entered = true;
+        }
+        sBlock->cv.notify_all();
+        std::unique_lock<std::mutex> lock(sBlock->m);
+        sBlock->cv.wait(lock, [] { return sBlock->release; });
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+    createMockedDevice();
+
+    const VkDevice unboxedDev = unbox_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(nullptr, deviceVk);
+    static PFN_vkDestroyDevice sRealDestroyDevice = nullptr;
+    sRealDestroyDevice =
+        sRealDeviceDispatches[unboxedDev].vkDestroyDevice
+            ? sRealDeviceDispatches[unboxedDev].vkDestroyDevice
+            : mVk->vkDestroyDevice;
+    deviceVk->vkDestroyDevice = [](VkDevice device, const VkAllocationCallbacks* allocator) {
+        sRecorder->record("vkDestroyDevice");
+        sRealDestroyDevice(device, allocator);
+    };
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7fd0'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0xd000'0000ULL);
+    DirectMapMockMem mem =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+    constexpr uint64_t kGpa = 0x8c00'0000ULL;
+    uint64_t addr = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem.unboxed,
+                              &addr));
+
+    // vkFreeMemory() pauses mid-unmap (without mMutex) while vkDestroyDevice() runs.
+    const VkDevice boxedDev = mBoxedDevice;
+    std::thread freeThread;
+    std::thread destroyThread;
+    ScopedDirectMapTestCleanup threadGuard{[&]() {
+        {
+            std::lock_guard<std::mutex> lock(block.m);
+            block.release = true;
+        }
+        block.cv.notify_all();
+        if (freeThread.joinable()) freeThread.join();
+        if (destroyThread.joinable()) destroyThread.join();
+        sBlock = nullptr;
+    }};
+
+    freeThread = std::thread([&]() {
+        gfxstream::base::BumpPool localPool;
+        mState->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle, boxedDev, mem.unboxed,
+                                nullptr);
+    });
+    {
+        std::unique_lock<std::mutex> lock(block.m);
+        ASSERT_TRUE(block.cv.wait_for(lock, std::chrono::seconds(5),
+                                      [&]() { return block.entered; }));
+    }
+    destroyThread = std::thread([&]() {
+        gfxstream::base::BumpPool localPool;
+        mState->on_vkDestroyDevice(&localPool, kInvalidSnapshotApiCallHandle, boxedDev, nullptr);
+    });
+    mBoxedDevice = VK_NULL_HANDLE;
+
+    // The device must outlive the memory: neither may be destroyed while the unmap is in flight.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(0, recorder.count("vkFreeMemory"));
+    EXPECT_EQ(0, recorder.count("vkDestroyDevice"));
+
+    {
+        std::lock_guard<std::mutex> lock(block.m);
+        block.release = true;
+    }
+    block.cv.notify_all();
+    freeThread.join();
+    destroyThread.join();
+
+    const auto events = recorder.snapshot();
+    auto indexOf = [&events](const std::string& kind) {
+        for (size_t i = 0; i < events.size(); ++i) {
+            if (events[i].kind == kind) return static_cast<int>(i);
+        }
+        return -1;
+    };
+    EXPECT_EQ(1, recorder.count("unmap"));
+    EXPECT_EQ(1, recorder.count("vkUnmapMemory"));
+    EXPECT_EQ(1, recorder.count("vkFreeMemory"));
+    EXPECT_EQ(1, recorder.count("vkDestroyDevice"));
+    EXPECT_LT(indexOf("unmap"), indexOf("vkUnmapMemory"));
+    EXPECT_LT(indexOf("vkUnmapMemory"), indexOf("vkFreeMemory"));
+    EXPECT_LT(indexOf("vkFreeMemory"), indexOf("vkDestroyDevice"));
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, ConcurrentTeardownClaimsCallbacksOnceAndDelaysGpaReuse) {
+    struct RaceState {
+        std::mutex m;
+        std::condition_variable cv;
+        uint64_t pausedGpa = 0;
+        std::atomic<bool> pausedFirstCall{false};
+        bool enteredFirstRunDealloc = false;
+        bool releaseFirstRunDealloc = false;
+        bool unmapRecorded = false;
+        bool destroyFinished = false;
+        std::atomic<int> runDeallocCalls{0};
+        void (*origRunDealloc)(uint64_t) = nullptr;
+    };
+    static RaceState* sRace = nullptr;
+    RaceState race;
+    sRace = &race;
+
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+        {
+            std::lock_guard<std::mutex> lock(sRace->m);
+            sRace->unmapRecorded = true;
+        }
+        sRace->cv.notify_all();
+    };
+
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    race.origRunDealloc = asOps.run_deallocation_callbacks;
+    ASSERT_NE(nullptr, race.origRunDealloc);
+    asOps.run_deallocation_callbacks = [](uint64_t gpa) {
+        sRace->runDeallocCalls.fetch_add(1, std::memory_order_relaxed);
+        if (gpa == sRace->pausedGpa) {
+            bool expected = false;
+            if (sRace->pausedFirstCall.compare_exchange_strong(expected, true,
+                                                               std::memory_order_acq_rel)) {
+                {
+                    std::lock_guard<std::mutex> lock(sRace->m);
+                    sRace->enteredFirstRunDealloc = true;
+                }
+                sRace->cv.notify_all();
+                std::unique_lock<std::mutex> lock(sRace->m);
+                sRace->cv.wait(lock, [] { return sRace->releaseFirstRunDealloc; });
+            }
+        }
+        sRace->origRunDealloc(gpa);
+    };
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+    const VkDevice boxedDevice1 = createMockedDevice(/*trackInPrimary=*/true);
+    const VkDevice boxedDevice2 = createMockedDevice(/*trackInPrimary=*/false);
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7fe0'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0xe000'0000ULL);
+    DirectMapMockMem mem1 =
+        allocateMockMemory(boxedDevice1, 4096, reinterpret_cast<void*>(kHostBase));
+    DirectMapMockMem mem2 =
+        allocateMockMemory(boxedDevice2, 4096, reinterpret_cast<void*>(kHostBase + 0x10000));
+
+    constexpr uint64_t kGpa = 0x8d00'0000ULL;
+    race.pausedGpa = kGpa;
+    uint64_t addr = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, boxedDevice1, mem1.unboxed,
+                              &addr));
+
+    // Thread 1 (vkFreeMemory) claims callback draining and pauses right before running the
+    // address-space callbacks for kGpa.
+    std::thread freeThread;
+    std::thread destroyThread;
+    ScopedDirectMapTestCleanup threadGuard{[&]() {
+        {
+            std::lock_guard<std::mutex> lock(race.m);
+            race.releaseFirstRunDealloc = true;
+        }
+        race.cv.notify_all();
+        if (freeThread.joinable()) freeThread.join();
+        if (destroyThread.joinable()) destroyThread.join();
+        sRace = nullptr;
+    }};
+
+    freeThread = std::thread([&]() {
+        gfxstream::base::BumpPool localPool;
+        mState->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle, boxedDevice1,
+                                mem1.unboxed, nullptr);
+    });
+    {
+        std::unique_lock<std::mutex> lock(race.m);
+        ASSERT_TRUE(race.cv.wait_for(lock, std::chrono::seconds(5),
+                                     [&]() { return race.enteredFirstRunDealloc; }));
+    }
+
+    // Thread 2 (vkDestroyDevice) concurrently tears down the same DirectMapState. It must not
+    // invoke run_deallocation_callbacks() a second time, must not clear cleanupInProgress or
+    // erase kGpa from mDirectMappedGpas, and must wait until Thread 1 finishes draining callbacks.
+    destroyThread = std::thread([&]() {
+        gfxstream::base::BumpPool localPool;
+        mState->on_vkDestroyDevice(&localPool, kInvalidSnapshotApiCallHandle, boxedDevice1, nullptr);
+        {
+            std::lock_guard<std::mutex> lock(race.m);
+            race.destroyFinished = true;
+        }
+        race.cv.notify_all();
+    });
+    mBoxedDevice = VK_NULL_HANDLE;
+    {
+        std::unique_lock<std::mutex> lock(race.m);
+        ASSERT_TRUE(race.cv.wait_for(lock, std::chrono::seconds(5),
+                                     [&]() { return race.unmapRecorded; }));
+        EXPECT_FALSE(race.cv.wait_for(lock, std::chrono::milliseconds(50),
+                                      [&]() { return race.destroyFinished; }));
+    }
+
+    EXPECT_EQ(1, race.runDeallocCalls.load());
+    EXPECT_EQ(1, recorder.count("unmap"));
+
+    // Reusing kGpa while Thread 1's run_deallocation_callbacks(kGpa) is still in flight must be
+    // rejected so Thread 1 cannot later fire the new mapping's deallocation callback.
+    uint64_t reuseAddr = kGpa;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           boxedDevice2, mem2.unboxed,
+                                                           &reuseAddr));
+
+    // Allow Thread 1 to finish run_deallocation_callbacks(kGpa) and release kGpa.
+    {
+        std::lock_guard<std::mutex> lock(race.m);
+        race.releaseFirstRunDealloc = true;
+    }
+    race.cv.notify_all();
+    {
+        std::unique_lock<std::mutex> lock(race.m);
+        EXPECT_TRUE(race.cv.wait_for(lock, std::chrono::seconds(5),
+                                     [&]() { return race.destroyFinished; }));
+    }
+    freeThread.join();
+    destroyThread.join();
+
+    EXPECT_EQ(1, race.runDeallocCalls.load());
+    EXPECT_EQ(1, recorder.count("unmap"));
+
+    // Now kGpa is free and can be safely reused by mem2.
+    reuseAddr = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, boxedDevice2, mem2.unboxed,
+                              &reuseAddr));
+    freeMockMemory(boxedDevice2, mem2);
+    EXPECT_EQ(2, race.runDeallocCalls.load());
+    EXPECT_EQ(2, recorder.count("unmap"));
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest,
+       DrainAllDirectMappingsWaitsForInFlightDeallocationCallbacksBeforeClear) {
+    struct RaceState {
+        std::mutex m;
+        std::condition_variable cv;
+        uint64_t pausedGpa = 0;
+        std::atomic<bool> pausedFirstCall{false};
+        bool enteredFirstRunDealloc = false;
+        bool releaseFirstRunDealloc = false;
+        bool unmapRecorded = false;
+        bool drainFinished = false;
+        std::atomic<int> runDeallocCalls{0};
+        void (*origRunDealloc)(uint64_t) = nullptr;
+    };
+    static RaceState* sRace = nullptr;
+    RaceState race;
+    sRace = &race;
+
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+        {
+            std::lock_guard<std::mutex> lock(sRace->m);
+            sRace->unmapRecorded = true;
+        }
+        sRace->cv.notify_all();
+    };
+
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    race.origRunDealloc = asOps.run_deallocation_callbacks;
+    ASSERT_NE(nullptr, race.origRunDealloc);
+    asOps.run_deallocation_callbacks = [](uint64_t gpa) {
+        sRace->runDeallocCalls.fetch_add(1, std::memory_order_relaxed);
+        if (gpa == sRace->pausedGpa) {
+            bool expected = false;
+            if (sRace->pausedFirstCall.compare_exchange_strong(expected, true,
+                                                               std::memory_order_acq_rel)) {
+                {
+                    std::lock_guard<std::mutex> lock(sRace->m);
+                    sRace->enteredFirstRunDealloc = true;
+                }
+                sRace->cv.notify_all();
+                std::unique_lock<std::mutex> lock(sRace->m);
+                sRace->cv.wait(lock, [] { return sRace->releaseFirstRunDealloc; });
+            }
+        }
+        sRace->origRunDealloc(gpa);
+    };
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    gfxstream::host::MemStream emptySnapshot;
+    ASSERT_TRUE(mState->save(&emptySnapshot));
+
+    createInstanceAndPhysDev();
+    createMockedDevice();
+    const VkInstance unboxedInst = unbox_VkInstance(Boxed<VkInstance>(mBoxedInstance));
+    const VkDevice unboxedDev = unbox_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    VulkanDispatch* instVk = dispatch_VkInstance(Boxed<VkInstance>(mBoxedInstance));
+    auto realDestroyInst =
+        instVk->vkDestroyInstance ? instVk->vkDestroyInstance : mVk->vkDestroyInstance;
+    auto realDestroyDev = sRealDeviceDispatches[unboxedDev].vkDestroyDevice
+                              ? sRealDeviceDispatches[unboxedDev].vkDestroyDevice
+                              : mVk->vkDestroyDevice;
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7fe4'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0xe400'0000ULL);
+    DirectMapMockMem mem1 =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+
+    constexpr uint64_t kGpa = 0x8e00'0000ULL;
+    race.pausedGpa = kGpa;
+    uint64_t addr = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem1.unboxed,
+                              &addr));
+
+    // Thread 1 claims callback draining and pauses inside run_deallocation_callbacks(kGpa).
+    const VkDevice boxedDev1 = mBoxedDevice;
+    std::thread freeThread;
+    std::thread drainThread;
+    ScopedDirectMapTestCleanup threadGuard{[&]() {
+        {
+            std::lock_guard<std::mutex> lock(race.m);
+            race.releaseFirstRunDealloc = true;
+        }
+        race.cv.notify_all();
+        if (freeThread.joinable()) freeThread.join();
+        if (drainThread.joinable()) drainThread.join();
+        sRace = nullptr;
+    }};
+
+    freeThread = std::thread([&]() {
+        gfxstream::base::BumpPool localPool;
+        mState->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle, boxedDev1, mem1.unboxed,
+                                nullptr);
+    });
+    {
+        std::unique_lock<std::mutex> lock(race.m);
+        ASSERT_TRUE(race.cv.wait_for(lock, std::chrono::seconds(5),
+                                     [&]() { return race.enteredFirstRunDealloc; }));
+    }
+
+    // Thread 2 runs snapshot load(): drainAllDirectMappings() followed by clearLocked().
+    // It must not return from drainAllDirectMappings() or wipe mDirectMappedGpas while Thread 1's
+    // run_deallocation_callbacks(kGpa) is still in flight.
+    GfxApiLogger logger;
+    bool loadRes = false;
+    drainThread = std::thread([&]() {
+        loadRes = mState->load(&emptySnapshot, logger);
+        {
+            std::lock_guard<std::mutex> lock(race.m);
+            race.drainFinished = true;
+        }
+        race.cv.notify_all();
+    });
+    {
+        std::unique_lock<std::mutex> lock(race.m);
+        ASSERT_TRUE(race.cv.wait_for(lock, std::chrono::seconds(5),
+                                     [&]() { return race.unmapRecorded; }));
+        EXPECT_FALSE(race.cv.wait_for(lock, std::chrono::milliseconds(50),
+                                      [&]() { return race.drainFinished; }));
+    }
+    EXPECT_EQ(1, race.runDeallocCalls.load());
+
+    // Release Thread 1; both threads must now finish cleanly.
+    {
+        std::lock_guard<std::mutex> lock(race.m);
+        race.releaseFirstRunDealloc = true;
+    }
+    race.cv.notify_all();
+    {
+        std::unique_lock<std::mutex> lock(race.m);
+        EXPECT_TRUE(race.cv.wait_for(lock, std::chrono::seconds(5),
+                                     [&]() { return race.drainFinished; }));
+    }
+    freeThread.join();
+    drainThread.join();
+    mBoxedDevice = VK_NULL_HANDLE;
+    mBoxedInstance = VK_NULL_HANDLE;
+    realDestroyDev(unboxedDev, nullptr);
+    realDestroyInst(unboxedInst, nullptr);
+
+    EXPECT_TRUE(loadRes);
+    EXPECT_EQ(1, race.runDeallocCalls.load());
+    EXPECT_EQ(1, recorder.count("unmap"));
+
+    // A mapping reusing kGpa after load()'s clearLocked() stays intact and is not disturbed by any
+    // delayed callback from mem1.
+    createInstanceAndPhysDev();
+    createMockedDevice();
+    DirectMapMockMem mem2 =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase + 0x10000));
+    uint64_t replayAddr = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem2.unboxed,
+                              &replayAddr));
+    EXPECT_EQ(1, recorder.count("unmap"));
+    freeMockMemory(mBoxedDevice, mem2);
+    EXPECT_EQ(2, race.runDeallocCalls.load());
+    EXPECT_EQ(2, recorder.count("unmap"));
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, ConcurrentFreeMemoryDoesNotHitAbaOnReusedRawHandle) {
+    struct BlockState {
+        std::mutex m;
+        std::condition_variable cv;
+        uint64_t blockGpa = 0;
+        bool entered = false;
+        bool release = false;
+    };
+    static BlockState* sBlock = nullptr;
+    BlockState block;
+    sBlock = &block;
+
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+        if (gpa != sBlock->blockGpa) return;
+        {
+            std::lock_guard<std::mutex> lock(sBlock->m);
+            sBlock->entered = true;
+        }
+        sBlock->cv.notify_all();
+        std::unique_lock<std::mutex> lock(sBlock->m);
+        sBlock->cv.wait(lock, [] { return sBlock->release; });
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+
+    const uint64_t pageSize = gfxstream::host::get_gfxstream_guest_page_size();
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7fe8'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0xe800'0000ULL);
+    const VkDeviceMemory kRawMem = reinterpret_cast<VkDeviceMemory>(0xb211'0000ULL);
+
+    // Case 1: Two concurrent on_vkFreeMemory() calls on kRawMem while device1 is destroyed and
+    // device2 allocates a new direct-mapped memory reusing the exact same raw handle kRawMem
+    // before teardown finishes. Neither thread may tear down or free device2's allocation.
+    {
+        const VkDevice boxedDev1 = createMockedDevice(/*trackInPrimary=*/false);
+        const VkDevice boxedDev2 = createMockedDevice(/*trackInPrimary=*/false);
+        const VkDevice unboxedDev2 = unbox_VkDevice(Boxed<VkDevice>(boxedDev2));
+
+        constexpr uint64_t kGpa1 = 0x8f00'0000ULL;
+        constexpr uint64_t kGpa2 = 0x8f10'0000ULL;
+        void* const ptr1 = reinterpret_cast<void*>(kHostBase);
+        void* const ptr2 = reinterpret_cast<void*>(kHostBase + 0x10000);
+        DirectMapMockMem mem1 =
+            allocateMockMemory(boxedDev1, pageSize, ptr1, /*createUnmapped=*/false, kRawMem);
+        uint64_t addr = kGpa1;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                  &mPool, kInvalidSnapshotApiCallHandle, boxedDev1, kRawMem,
+                                  &addr));
+
+        block.blockGpa = kGpa1;
+        std::thread freeThread1;
+        std::thread freeThread2;
+        std::thread destroyDev1Thread;
+        ScopedDirectMapTestCleanup case1Guard{[&]() {
+            {
+                std::lock_guard<std::mutex> lock(block.m);
+                block.release = true;
+            }
+            block.cv.notify_all();
+            if (freeThread1.joinable()) freeThread1.join();
+            if (freeThread2.joinable()) freeThread2.join();
+            if (destroyDev1Thread.joinable()) destroyDev1Thread.join();
+        }};
+
+        freeThread1 = std::thread([&]() {
+            gfxstream::base::BumpPool localPool;
+            mState->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle, boxedDev1, kRawMem,
+                                    nullptr);
+        });
+        {
+            std::unique_lock<std::mutex> lock(block.m);
+            ASSERT_TRUE(block.cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&]() { return block.entered; }));
+        }
+
+        // Second concurrent free enters on_vkFreeMemory() while Thread 1 is tearing down kGpa1.
+        freeThread2 = std::thread([&]() {
+            gfxstream::base::BumpPool localPool;
+            mState->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle, boxedDev1, kRawMem,
+                                    nullptr);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+        // Destroying device1 extracts mem1 from mMemoryInfo while waiting on kGpa1's unmap,
+        // allowing device2 to reuse the exact same raw VkDeviceMemory handle kRawMem concurrently.
+        destroyDev1Thread = std::thread([&]() {
+            gfxstream::base::BumpPool localPool;
+            mState->on_vkDestroyDevice(&localPool, kInvalidSnapshotApiCallHandle, boxedDev1,
+                                       nullptr);
+        });
+        untrackDevice(boxedDev1);
+        const auto extractDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (mState->getMappedHostPointer(kRawMem) != nullptr &&
+               std::chrono::steady_clock::now() < extractDeadline) {
+            std::this_thread::yield();
+        }
+        ASSERT_EQ(nullptr, mState->getMappedHostPointer(kRawMem));
+
+        DirectMapMockMem mem2 =
+            allocateMockMemory(boxedDev2, pageSize, ptr2, /*createUnmapped=*/false, kRawMem);
+        addr = kGpa2;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                  &mPool, kInvalidSnapshotApiCallHandle, boxedDev2, kRawMem,
+                                  &addr));
+
+        {
+            std::lock_guard<std::mutex> lock(block.m);
+            block.release = true;
+        }
+        block.cv.notify_all();
+        freeThread1.join();
+        freeThread2.join();
+        destroyDev1Thread.join();
+
+        EXPECT_EQ(ptr2, mState->getMappedHostPointer(kRawMem));
+        EXPECT_EQ(1, recorder.unmapCountAt(kGpa1));
+        EXPECT_EQ(0, recorder.unmapCountAt(kGpa2));
+        EXPECT_EQ(0, recorder.countForDevice("vkUnmapMemory", unboxedDev2));
+        EXPECT_EQ(0, recorder.countForDevice("vkFreeMemory", unboxedDev2));
+
+        // Freeing device2's allocation cleanly unmaps kGpa2 and frees kRawMem once on device2.
+        freeMockMemory(boxedDev2, mem2);
+        EXPECT_EQ(nullptr, mState->getMappedHostPointer(kRawMem));
+        EXPECT_EQ(1, recorder.unmapCountAt(kGpa2));
+        EXPECT_EQ(1, recorder.countForDevice("vkUnmapMemory", unboxedDev2));
+        EXPECT_EQ(1, recorder.countForDevice("vkFreeMemory", unboxedDev2));
+        (void)mem1;  // mem1.boxed deleted by destroyDev1Thread.
+    }
+
+    // Case 2: Reused raw handle kRawMem for a non-direct-mapped allocation must also stay intact.
+    {
+        recorder.clear();
+        const VkDevice boxedDev3 = createMockedDevice(/*trackInPrimary=*/false);
+        const VkDevice boxedDev4 = createMockedDevice(/*trackInPrimary=*/false);
+        const VkDevice unboxedDev4 = unbox_VkDevice(Boxed<VkDevice>(boxedDev4));
+
+        constexpr uint64_t kGpa3 = 0x8f20'0000ULL;
+        void* const ptr3 = reinterpret_cast<void*>(kHostBase + 0x20000);
+        void* const ptr4 = reinterpret_cast<void*>(kHostBase + 0x30000);
+        DirectMapMockMem mem3 =
+            allocateMockMemory(boxedDev3, pageSize, ptr3, /*createUnmapped=*/false, kRawMem);
+        uint64_t addr = kGpa3;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                  &mPool, kInvalidSnapshotApiCallHandle, boxedDev3, kRawMem,
+                                  &addr));
+
+        {
+            std::lock_guard<std::mutex> lock(block.m);
+            block.blockGpa = kGpa3;
+            block.entered = false;
+            block.release = false;
+        }
+        std::thread freeThread3;
+        std::thread destroyDev3Thread;
+        ScopedDirectMapTestCleanup case2Guard{[&]() {
+            {
+                std::lock_guard<std::mutex> lock(block.m);
+                block.release = true;
+            }
+            block.cv.notify_all();
+            if (freeThread3.joinable()) freeThread3.join();
+            if (destroyDev3Thread.joinable()) destroyDev3Thread.join();
+        }};
+
+        freeThread3 = std::thread([&]() {
+            gfxstream::base::BumpPool localPool;
+            mState->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle, boxedDev3, kRawMem,
+                                    nullptr);
+        });
+        {
+            std::unique_lock<std::mutex> lock(block.m);
+            ASSERT_TRUE(block.cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&]() { return block.entered; }));
+        }
+
+        destroyDev3Thread = std::thread([&]() {
+            gfxstream::base::BumpPool localPool;
+            mState->on_vkDestroyDevice(&localPool, kInvalidSnapshotApiCallHandle, boxedDev3,
+                                       nullptr);
+        });
+        untrackDevice(boxedDev3);
+        const auto extractDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (mState->getMappedHostPointer(kRawMem) != nullptr &&
+               std::chrono::steady_clock::now() < extractDeadline) {
+            std::this_thread::yield();
+        }
+        ASSERT_EQ(nullptr, mState->getMappedHostPointer(kRawMem));
+
+        DirectMapMockMem mem4 =
+            allocateMockMemory(boxedDev4, pageSize, ptr4, /*createUnmapped=*/false, kRawMem);
+
+        {
+            std::lock_guard<std::mutex> lock(block.m);
+            block.release = true;
+        }
+        block.cv.notify_all();
+        freeThread3.join();
+        destroyDev3Thread.join();
+
+        EXPECT_EQ(ptr4, mState->getMappedHostPointer(kRawMem));
+        EXPECT_EQ(1, recorder.unmapCountAt(kGpa3));
+        EXPECT_EQ(0, recorder.countForDevice("vkFreeMemory", unboxedDev4));
+
+        freeMockMemory(boxedDev4, mem4);
+        EXPECT_EQ(nullptr, mState->getMappedHostPointer(kRawMem));
+        EXPECT_EQ(1, recorder.countForDevice("vkFreeMemory", unboxedDev4));
+        (void)mem3;  // mem3.boxed deleted by destroyDev3Thread.
+    }
+
+    // Case 3: Concurrent double-free on the same live MemoryInfo calls vkFreeMemory once.
+    {
+        recorder.clear();
+        const VkDevice boxedDev5 = createMockedDevice(/*trackInPrimary=*/false);
+        const VkDevice unboxedDev5 = unbox_VkDevice(Boxed<VkDevice>(boxedDev5));
+        constexpr uint64_t kGpa4 = 0x8f30'0000ULL;
+        void* const ptr5 = reinterpret_cast<void*>(kHostBase + 0x40000);
+        DirectMapMockMem mem5 =
+            allocateMockMemory(boxedDev5, pageSize, ptr5, /*createUnmapped=*/false, kRawMem);
+        uint64_t addr = kGpa4;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                  &mPool, kInvalidSnapshotApiCallHandle, boxedDev5, kRawMem,
+                                  &addr));
+
+        {
+            std::lock_guard<std::mutex> lock(block.m);
+            block.blockGpa = kGpa4;
+            block.entered = false;
+            block.release = false;
+        }
+        std::thread freeThreadA;
+        std::thread freeThreadB;
+        ScopedDirectMapTestCleanup case3Guard{[&]() {
+            {
+                std::lock_guard<std::mutex> lock(block.m);
+                block.release = true;
+            }
+            block.cv.notify_all();
+            if (freeThreadA.joinable()) freeThreadA.join();
+            if (freeThreadB.joinable()) freeThreadB.join();
+        }};
+
+        freeThreadA = std::thread([&]() {
+            gfxstream::base::BumpPool localPool;
+            mState->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle, boxedDev5, kRawMem,
+                                    nullptr);
+        });
+        {
+            std::unique_lock<std::mutex> lock(block.m);
+            ASSERT_TRUE(block.cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&]() { return block.entered; }));
+        }
+        freeThreadB = std::thread([&]() {
+            gfxstream::base::BumpPool localPool;
+            mState->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle, boxedDev5, kRawMem,
+                                    nullptr);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+        {
+            std::lock_guard<std::mutex> lock(block.m);
+            block.release = true;
+        }
+        block.cv.notify_all();
+        freeThreadA.join();
+        freeThreadB.join();
+        delete_VkDeviceMemory(Boxed<VkDeviceMemory>(mem5.boxed));
+
+        EXPECT_EQ(nullptr, mState->getMappedHostPointer(kRawMem));
+        EXPECT_EQ(1, recorder.unmapCountAt(kGpa4));
+        EXPECT_EQ(1, recorder.countForDevice("vkUnmapMemory", unboxedDev5));
+        EXPECT_EQ(1, recorder.countForDevice("vkFreeMemory", unboxedDev5));
+    }
+
+    sBlock = nullptr;
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, MapAndRegisterNeverRunUnderImplMutex) {
+    struct ProbeState {
+        VkDecoderGlobalState* state = nullptr;
+        void (*origRegister)(void*, uint64_t, address_space_device_deallocation_callback_t) =
+            nullptr;
+        std::mutex eventsMutex;
+        std::vector<std::string> order;
+        std::atomic<int> callsWithMutexHeld{0};
+        std::mutex pendingThreadsMutex;
+        std::vector<std::thread> pendingProbeThreads;
+
+        void probeMutex(const char* kind) {
+            {
+                std::lock_guard<std::mutex> lock(eventsMutex);
+                order.emplace_back(kind);
+            }
+            auto done = std::make_shared<std::promise<void>>();
+            auto future = done->get_future();
+            VkDecoderGlobalState* st = state;
+            std::thread probeThread([st, done]() {
+                (void)st->getMappedHostPointer(VK_NULL_HANDLE);
+                done->set_value();
+            });
+            if (future.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready) {
+                probeThread.join();
+            } else {
+                callsWithMutexHeld.fetch_add(1, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(pendingThreadsMutex);
+                pendingProbeThreads.push_back(std::move(probeThread));
+            }
+        }
+
+        void joinAll() {
+            std::vector<std::thread> toJoin;
+            {
+                std::lock_guard<std::mutex> lock(pendingThreadsMutex);
+                toJoin.swap(pendingProbeThreads);
+            }
+            for (auto& t : toJoin) {
+                if (t.joinable()) t.join();
+            }
+        }
+    };
+    static ProbeState* sProbe = nullptr;
+    ProbeState probe;
+    sProbe = &probe;
+    ScopedDirectMapTestCleanup cleanup{[&]() {
+        probe.joinAll();
+        sProbe = nullptr;
+    }};
+
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t, void*, uint64_t) { sProbe->probeMutex("map"); };
+    vmOps.unmap_user_memory = [](uint64_t, uint64_t) {};
+
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    probe.origRegister = asOps.register_deallocation_callback;
+    ASSERT_NE(nullptr, probe.origRegister);
+    asOps.register_deallocation_callback =
+        [](void* ctx, uint64_t gpa, address_space_device_deallocation_callback_t fn) {
+            sProbe->probeMutex("register");
+            sProbe->origRegister(ctx, gpa, fn);
+        };
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    probe.state = mState;
+    createInstanceAndPhysDev();
+    createMockedDevice();
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7fa0'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x2000'0000ULL);
+    DirectMapMockMem mem =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+    uint64_t addr = 0x9000'0000ULL;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem.unboxed,
+                              &addr));
+    freeMockMemory(mBoxedDevice, mem);
+
+    probe.joinAll();
+    EXPECT_EQ(0, probe.callsWithMutexHeld.load());
+    ASSERT_EQ(2u, probe.order.size());
+    EXPECT_EQ("register", probe.order[0]);
+    EXPECT_EQ("map", probe.order[1]);
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, ConcurrentDeallocateAndFreeDuringInFlightMapCancelCleanly) {
+    struct MapPauseState {
+        std::mutex m;
+        std::condition_variable cv;
+        uint64_t pauseGpa = 0;
+        bool entered = false;
+        bool release = false;
+    };
+    static MapPauseState* sPause = nullptr;
+    MapPauseState pause;
+    sPause = &pause;
+
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+        if (gpa != sPause->pauseGpa) return;
+        {
+            std::lock_guard<std::mutex> lock(sPause->m);
+            sPause->entered = true;
+        }
+        sPause->cv.notify_all();
+        std::unique_lock<std::mutex> lock(sPause->m);
+        sPause->cv.wait(lock, [] { return sPause->release; });
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+    createMockedDevice();
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7fa4'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x2400'0000ULL);
+
+    // Subcase A: Guest DEALLOCATE_BLOCK races while map_user_memory() is in flight.
+    // The callback must not block; when map_user_memory() returns, the late map is undone,
+    // on_vkMapMemoryIntoAddressSpaceGOOGLE() fails cleanly, and the GPA becomes reusable.
+    {
+        constexpr uint64_t kGpaA = 0x9100'0000ULL;
+        pause.pauseGpa = kGpaA;
+        DirectMapMockMem mem1 =
+            allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+        DirectMapMockMem mem2 =
+            allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase + 0x10000));
+
+        VkResult mapRes = VK_SUCCESS;
+        std::thread mapThread;
+        ScopedDirectMapTestCleanup guard{[&]() {
+            {
+                std::lock_guard<std::mutex> lock(pause.m);
+                pause.release = true;
+            }
+            pause.cv.notify_all();
+            if (mapThread.joinable()) mapThread.join();
+        }};
+
+        mapThread = std::thread([&]() {
+            gfxstream::base::BumpPool localPool;
+            uint64_t addr = kGpaA;
+            mapRes = mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                &localPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem1.unboxed, &addr);
+        });
+        {
+            std::unique_lock<std::mutex> lock(pause.m);
+            ASSERT_TRUE(pause.cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&]() { return pause.entered; }));
+        }
+
+        // Fire guest DEALLOCATE_BLOCK while map_user_memory() is paused: must return immediately.
+        get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpaA);
+        EXPECT_EQ(0, recorder.unmapCountAt(kGpaA));
+
+        {
+            std::lock_guard<std::mutex> lock(pause.m);
+            pause.release = true;
+        }
+        pause.cv.notify_all();
+        mapThread.join();
+
+        EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY, mapRes);
+        EXPECT_EQ(1, recorder.unmapCountAt(kGpaA));
+
+        // GPA is free to be reused immediately by mem2, and freeing mem1 must not disturb mem2.
+        pause.pauseGpa = 0;
+        uint64_t addr2 = kGpaA;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem2.unboxed,
+                                  &addr2));
+        freeMockMemory(mBoxedDevice, mem1);
+        EXPECT_EQ(1, recorder.unmapCountAt(kGpaA));
+        freeMockMemory(mBoxedDevice, mem2);
+        EXPECT_EQ(2, recorder.unmapCountAt(kGpaA));
+    }
+
+    // Subcase B: on_vkFreeMemory() races while map_user_memory() is in flight.
+    // on_vkFreeMemory() must wait for map_user_memory() + undo unmap before vkUnmapMemory()/vkFreeMemory().
+    {
+        recorder.clear();
+        constexpr uint64_t kGpaB = 0x9110'0000ULL;
+        {
+            std::lock_guard<std::mutex> lock(pause.m);
+            pause.pauseGpa = kGpaB;
+            pause.entered = false;
+            pause.release = false;
+        }
+        DirectMapMockMem mem1 =
+            allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+
+        VkResult mapRes = VK_SUCCESS;
+        std::atomic<bool> freeDone{false};
+        std::thread mapThread;
+        std::thread freeThread;
+        ScopedDirectMapTestCleanup guard{[&]() {
+            {
+                std::lock_guard<std::mutex> lock(pause.m);
+                pause.release = true;
+            }
+            pause.cv.notify_all();
+            if (mapThread.joinable()) mapThread.join();
+            if (freeThread.joinable()) freeThread.join();
+        }};
+
+        mapThread = std::thread([&]() {
+            gfxstream::base::BumpPool localPool;
+            uint64_t addr = kGpaB;
+            mapRes = mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                &localPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem1.unboxed, &addr);
+        });
+        {
+            std::unique_lock<std::mutex> lock(pause.m);
+            ASSERT_TRUE(pause.cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&]() { return pause.entered; }));
+        }
+
+        freeThread = std::thread([&]() {
+            gfxstream::base::BumpPool localPool;
+            mState->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                    mem1.unboxed, nullptr);
+            freeDone.store(true, std::memory_order_release);
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        EXPECT_FALSE(freeDone.load(std::memory_order_acquire));
+        EXPECT_EQ(0, recorder.count("vkUnmapMemory"));
+        EXPECT_EQ(0, recorder.count("vkFreeMemory"));
+
+        {
+            std::lock_guard<std::mutex> lock(pause.m);
+            pause.release = true;
+        }
+        pause.cv.notify_all();
+        mapThread.join();
+        freeThread.join();
+        delete_VkDeviceMemory(Boxed<VkDeviceMemory>(mem1.boxed));
+
+        EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY, mapRes);
+        const auto events = recorder.snapshot();
+        ASSERT_EQ(4u, events.size());
+        EXPECT_EQ("map", events[0].kind);
+        EXPECT_EQ("unmap", events[1].kind);
+        EXPECT_EQ("vkUnmapMemory", events[2].kind);
+        EXPECT_EQ("vkFreeMemory", events[3].kind);
+    }
+
+    sPause = nullptr;
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, TeardownUnmapsBeforeRunningEmbedderDeallocationCallbacks) {
+    struct EmbedderLockState {
+        std::mutex embedderLock;
+        std::atomic<bool> inRunDealloc{false};
+        std::atomic<int> unmapCalls{0};
+        std::atomic<int> unmapCallsInsideRunDealloc{0};
+        std::atomic<int> runDeallocCalls{0};
+        void (*origRunDealloc)(uint64_t) = nullptr;
+    };
+    static EmbedderLockState* sEmbedder = nullptr;
+    EmbedderLockState embedder;
+    sEmbedder = &embedder;
+    ScopedDirectMapTestCleanup cleanup{[&]() { sEmbedder = nullptr; }};
+
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t, void*, uint64_t) {};
+    vmOps.unmap_user_memory = [](uint64_t, uint64_t) {
+        sEmbedder->unmapCalls.fetch_add(1, std::memory_order_relaxed);
+        if (sEmbedder->inRunDealloc.load(std::memory_order_acquire)) {
+            sEmbedder->unmapCallsInsideRunDealloc.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    embedder.origRunDealloc = asOps.run_deallocation_callbacks;
+    ASSERT_NE(nullptr, embedder.origRunDealloc);
+    // Simulate an embedder whose run_deallocation_callbacks() still holds an internal context lock.
+    asOps.run_deallocation_callbacks = [](uint64_t gpa) {
+        std::lock_guard<std::mutex> lock(sEmbedder->embedderLock);
+        sEmbedder->runDeallocCalls.fetch_add(1, std::memory_order_relaxed);
+        sEmbedder->inRunDealloc.store(true, std::memory_order_release);
+        sEmbedder->origRunDealloc(gpa);
+        sEmbedder->inRunDealloc.store(false, std::memory_order_release);
+    };
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+    createMockedDevice();
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7fa8'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x2800'0000ULL);
+    DirectMapMockMem mem1 =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+    DirectMapMockMem mem2 =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase + 0x10000));
+
+    uint64_t addr1 = 0x9200'0000ULL;
+    uint64_t addr2 = 0x9210'0000ULL;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem1.unboxed,
+                              &addr1));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem2.unboxed,
+                              &addr2));
+
+    // 1. on_vkFreeMemory() must unmap before invoking run_deallocation_callbacks().
+    freeMockMemory(mBoxedDevice, mem1);
+    EXPECT_EQ(1, embedder.unmapCalls.load());
+    EXPECT_EQ(1, embedder.runDeallocCalls.load());
+    EXPECT_EQ(0, embedder.unmapCallsInsideRunDealloc.load());
+
+    // 2. on_vkDestroyDevice() must also unmap before invoking run_deallocation_callbacks().
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+    mBoxedDevice = VK_NULL_HANDLE;
+    EXPECT_EQ(2, embedder.unmapCalls.load());
+    EXPECT_EQ(2, embedder.runDeallocCalls.load());
+    EXPECT_EQ(0, embedder.unmapCallsInsideRunDealloc.load());
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, FreeAndMapRejectMismatchedDeviceWithoutDispatchUaf) {
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+    const VkDevice boxedDev1 = createMockedDevice(/*trackInPrimary=*/true);
+    const VkDevice boxedDev2 = createMockedDevice(/*trackInPrimary=*/false);
+    const VkDevice unboxedDev1 = unbox_VkDevice(Boxed<VkDevice>(boxedDev1));
+    const VkDevice unboxedDev2 = unbox_VkDevice(Boxed<VkDevice>(boxedDev2));
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7fac'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x2c00'0000ULL);
+    void* const ptr1 = reinterpret_cast<void*>(kHostBase);
+    void* const ptr2 = reinterpret_cast<void*>(kHostBase + 0x10000);
+    DirectMapMockMem mem1 = allocateMockMemory(boxedDev1, 4096, ptr1);
+    DirectMapMockMem mem2 = allocateMockMemory(boxedDev1, 4096, ptr2);
+
+    // Mapping device1's memory via device2 must be rejected.
+    uint64_t wrongMapAddr = 0x9300'0000ULL;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           boxedDev2, mem2.unboxed,
+                                                           &wrongMapAddr));
+    EXPECT_EQ(0, recorder.count("map"));
+
+    // Valid direct-map of mem1 on its owning device1.
+    constexpr uint64_t kGpa = 0x9310'0000ULL;
+    uint64_t addr = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, boxedDev1, mem1.unboxed,
+                              &addr));
+
+    // Attempting to free device1's memory through device2 must be rejected without unmapping,
+    // freeing, or using device2's VulkanDispatch.
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDev2, mem1.unboxed,
+                            nullptr);
+    EXPECT_EQ(ptr1, mState->getMappedHostPointer(mem1.unboxed));
+    EXPECT_EQ(0, recorder.count("unmap"));
+    EXPECT_EQ(0, recorder.countForDevice("vkFreeMemory", unboxedDev1));
+    EXPECT_EQ(0, recorder.countForDevice("vkFreeMemory", unboxedDev2));
+
+    // Destroying device2 leaves device1's mem1 completely intact.
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDev2, nullptr);
+    untrackDevice(boxedDev2);
+    EXPECT_EQ(ptr1, mState->getMappedHostPointer(mem1.unboxed));
+    EXPECT_EQ(0, recorder.count("unmap"));
+
+    // Freeing mem1 and mem2 through their actual owner device1 works cleanly.
+    freeMockMemory(boxedDev1, mem1);
+    freeMockMemory(boxedDev1, mem2);
+    EXPECT_EQ(1, recorder.unmapCountAt(kGpa));
+    EXPECT_EQ(2, recorder.countForDevice("vkFreeMemory", unboxedDev1));
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, ConcurrentFreeMemorySyncWaitsForDriverVkFreeCompletion) {
+    struct SyncFreeState {
+        std::mutex m;
+        std::condition_variable cv;
+        bool unmapEntered = false;
+        bool releaseUnmap = false;
+        bool vkFreeEntered = false;
+        bool releaseVkFree = false;
+        std::atomic<bool> vkFreeCompleted{false};
+    };
+    static SyncFreeState* sSyncFree = nullptr;
+    SyncFreeState syncState;
+    sSyncFree = &syncState;
+
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t, void*, uint64_t) {};
+    vmOps.unmap_user_memory = [](uint64_t, uint64_t) {
+        {
+            std::lock_guard<std::mutex> lock(sSyncFree->m);
+            sSyncFree->unmapEntered = true;
+        }
+        sSyncFree->cv.notify_all();
+        std::unique_lock<std::mutex> lock(sSyncFree->m);
+        sSyncFree->cv.wait(lock, [] { return sSyncFree->releaseUnmap; });
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+    createMockedDevice();
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(nullptr, deviceVk);
+    deviceVk->vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
+        {
+            std::lock_guard<std::mutex> lock(sSyncFree->m);
+            sSyncFree->vkFreeEntered = true;
+        }
+        sSyncFree->cv.notify_all();
+        std::unique_lock<std::mutex> lock(sSyncFree->m);
+        sSyncFree->cv.wait(lock, [] { return sSyncFree->releaseVkFree; });
+        sSyncFree->vkFreeCompleted.store(true, std::memory_order_release);
+    };
+
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7fb0'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x3000'0000ULL);
+    DirectMapMockMem mem =
+        allocateMockMemory(mBoxedDevice, 4096, reinterpret_cast<void*>(kHostBase));
+    uint64_t addr = 0x9400'0000ULL;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem.unboxed,
+                              &addr));
+
+    std::atomic<bool> syncFreeReturned{false};
+    std::atomic<bool> syncFreeSawDriverFreeDone{false};
+    VkResult syncRes = VK_ERROR_UNKNOWN;
+    std::thread freeThread1;
+    std::thread syncFreeThread2;
+    ScopedDirectMapTestCleanup threadGuard{[&]() {
+        {
+            std::lock_guard<std::mutex> lock(syncState.m);
+            syncState.releaseUnmap = true;
+            syncState.releaseVkFree = true;
+        }
+        syncState.cv.notify_all();
+        if (freeThread1.joinable()) freeThread1.join();
+        if (syncFreeThread2.joinable()) syncFreeThread2.join();
+        sSyncFree = nullptr;
+    }};
+
+    // Thread 1 claims freeing and pauses in unmap_user_memory().
+    freeThread1 = std::thread([&]() {
+        gfxstream::base::BumpPool localPool;
+        mState->on_vkFreeMemory(&localPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                mem.unboxed, nullptr);
+    });
+    {
+        std::unique_lock<std::mutex> lock(syncState.m);
+        ASSERT_TRUE(syncState.cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&]() { return syncState.unmapEntered; }));
+    }
+
+    // Thread 2 calls on_vkFreeMemorySyncGOOGLE() concurrently while Thread 1 is mid-teardown.
+    syncFreeThread2 = std::thread([&]() {
+        gfxstream::base::BumpPool localPool;
+        syncRes = mState->on_vkFreeMemorySyncGOOGLE(&localPool, kInvalidSnapshotApiCallHandle,
+                                                    mBoxedDevice, mem.unboxed, nullptr);
+        syncFreeSawDriverFreeDone.store(syncState.vkFreeCompleted.load(std::memory_order_acquire),
+                                        std::memory_order_release);
+        syncFreeReturned.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    // Release unmap_user_memory() so Thread 1 enters vkFreeMemory() and pauses there.
+    {
+        std::lock_guard<std::mutex> lock(syncState.m);
+        syncState.releaseUnmap = true;
+    }
+    syncState.cv.notify_all();
+    {
+        std::unique_lock<std::mutex> lock(syncState.m);
+        ASSERT_TRUE(syncState.cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&]() { return syncState.vkFreeEntered; }));
+    }
+
+    // Thread 2 must NOT have returned VK_SUCCESS while Thread 1 is still inside vkFreeMemory().
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    EXPECT_FALSE(syncFreeReturned.load(std::memory_order_acquire));
+
+    // Release vkFreeMemory(); both threads complete and Thread 2 observed completion.
+    {
+        std::lock_guard<std::mutex> lock(syncState.m);
+        syncState.releaseVkFree = true;
+    }
+    syncState.cv.notify_all();
+    freeThread1.join();
+    syncFreeThread2.join();
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(mem.boxed));
+
+    EXPECT_EQ(VK_SUCCESS, syncRes);
+    EXPECT_TRUE(syncFreeSawDriverFreeDone.load());
+}
 
 }  // namespace
 }  // namespace vk
