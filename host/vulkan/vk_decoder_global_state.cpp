@@ -2246,6 +2246,8 @@ class VkDecoderGlobalState::Impl {
         auto* extImageFormatInfo =
             vk_find_struct<VkPhysicalDeviceExternalImageFormatInfo>(pImageFormatInfo);
 
+        const bool useFormatDmaBuf = usesPerFormatDmaBufFallback(pImageFormatInfo->format);
+        bool queriedFormatDmaBuf = false;
         if (extImageFormatInfo) {
             auto* mutExtImageFormatInfo =
                 const_cast<VkPhysicalDeviceExternalImageFormatInfo*>(extImageFormatInfo);
@@ -2253,8 +2255,16 @@ class VkDecoderGlobalState::Impl {
                 static_cast<VkExternalMemoryHandleTypeFlagBits>(
                     m_vkEmulation->transformExternalMemoryHandleTypeFlags_tohost(
                         mutExtImageFormatInfo->handleType));
-            if (mutExtImageFormatInfo->handleType ==
-                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
+            if (useFormatDmaBuf &&
+                (mutExtImageFormatInfo->handleType ==
+                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
+                 mutExtImageFormatInfo->handleType ==
+                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)) {
+                mutExtImageFormatInfo->handleType =
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                queriedFormatDmaBuf = true;
+            } else if (mutExtImageFormatInfo->handleType ==
+                       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
                 mutExtImageFormatInfo->handleType =
                     m_vkEmulation->getDefaultExternalMemoryHandleType();
             }
@@ -2290,12 +2300,17 @@ class VkDecoderGlobalState::Impl {
             return res;
         }
 
-        if (instanceInfo->apiVersion >= VK_MAKE_VERSION(1, 1, 0) &&
-            physdevInfo->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0)) {
+        const bool useCore11 = instanceInfo->apiVersion >= VK_MAKE_VERSION(1, 1, 0) &&
+                               physdevInfo->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0);
+        const bool useKhr = !useCore11 &&
+                            hasInstanceExtension(
+                                physdevInfo->instance,
+                                VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+
+        if (useCore11) {
             res = vk->vkGetPhysicalDeviceImageFormatProperties2(physicalDevice, pImageFormatInfo,
                                                                 pImageFormatProperties);
-        } else if (hasInstanceExtension(physdevInfo->instance,
-                                        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
+        } else if (useKhr) {
             res = vk->vkGetPhysicalDeviceImageFormatProperties2KHR(physicalDevice, pImageFormatInfo,
                                                                    pImageFormatProperties);
         } else {
@@ -2316,6 +2331,83 @@ class VkDecoderGlobalState::Impl {
                 pImageFormatInfo->tiling, pImageFormatInfo->usage, pImageFormatInfo->flags,
                 &pImageFormatProperties->imageFormatProperties);
         }
+        auto* outExtProps =
+            vk_find_struct<VkExternalImageFormatProperties>(pImageFormatProperties);
+        auto hasDmaBufExtProps = [&]() {
+            if (!outExtProps) {
+                return true;
+            }
+            const auto& extMemProps = outExtProps->externalMemoryProperties;
+            return (extMemProps.compatibleHandleTypes &
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0 &&
+                   (extMemProps.externalMemoryFeatures &
+                    (VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
+                     VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) != 0;
+        };
+        const bool needsDmaBufFallback =
+            queriedFormatDmaBuf && (res != VK_SUCCESS || !hasDmaBufExtProps());
+        if (needsDmaBufFallback && pImageFormatInfo->type == VK_IMAGE_TYPE_2D &&
+            (useCore11 || useKhr)) {
+            if (res == VK_SUCCESS) {
+                res = VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            auto tryDmaBufFallback = [&](const VkPhysicalDeviceImageFormatInfo2& fmtInfo) {
+                VkResult probeRes =
+                    useCore11
+                        ? vk->vkGetPhysicalDeviceImageFormatProperties2(physicalDevice, &fmtInfo,
+                                                                        pImageFormatProperties)
+                        : vk->vkGetPhysicalDeviceImageFormatProperties2KHR(
+                              physicalDevice, &fmtInfo, pImageFormatProperties);
+                return probeRes == VK_SUCCESS && hasDmaBufExtProps();
+            };
+
+            const auto preferredFallbackTiling =
+                m_vkEmulation
+                    ? m_vkEmulation->getDmaBufFallbackTilingForFormat(pImageFormatInfo->format)
+                    : std::nullopt;
+            if (pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+                preferredFallbackTiling == VK_IMAGE_TILING_LINEAR) {
+                VkPhysicalDeviceExternalImageFormatInfo dmabufExtInfo = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+                    .pNext = nullptr,
+                    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                };
+                VkPhysicalDeviceImageFormatInfo2 linearFmtInfo = *pImageFormatInfo;
+                linearFmtInfo.pNext = &dmabufExtInfo;
+                linearFmtInfo.tiling = VK_IMAGE_TILING_LINEAR;
+                linearFmtInfo.flags &=
+                    ~static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+                if (tryDmaBufFallback(linearFmtInfo)) {
+                    res = VK_SUCCESS;
+                }
+            }
+
+            if (res != VK_SUCCESS && m_vkEmulation && m_vkEmulation->supportsDrmFormatModifier() &&
+                pImageFormatInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+                VkPhysicalDeviceImageDrmFormatModifierInfoEXT drmModInfo = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+                    .pNext = nullptr,
+                    .drmFormatModifier =
+                        LinearDrmFormatModifierImageCreatePlan::kDrmFormatModLinear,
+                    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                };
+                VkPhysicalDeviceExternalImageFormatInfo dmabufExtInfo = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+                    .pNext = &drmModInfo,
+                    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                };
+                VkPhysicalDeviceImageFormatInfo2 modFmtInfo = *pImageFormatInfo;
+                modFmtInfo.pNext = &dmabufExtInfo;
+                modFmtInfo.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+                modFmtInfo.flags &=
+                    ~static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+                if (tryDmaBufFallback(modFmtInfo)) {
+                    res = VK_SUCCESS;
+                }
+            }
+        } else if (needsDmaBufFallback && res == VK_SUCCESS) {
+            res = VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
         if (res != VK_SUCCESS) {
             return res;
         }
@@ -2327,6 +2419,14 @@ class VkDecoderGlobalState::Impl {
         if (extImageFormatInfo && extImageFormatProps) {
             extImageFormatProps->externalMemoryProperties.externalMemoryFeatures |=
                 VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
+            if (queriedFormatDmaBuf) {
+                extImageFormatProps->externalMemoryProperties.externalMemoryFeatures |=
+                    VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+                extImageFormatProps->externalMemoryProperties.exportFromImportedHandleTypes |=
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                extImageFormatProps->externalMemoryProperties.compatibleHandleTypes |=
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            }
         }
 
         if (emulatedTexture) {
@@ -4190,6 +4290,12 @@ class VkDecoderGlobalState::Impl {
             pCreateInfo = &snapshotCreateInfo;
         }
 
+        VkImageCreateInfo effectiveCreateInfo = *pCreateInfo;
+        VkExternalMemoryHandleTypeFlags externalHandleTypes = 0;
+        if (const auto* extMemCreateInfo =
+                vk_find_struct<VkExternalMemoryImageCreateInfo>(pCreateInfo)) {
+            externalHandleTypes = extMemCreateInfo->handleTypes;
+        }
         VkResult createRes = VK_SUCCESS;
 
         if (nativeBufferANDROID) {
@@ -4214,6 +4320,36 @@ class VkDecoderGlobalState::Impl {
             }
         } else {
             createRes = vk->vkCreateImage(device, pCreateInfo, nullptr, pImage);
+            if (createRes != VK_SUCCESS && usesPerFormatDmaBufFallback(pCreateInfo->format) &&
+                (externalHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0) {
+                if (pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
+                    pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL && m_vkEmulation &&
+                    m_vkEmulation->getDmaBufFallbackTilingForFormat(pCreateInfo->format) ==
+                        VK_IMAGE_TILING_LINEAR) {
+                    VkImageCreateInfo linearCreateInfo = *pCreateInfo;
+                    linearCreateInfo.tiling = VK_IMAGE_TILING_LINEAR;
+                    linearCreateInfo.flags &=
+                        ~static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+                    if (vk->vkCreateImage(device, &linearCreateInfo, nullptr, pImage) ==
+                        VK_SUCCESS) {
+                        createRes = VK_SUCCESS;
+                        effectiveCreateInfo = linearCreateInfo;
+                        pCreateInfo = &effectiveCreateInfo;
+                    }
+                }
+                if (createRes != VK_SUCCESS &&
+                    pCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+                    hasDeviceExtension(device, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) {
+                    const VkResult fallbackRes = CreateImageWithLinearDrmModifierFallback(
+                        vk, device, *pCreateInfo, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                        pImage, &effectiveCreateInfo);
+                    if (fallbackRes == VK_SUCCESS) {
+                        createRes = VK_SUCCESS;
+                        externalHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                        pCreateInfo = &effectiveCreateInfo;
+                    }
+                }
+            }
         }
 
         if (createRes != VK_SUCCESS) return createRes;
@@ -4243,10 +4379,7 @@ class VkDecoderGlobalState::Impl {
         imageInfo.preSnapshotUsage = preSnapshotUsage;
         imageInfo.layout = pCreateInfo->initialLayout;
         imageInfo.anbInfo = std::move(anbInfo);
-        if (const auto* extMemCreateInfo =
-                vk_find_struct<VkExternalMemoryImageCreateInfo>(pCreateInfo)) {
-            imageInfo.externalHandleTypes = extMemCreateInfo->handleTypes;
-        }
+        imageInfo.externalHandleTypes = externalHandleTypes;
 #ifdef __ANDROID__
         // Deferred image layout, see ImageInfo::DeferredLayoutInfo. Only for supported 1-mip,
         // 1-layer AHB-external images we are not already backing another way: the ANB path owns
@@ -4474,16 +4607,25 @@ class VkDecoderGlobalState::Impl {
 
         const bool colorBufferIsLinearlyTiled =
             (colorBufferInfo.memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 ||
-            colorBufferInfo.imageCreateInfoShallow.tiling == VK_IMAGE_TILING_LINEAR;
+            colorBufferInfo.imageCreateInfoShallow.tiling == VK_IMAGE_TILING_LINEAR ||
+            colorBufferInfo.imageCreateInfoShallow.tiling ==
+                VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
 
         VkMemoryRequirements imageMemoryRequirements{};
-        vk->vkGetImageMemoryRequirements(device, image, &imageMemoryRequirements);
+        getImageMemoryRequirements(vk, device, image, imageInfo->imageCreateInfoShallow.tiling,
+                                   &imageMemoryRequirements);
 
         const bool guestSuppliedMemorySupportsImageUsages =
             memoryInfo->memoryIndex < VK_MAX_MEMORY_TYPES &&
             (imageMemoryRequirements.memoryTypeBits & (1u << memoryInfo->memoryIndex)) != 0;
+        const bool colorBufferUsesDrmModifier =
+            colorBufferInfo.imageCreateInfoShallow.tiling ==
+            VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
         const bool guestSuppliedImageIsLinearlyTiled =
-            imageInfo->imageCreateInfoShallow.tiling == VK_IMAGE_TILING_LINEAR;
+            colorBufferUsesDrmModifier
+                ? (imageInfo->imageCreateInfoShallow.tiling ==
+                   VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+                : (imageInfo->imageCreateInfoShallow.tiling == VK_IMAGE_TILING_LINEAR);
 
         if (guestSuppliedMemorySupportsImageUsages &&
             (!colorBufferIsLinearlyTiled || guestSuppliedImageIsLinearlyTiled)) {
@@ -7352,7 +7494,12 @@ class VkDecoderGlobalState::Impl {
                                          VkMemoryRequirements* pMemoryRequirements) {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
-        vk->vkGetImageMemoryRequirements(device, image, pMemoryRequirements);
+        VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            tiling = imageTilingLocked(image);
+        }
+        getImageMemoryRequirements(vk, device, image, tiling, pMemoryRequirements);
         std::lock_guard<std::mutex> lock(mMutex);
 
         auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
@@ -7394,6 +7541,9 @@ class VkDecoderGlobalState::Impl {
                 }
                 targetImage = imageInfo->compressInfo->compressedMipmap(subresource.mipLevel);
                 subresource.mipLevel = 0;
+            } else if (imageInfo) {
+                adjustSubresourceAspectForTiling(imageInfo->imageCreateInfoShallow.tiling,
+                                                 &subresource.aspectMask);
             }
         }
         vk->vkGetImageSubresourceLayout(device, targetImage, &subresource, pLayout);
@@ -7448,6 +7598,9 @@ class VkDecoderGlobalState::Impl {
                 }
                 targetImage = imageInfo->compressInfo->compressedMipmap(mipLevel);
                 subresource.imageSubresource.mipLevel = 0;
+            } else if (imageInfo) {
+                adjustSubresourceAspectForTiling(imageInfo->imageCreateInfoShallow.tiling,
+                                                 &subresource.imageSubresource.aspectMask);
             }
         }
         getImageSubresourceLayout2(vk, device, targetImage, &subresource, pLayout);
@@ -7503,7 +7656,7 @@ class VkDecoderGlobalState::Impl {
             }
             uint64_t size = 0;
             for (uint32_t i = 0; i < layerCount; ++i) {
-                const VkImageSubresource2 copySubresource = {
+                VkImageSubresource2 copySubresource = {
                     .sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2,
                     .pNext = nullptr,
                     .imageSubresource =
@@ -7513,6 +7666,10 @@ class VkDecoderGlobalState::Impl {
                             .arrayLayer = subresource.baseArrayLayer + i,
                         },
                 };
+                if (!imageInfo.compressInfo) {
+                    adjustSubresourceAspectForTiling(createInfo.tiling,
+                                                     &copySubresource.imageSubresource.aspectMask);
+                }
                 VkSubresourceHostMemcpySize memcpySize = {
                     .sType = VK_STRUCTURE_TYPE_SUBRESOURCE_HOST_MEMCPY_SIZE,
                     .pNext = nullptr,
@@ -13106,8 +13263,22 @@ class VkDecoderGlobalState::Impl {
                 imageCreateInfo.usage |=
                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
             }
-            if (pExternalMemoryImageCi && pExternalMemoryImageCi->handleTypes &
-                                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
+            const bool useFormatDmaBuf = usesPerFormatDmaBufFallback(imageCreateInfo.format);
+            if (pExternalMemoryImageCi && useFormatDmaBuf &&
+                (pExternalMemoryImageCi->handleTypes &
+                 (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID))) {
+                pExternalMemoryImageCi->handleTypes &=
+                    ~(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
+                pExternalMemoryImageCi->handleTypes |=
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            }
+            if (pExternalMemoryImageCi &&
+                (pExternalMemoryImageCi->handleTypes &
+                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) &&
+                imageCreateInfo.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+                !useFormatDmaBuf) {
                 const VkExternalMemoryHandleTypeFlagBits defaultHandleType =
                     m_vkEmulation->getDefaultExternalMemoryHandleType();
                 if (defaultHandleType ==
@@ -13375,6 +13546,44 @@ class VkDecoderGlobalState::Impl {
     bool hasSnapshotLoadError() const { return mSnapshotLoadHasError; }
 
    private:
+    bool usesPerFormatDmaBufFallback(VkFormat format) const {
+        return m_vkEmulation && m_vkEmulation->supportsExternalMemory() &&
+               m_vkEmulation->getExternalMemoryHandleTypeForFormat(format) ==
+                   VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
+               m_vkEmulation->getDefaultExternalMemoryHandleType() !=
+                   VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    }
+
+    static void getImageMemoryRequirements(VulkanDispatch* vk, VkDevice device, VkImage image,
+                                           VkImageTiling tiling, VkMemoryRequirements* outReqs) {
+        auto getImgMemReqs2 = vk->vkGetImageMemoryRequirements2
+                                  ? vk->vkGetImageMemoryRequirements2
+                                  : vk->vkGetImageMemoryRequirements2KHR;
+        if (tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && getImgMemReqs2) {
+            VkImageMemoryRequirementsInfo2 reqInfo2 = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+                .pNext = nullptr,
+                .image = image,
+            };
+            VkMemoryRequirements2 reqs2 = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+                .pNext = nullptr,
+            };
+            getImgMemReqs2(device, &reqInfo2, &reqs2);
+            *outReqs = reqs2.memoryRequirements;
+            return;
+        }
+        vk->vkGetImageMemoryRequirements(device, image, outReqs);
+    }
+
+    static void adjustSubresourceAspectForTiling(VkImageTiling tiling,
+                                                 VkImageAspectFlags* aspectMask) {
+        if (tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+            *aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+            *aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT;
+        }
+    }
+
     bool isEmulatedInstanceExtension(const char* name) const {
         for (auto emulatedExt : kEmulatedInstanceExtensions) {
             if (!strcmp(emulatedExt, name)) return true;
@@ -13446,6 +13655,7 @@ class VkDecoderGlobalState::Impl {
                 // the host's Vulkan loader architecture, this could result in NULL function pointer access
                 // (i.e. on vkGetImageDrmFormatModifierPropertiesEXT()). So just enable it if it's
                 // available.
+                VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
                 VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
 #ifdef _WIN32
                 VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
@@ -13465,6 +13675,7 @@ class VkDecoderGlobalState::Impl {
 #if defined(__linux__)
         // A dma-buf is a Linux kernel construct, commonly used with open-source DRM drivers.
         // See https://docs.kernel.org/driver-api/dma-buf.html for details.
+        hostAlwaysDeviceExtensions.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
         hostAlwaysDeviceExtensions.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
 #endif
 

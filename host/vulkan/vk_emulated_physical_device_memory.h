@@ -29,6 +29,14 @@ void configureAndroidHostMemoryTransport(gfxstream::host::FeatureSet* features,
                                          bool supportsExternalMemoryHost, bool canUseUdmabuf,
                                          bool hostCpuCacheCoherent);
 
+// Returns `desiredPropertyFlags` when at least one memory type in `requiredMemoryTypeBits`
+// advertises any of `desiredPropertyFlags`; otherwise relaxes the filter to 0 so callers (such as
+// linear external ColorBuffers backed by a host-visible-only heap) still select a valid bit from
+// `requiredMemoryTypeBits` per VUID-VkMemoryAllocateInfo-memoryTypeIndex-02385.
+VkMemoryPropertyFlags FilterCompatibleMemoryPropertyFlags(
+    const VkPhysicalDeviceMemoryProperties& memProps, uint32_t requiredMemoryTypeBits,
+    VkMemoryPropertyFlags desiredPropertyFlags);
+
 // A physical device may have memory types that are not desirable or are not
 // supportable by the host renderer. This class helps to track the original
 // host memory types, helps to track the emulated memory types shared with the

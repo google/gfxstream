@@ -154,6 +154,11 @@ TEST(VkGuestMemoryUtilsTest, SystemBlobDeviceLocalTypeWhenEverythingIsHostVisibl
     EXPECT_EQ(requirements.memoryTypeBits, 0b111u);
 
     requirements = {.memoryTypeBits = 0b11};
+    helper.transformToGuestImageMemoryRequirements(VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                                                   &requirements);
+    EXPECT_EQ(requirements.memoryTypeBits, 0b111u);
+
+    requirements = {.memoryTypeBits = 0b11};
     helper.transformToGuestImageMemoryRequirements(VK_IMAGE_TILING_OPTIMAL, &requirements);
     EXPECT_EQ(requirements.memoryTypeBits, 0b010u);
 
@@ -161,6 +166,30 @@ TEST(VkGuestMemoryUtilsTest, SystemBlobDeviceLocalTypeWhenEverythingIsHostVisibl
     requirements = {.memoryTypeBits = 0b01};
     helper.transformToGuestImageMemoryRequirements(VK_IMAGE_TILING_OPTIMAL, &requirements);
     EXPECT_EQ(requirements.memoryTypeBits, 0b001u);
+}
+
+TEST(VkGuestMemoryUtilsTest, FilterCompatibleMemoryPropertyFlagsRelaxesOnlyWhenUnmatched) {
+    const VkPhysicalDeviceMemoryProperties memProps = {
+        .memoryTypeCount = 2,
+        .memoryTypes =
+            {
+                {.propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, .heapIndex = 0},
+                {.propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, .heapIndex = 1},
+            },
+        .memoryHeapCount = 2,
+    };
+
+    EXPECT_EQ(FilterCompatibleMemoryPropertyFlags(memProps, 0b11u, 0), 0u);
+    EXPECT_EQ(FilterCompatibleMemoryPropertyFlags(memProps, 0b10u,
+                                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    EXPECT_EQ(FilterCompatibleMemoryPropertyFlags(memProps, 0b01u,
+                                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+              0u);
+    EXPECT_EQ(FilterCompatibleMemoryPropertyFlags(
+                  memProps, 0b11u,
+                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+              0u);
 }
 
 TEST(VkGuestMemoryUtilsTest, ReserveAHardwareBuffer) {
