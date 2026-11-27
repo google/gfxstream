@@ -651,6 +651,65 @@ int VirtioGpuResource::TransferRead(uint64_t offset, stream_renderer_box* box,
     } else if (mResourceType == VirtioGpuResourceType::BUFFER) {
         ret = ReadFromBufferToLinear(offset, box);
     } else if (mResourceType == VirtioGpuResourceType::COLOR_BUFFER) {
+        // VMM display fallback (e.g. non-AHB DMA_BUF ColorBuffers) calls TransferRead with
+        // caller-supplied target iovs on ColorBuffers that have no guest AttachIov backing.
+        // Prefer importing the dmabuf directly in the Wayland bridge or crosvm GPU display and
+        // blitting to an AHB instead of falling back to CPU TransferRead when supported.
+        // Lazily allocate a linear staging buffer only when caller-supplied iovs are valid
+        // and large enough to hold the full ColorBuffer transfer.
+        if (mIovs.empty() && iovs && mCreateArgs) {
+            if (box->w == 0U || box->h == 0U || box->x > mCreateArgs->width ||
+                box->y > mCreateArgs->height || box->w > mCreateArgs->width - box->x ||
+                box->h > mCreateArgs->height - box->y) {
+                GFXSTREAM_ERROR(
+                    "Failed to transfer: invalid box (%u,%u,%u,%u) for resource %d (%ux%u).",
+                    box->x, box->y, box->w, box->h, mId, mCreateArgs->width, mCreateArgs->height);
+                return -EINVAL;
+            }
+            size_t totalIovSize = 0;
+            for (const auto& iov : *iovs) {
+                if (iov.iov_len > 0 && !iov.iov_base) {
+                    GFXSTREAM_ERROR("Failed to transfer: null caller iov base for resource %d.",
+                                    mId);
+                    return -EINVAL;
+                }
+                if (!SafeAddSizeT(totalIovSize, iov.iov_len, &totalIovSize)) {
+                    GFXSTREAM_ERROR(
+                        "Failed to transfer: caller iov length overflows for resource %d.", mId);
+                    return -EINVAL;
+                }
+            }
+            const size_t requiredSize =
+                GetTransferSize(mCreateArgs->format, mCreateArgs->width, mCreateArgs->height, 0, 0,
+                                mCreateArgs->width, mCreateArgs->height);
+            const size_t transferStart =
+                GetTransferOffset(mCreateArgs->format, mCreateArgs->width, mCreateArgs->height,
+                                  box->x, box->y, box->w, box->h);
+            const size_t transferLength =
+                GetTransferSize(mCreateArgs->format, mCreateArgs->width, mCreateArgs->height,
+                                box->x, box->y, box->w, box->h);
+            size_t requiredIovSize = 0;
+            if (!ToGfxstreamFormat(mCreateArgs->format) || requiredSize == 0 ||
+                requiredSize == std::numeric_limits<size_t>::max() ||
+                requiredSize > std::numeric_limits<uint32_t>::max() ||
+                transferStart == std::numeric_limits<size_t>::max() || transferLength == 0 ||
+                transferLength == std::numeric_limits<size_t>::max() ||
+                !SafeAddSizeT(transferStart, transferLength, &requiredIovSize) ||
+                requiredIovSize > requiredSize || requiredIovSize > totalIovSize) {
+                GFXSTREAM_ERROR(
+                    "Failed to transfer: invalid or undersized caller iovs for resource %d "
+                    "(total=%zu, required_iov=%zu, surface=%zu).",
+                    mId, totalIovSize, requiredIovSize, requiredSize);
+                return -EINVAL;
+            }
+            if (!FrameBuffer::getFB()) {
+                GFXSTREAM_ERROR("Failed to transfer: FrameBuffer is not initialized.");
+                return -EINVAL;
+            }
+            if (mLinear.empty()) {
+                mLinear.resize(requiredSize, 0);
+            }
+        }
         ret = ReadFromColorBufferToLinear(offset, box);
     } else {
         GFXSTREAM_ERROR("Failed to transfer: unhandled resource type.");
@@ -840,16 +899,20 @@ int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_rende
         return -EINVAL;
     }
 
+    FrameBuffer* fb = FrameBuffer::getFB();
+    if (!fb) {
+        GFXSTREAM_ERROR("Failed to transfer: FrameBuffer is not initialized.");
+        return -EINVAL;
+    }
+
     // We always xfer the whole thing again from GL
     // since it's fiddly to calc / copy-out subregions
     if (IsYuvFormat(format)) {
-        FrameBuffer::getFB()->readColorBufferYUV(mCreateArgs->handle, 0, 0, mCreateArgs->width,
-                                                 mCreateArgs->height, mLinear.data(),
-                                                 mLinear.size());
+        fb->readColorBufferYUV(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
+                               mLinear.data(), mLinear.size());
     } else {
-        FrameBuffer::getFB()->readColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width,
-                                              mCreateArgs->height, format, mLinear.data(),
-                                              mLinear.size());
+        fb->readColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
+                            format, mLinear.data(), mLinear.size());
     }
 
     return 0;
