@@ -334,7 +334,8 @@ void EmulatedPhysicalDeviceMemoryProperties::transformToGuestMemoryRequirements(
 void EmulatedPhysicalDeviceMemoryProperties::transformToGuestImageMemoryRequirements(
     VkImageTiling tiling, VkMemoryRequirements* memoryRequirements) const {
     transformToGuestMemoryRequirements(memoryRequirements);
-    if (tiling == VK_IMAGE_TILING_LINEAR || !mGuestSystemBlobImageMemoryTypeIndex) {
+    if (tiling == VK_IMAGE_TILING_LINEAR || tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+        !mGuestSystemBlobImageMemoryTypeIndex) {
         return;
     }
 
@@ -426,6 +427,22 @@ void configureAndroidHostMemoryTransport(gfxstream::host::FeatureSet* features,
             hostCpuCacheCoherent ? "Host maintains CPU/GPU cache coherency"
                                  : "Host requires coherent memory emulation");
     }
+}
+
+VkMemoryPropertyFlags FilterCompatibleMemoryPropertyFlags(
+    const VkPhysicalDeviceMemoryProperties& memProps, uint32_t requiredMemoryTypeBits,
+    VkMemoryPropertyFlags desiredPropertyFlags) {
+    if (desiredPropertyFlags == 0) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < memProps.memoryTypeCount && i < VK_MAX_MEMORY_TYPES; ++i) {
+        if ((requiredMemoryTypeBits & (1u << i)) != 0 &&
+            (memProps.memoryTypes[i].propertyFlags & desiredPropertyFlags) ==
+                desiredPropertyFlags) {
+            return desiredPropertyFlags;
+        }
+    }
+    return 0;
 }
 
 }  // namespace vk

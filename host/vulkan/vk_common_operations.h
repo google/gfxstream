@@ -39,6 +39,7 @@
 #include "device_lost_helper.h"
 #include "display_vk.h"
 #include "external_memory.h"
+#include "gfxstream/ManagedDescriptor.h"
 #include "gfxstream/Optional.h"
 #include "gfxstream/ThreadAnnotations.h"
 #include "gfxstream/host/GfxApiLogger.h"
@@ -194,6 +195,8 @@ class VkEmulation {
 
     bool supportsDmaBuf() const;
 
+    bool supportsDrmFormatModifier() const;
+
     bool supportsExternalMemoryHostProperties() const;
 
     bool isSwapchainEnabled() const;
@@ -261,6 +264,8 @@ class VkEmulation {
     void onVkDeviceLost();
 
     VkExternalMemoryHandleTypeFlagBits getDefaultExternalMemoryHandleType();
+    VkExternalMemoryHandleTypeFlagBits getExternalMemoryHandleTypeForFormat(VkFormat format) const;
+    std::optional<VkImageTiling> getDmaBufFallbackTilingForFormat(VkFormat format) const;
 
     void appendExternalMemoryModeDeviceExtensions(std::vector<const char*>& outDeviceExtensions);
     ExternalMemory::Mode getExternalMemoryMode() const;
@@ -410,6 +415,8 @@ class VkEmulation {
 
         bool glExported = false;
         bool externalMemoryCompatible = false;
+        bool useDmaBufBacking = false;
+        bool dmaBufExportable = false;
 
         VulkanMode vulkanMode = VulkanMode::Default;
     };
@@ -642,6 +649,17 @@ class VkEmulation {
     std::tuple<VkCommandBuffer, VkFence> allocateQueueTransferCommandBufferLocked() REQUIRES(mMutex);
 
     void freeExternalMemoryLocked(VulkanDispatch* vk, ExternalMemoryInfo* info) REQUIRES(mMutex);
+
+#ifdef __ANDROID__
+    struct PreparedUdmabufImport {
+        gfxstream::base::ManagedDescriptor importFd;
+        gfxstream::base::ManagedDescriptor exportFd;
+        VkDeviceSize size = 0;
+        uint32_t memoryTypeIndex = 0;
+    };
+    std::optional<PreparedUdmabufImport> prepareUdmabufDmaBufImportLocked(
+        VulkanDispatch* vk, ColorBufferInfo* cbInfoPtr, VkDeviceSize minSize);
+#endif
 
     bool readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int pixelsWidth,
                                         int pixelsHeight, GFXSTREAM_ROTATION pixelsRotation,
