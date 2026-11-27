@@ -496,6 +496,53 @@ TEST(VirtioGpuFrontendSnapshotTest, SnapshotCoordinatesAsgPrePostSaveAndHandlesE
     EXPECT_NE(frontend.snapshot(okDir2.string().c_str()), 0);
     EXPECT_EQ(renderer->resumeAllCalls, resumeBeforeFinishFail + 1);
 }
+
+TEST(VirtioGpuResourceSecurityTest, ValidatesUnattachedColorBufferTransferReadCallerIovs) {
+    snapshot::VirtioGpuResourceSnapshot cbSnap;
+    cbSnap.set_id(12);
+    cbSnap.set_type(
+        static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::COLOR_BUFFER));
+    auto* cbCreate = cbSnap.mutable_create_args();
+    cbCreate->set_id(12);
+    cbCreate->set_target(2);
+    cbCreate->set_format(VIRGL_FORMAT_R8G8B8A8_UNORM);
+    cbCreate->set_bind(VIRGL_BIND_SAMPLER_VIEW);
+    cbCreate->set_width(4);
+    cbCreate->set_height(4);
+    cbCreate->set_depth(1);
+    cbCreate->set_array_size(1);
+
+    auto cbResOpt = VirtioGpuResource::Restore(cbSnap);
+    ASSERT_TRUE(cbResOpt.has_value());
+
+    std::vector<uint8_t> fullBuf(4 * 4 * 4, 0);
+    std::vector<struct iovec> fullIovs = {{.iov_base = fullBuf.data(), .iov_len = fullBuf.size()}};
+    stream_renderer_box validBox = {.x = 0, .y = 0, .z = 0, .w = 4, .h = 4, .d = 1};
+
+    // Invalid box bounds
+    stream_renderer_box emptyBox = {.x = 0, .y = 0, .z = 0, .w = 0, .h = 4, .d = 1};
+    stream_renderer_box oobBox = {.x = 2, .y = 0, .z = 0, .w = 3, .h = 4, .d = 1};
+    EXPECT_EQ(cbResOpt->TransferRead(0, &emptyBox, fullIovs), -EINVAL);
+    EXPECT_EQ(cbResOpt->TransferRead(0, &oobBox, fullIovs), -EINVAL);
+
+    // Null iov_base with non-zero length
+    std::vector<struct iovec> nullIovs = {{.iov_base = nullptr, .iov_len = fullBuf.size()}};
+    EXPECT_EQ(cbResOpt->TransferRead(0, &validBox, nullIovs), -EINVAL);
+
+    // size_t overflow across caller iovs
+    std::vector<struct iovec> overflowIovs = {
+        {.iov_base = fullBuf.data(), .iov_len = 16},
+        {.iov_base = fullBuf.data(), .iov_len = std::numeric_limits<size_t>::max()},
+    };
+    EXPECT_EQ(cbResOpt->TransferRead(0, &validBox, overflowIovs), -EINVAL);
+
+    // Undersized caller iovs
+    std::vector<struct iovec> smallIovs = {{.iov_base = fullBuf.data(), .iov_len = 16}};
+    EXPECT_EQ(cbResOpt->TransferRead(0, &validBox, smallIovs), -EINVAL);
+
+    // Valid caller iovs without an initialized FrameBuffer must return -EINVAL rather than crash
+    EXPECT_EQ(cbResOpt->TransferRead(0, &validBox, fullIovs), -EINVAL);
+}
 #endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
 
 TEST(VirtioGpuFrontendCapsTest, VulkanCapsetAdvertisesAsyncResetsByDefault) {
