@@ -16,8 +16,28 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <type_traits>
 #include <utility>
+
+#if defined(__linux__)
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL 0x0001
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
+#endif
+#endif
 
 namespace gfxstream {
 namespace base {
@@ -164,6 +184,42 @@ TEST(SharedMemory, CreateNoMapping) {
     mem.close();
     ASSERT_FALSE(mem.isOpen());
 }
+
+#if defined(__linux__)
+TEST(SharedMemory, MemfdHasSeals) {
+    base::SharedMemory mem("tst_memfd_seals", 4096);
+    ASSERT_EQ(0, mem.create(0600));
+    ASSERT_TRUE(mem.isOpen());
+
+    const int seals = fcntl(mem.getFd(), F_GET_SEALS);
+    ASSERT_NE(-1, seals);
+    constexpr int kExpectedSeals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW;
+    EXPECT_EQ(kExpectedSeals, seals & kExpectedSeals);
+
+    errno = 0;
+    EXPECT_EQ(-1, ftruncate(mem.getFd(), 0));
+    EXPECT_EQ(EPERM, errno);
+}
+#endif
+
+#if !defined(_WIN32)
+TEST(SharedMemory, FileBackedCreateSucceeds) {
+    std::string dir = testing::TempDir();
+    if (!dir.empty() && dir.back() != '/') {
+        dir += '/';
+    }
+    const std::string path = dir + "gfxstream_shm_file_backed_test.mem";
+    const std::string payload = "Hello FileBacked!";
+    base::SharedMemory mem("file://" + path, payload.size());
+    ASSERT_EQ(0, mem.create(0600));
+    ASSERT_TRUE(mem.isOpen());
+    ASSERT_TRUE(mem.isMapped());
+    std::memcpy(*mem, payload.data(), payload.size());
+    EXPECT_EQ(0, std::memcmp(*mem, payload.data(), payload.size()));
+    mem.close(true);
+    ASSERT_FALSE(mem.isOpen());
+}
+#endif
 
 }  // namespace base
 }  // namespace android
