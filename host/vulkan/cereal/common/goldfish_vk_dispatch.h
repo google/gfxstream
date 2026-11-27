@@ -502,6 +502,10 @@ struct VulkanDispatch {
 #ifdef VK_KHR_swapchain_maintenance1
     PFN_vkReleaseSwapchainImagesKHR vkReleaseSwapchainImagesKHR;
 #endif
+#ifdef VK_KHR_cooperative_matrix
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR
+        vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR;
+#endif
 #ifdef VK_KHR_line_rasterization
     PFN_vkCmdSetLineStippleKHR vkCmdSetLineStippleKHR;
 #endif

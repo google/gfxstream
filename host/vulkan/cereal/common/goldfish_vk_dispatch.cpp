@@ -718,6 +718,11 @@ void init_vulkan_dispatch_from_system_loader(DlOpenFunc dlOpenFunc, DlSymFunc dl
     out->vkReleaseSwapchainImagesKHR =
         (PFN_vkReleaseSwapchainImagesKHR)dlSymFunc(lib, "vkReleaseSwapchainImagesKHR");
 #endif
+#ifdef VK_KHR_cooperative_matrix
+    out->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)dlSymFunc(
+            lib, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+#endif
 #ifdef VK_KHR_line_rasterization
     out->vkCmdSetLineStippleKHR =
         (PFN_vkCmdSetLineStippleKHR)dlSymFunc(lib, "vkCmdSetLineStippleKHR");
@@ -1851,6 +1856,11 @@ void init_vulkan_dispatch_from_instance(VulkanDispatch* vk, VkInstance instance,
 #ifdef VK_KHR_swapchain_maintenance1
     out->vkReleaseSwapchainImagesKHR = (PFN_vkReleaseSwapchainImagesKHR)vk->vkGetInstanceProcAddr(
         instance, "vkReleaseSwapchainImagesKHR");
+#endif
+#ifdef VK_KHR_cooperative_matrix
+    out->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vk->vkGetInstanceProcAddr(
+            instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
 #endif
 #ifdef VK_KHR_line_rasterization
     out->vkCmdSetLineStippleKHR =
@@ -3011,6 +3021,11 @@ void init_vulkan_dispatch_from_device(VulkanDispatch* vk, VkDevice device, Vulka
 #ifdef VK_KHR_swapchain_maintenance1
     out->vkReleaseSwapchainImagesKHR = (PFN_vkReleaseSwapchainImagesKHR)vk->vkGetDeviceProcAddr(
         device, "vkReleaseSwapchainImagesKHR");
+#endif
+#ifdef VK_KHR_cooperative_matrix
+    out->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vk->vkGetDeviceProcAddr(
+            device, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
 #endif
 #ifdef VK_KHR_line_rasterization
     out->vkCmdSetLineStippleKHR =

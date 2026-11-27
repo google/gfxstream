@@ -515,6 +515,11 @@ size_t goldfish_vk_extension_struct_size(VkStructureType rootType, const void* s
             return sizeof(VkPresentRegionsKHR);
         }
 #endif
+#ifdef VK_KHR_shader_bfloat16
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR: {
+            return sizeof(VkPhysicalDeviceShaderBfloat16FeaturesKHR);
+        }
+#endif
 #ifdef VK_KHR_pipeline_executable_properties
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR: {
             return sizeof(VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR);
@@ -540,6 +545,14 @@ size_t goldfish_vk_extension_struct_size(VkStructureType rootType, const void* s
         }
         case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_KHR: {
             return sizeof(VkSwapchainPresentScalingCreateInfoKHR);
+        }
+#endif
+#ifdef VK_KHR_cooperative_matrix
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
+            return sizeof(VkPhysicalDeviceCooperativeMatrixFeaturesKHR);
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: {
+            return sizeof(VkPhysicalDeviceCooperativeMatrixPropertiesKHR);
         }
 #endif
 #ifdef VK_KHR_maintenance7
@@ -1041,11 +1054,6 @@ size_t goldfish_vk_extension_struct_size(VkStructureType rootType, const void* s
             return sizeof(VkPerformanceQuerySubmitInfoKHR);
         }
 #endif
-#ifdef VK_KHR_shader_bfloat16
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR: {
-            return sizeof(VkPhysicalDeviceShaderBfloat16FeaturesKHR);
-        }
-#endif
 #ifdef VK_KHR_portability_subset
 #ifdef VK_ENABLE_BETA_EXTENSIONS
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR: {
@@ -1249,14 +1257,6 @@ size_t goldfish_vk_extension_struct_size(VkStructureType rootType, const void* s
 #ifdef VK_KHR_internally_synchronized_queues
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR: {
             return sizeof(VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR);
-        }
-#endif
-#ifdef VK_KHR_cooperative_matrix
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
-            return sizeof(VkPhysicalDeviceCooperativeMatrixFeaturesKHR);
-        }
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: {
-            return sizeof(VkPhysicalDeviceCooperativeMatrixPropertiesKHR);
         }
 #endif
 #ifdef VK_KHR_compute_shader_derivatives

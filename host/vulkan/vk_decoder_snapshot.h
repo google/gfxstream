@@ -1657,6 +1657,13 @@ class VkDecoderSnapshot {
                                      VkResult input_result, VkDevice device,
                                      const VkReleaseSwapchainImagesInfoKHR* pReleaseInfo);
 #endif
+#ifdef VK_KHR_cooperative_matrix
+    void vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+        gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
+        const uint8_t* apiCallPacket, size_t apiCallPacketSize, VkResult input_result,
+        VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount,
+        VkCooperativeMatrixPropertiesKHR* pProperties);
+#endif
 #ifdef VK_KHR_line_rasterization
     void vkCmdSetLineStippleKHR(gfxstream::base::BumpPool* pool,
                                 VkSnapshotApiCallHandle apiCallHandle, const uint8_t* apiCallPacket,

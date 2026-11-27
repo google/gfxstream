@@ -1651,6 +1651,13 @@ DEFINE_ALIAS_FUNCTION(deepcopy_VkMemoryDedicatedAllocateInfo,
                       deepcopy_VkMemoryDedicatedAllocateInfoKHR)
 
 #endif
+#ifdef VK_KHR_shader_bfloat16
+void deepcopy_VkPhysicalDeviceShaderBfloat16FeaturesKHR(
+    Allocator* alloc, VkStructureType rootType,
+    const VkPhysicalDeviceShaderBfloat16FeaturesKHR* from,
+    VkPhysicalDeviceShaderBfloat16FeaturesKHR* to);
+
+#endif
 #ifdef VK_KHR_get_memory_requirements2
 DEFINE_ALIAS_FUNCTION(deepcopy_VkBufferMemoryRequirementsInfo2,
                       deepcopy_VkBufferMemoryRequirementsInfo2KHR)
@@ -1990,6 +1997,22 @@ void deepcopy_VkSwapchainPresentScalingCreateInfoKHR(
 void deepcopy_VkReleaseSwapchainImagesInfoKHR(Allocator* alloc, VkStructureType rootType,
                                               const VkReleaseSwapchainImagesInfoKHR* from,
                                               VkReleaseSwapchainImagesInfoKHR* to);
+
+#endif
+#ifdef VK_KHR_cooperative_matrix
+void deepcopy_VkCooperativeMatrixPropertiesKHR(Allocator* alloc, VkStructureType rootType,
+                                               const VkCooperativeMatrixPropertiesKHR* from,
+                                               VkCooperativeMatrixPropertiesKHR* to);
+
+void deepcopy_VkPhysicalDeviceCooperativeMatrixFeaturesKHR(
+    Allocator* alloc, VkStructureType rootType,
+    const VkPhysicalDeviceCooperativeMatrixFeaturesKHR* from,
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR* to);
+
+void deepcopy_VkPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    Allocator* alloc, VkStructureType rootType,
+    const VkPhysicalDeviceCooperativeMatrixPropertiesKHR* from,
+    VkPhysicalDeviceCooperativeMatrixPropertiesKHR* to);
 
 #endif
 #ifdef VK_KHR_vertex_attribute_divisor
