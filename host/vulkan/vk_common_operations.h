@@ -566,12 +566,6 @@ class VkEmulation {
     std::optional<host::RepresentativeColorBufferMemoryTypeInfo>
     findRepresentativeColorBufferMemoryTypeIndexLocked() REQUIRES(mMutex);
 
-    // Populates format and image support properties for a given ImageSupportInfo.
-    // Precondition: sVkEmulation instance has been created and device caps known.
-    // Returns false if the query failed.
-    bool populateImageFormatExternalMemorySupportInfo(VulkanDispatch* vk, VkPhysicalDevice physdev,
-                                                      ImageSupportInfo* info);
-
     struct DeviceSupportInfo {
         bool hasGraphicsQueueFamily = false;
         bool hasComputeQueueFamily = false;

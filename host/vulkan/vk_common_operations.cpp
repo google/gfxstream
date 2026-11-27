@@ -446,182 +446,6 @@ void VkEmulation::appendExternalMemoryModeDeviceExtensions(
     }
 }
 
-static VkImageUsageFlags getSupportedImageUsageFlags(const VkFormatProperties& formatProperties,
-                                                     VkImageTiling tiling) {
-    constexpr std::pair<VkFormatFeatureFlags, VkImageUsageFlags> kFormatUsagePairs[] = {
-        {VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,
-         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT},
-        {VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT,
-         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT},
-        {VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, VK_IMAGE_USAGE_SAMPLED_BIT},
-        {VK_FORMAT_FEATURE_TRANSFER_SRC_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT},
-        {VK_FORMAT_FEATURE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT},
-        {VK_FORMAT_FEATURE_BLIT_SRC_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT},
-    };
-    const VkFormatFeatureFlags tilingFeatures = (tiling == VK_IMAGE_TILING_OPTIMAL)
-                                                    ? formatProperties.optimalTilingFeatures
-                                                    : formatProperties.linearTilingFeatures;
-
-    VkImageUsageFlags usage = 0;
-    for (const auto& [featureFlags, usageFlags] : kFormatUsagePairs) {
-        if (tilingFeatures & featureFlags) {
-            usage |= usageFlags;
-        }
-    }
-    return usage;
-}
-
-bool VkEmulation::populateImageFormatExternalMemorySupportInfo(VulkanDispatch* vk,
-                                                               VkPhysicalDevice physdev,
-                                                               ImageSupportInfo* info) {
-    // Currently there is nothing special we need to do about
-    // VkFormatProperties2, so just use the normal version
-    // and put it in the format2 struct.
-    VkFormatProperties outFormatProps;
-    vk->vkGetPhysicalDeviceFormatProperties(physdev, info->format, &outFormatProps);
-
-    info->formatProps2 = {
-        VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
-        nullptr,
-        outFormatProps,
-    };
-
-    info->usageFlags = getSupportedImageUsageFlags(outFormatProps, info->tiling);
-    if (info->usageFlags == 0) {
-        info->supported = false;
-        return true;
-    }
-
-    if (!mInstanceSupportsExternalMemoryCapabilities) {
-        VkImageFormatProperties outImageFormatProps;
-        VkResult res = vk->vkGetPhysicalDeviceImageFormatProperties(
-            physdev, info->format, info->type, info->tiling, info->usageFlags, info->createFlags,
-            &outImageFormatProps);
-
-        if (res != VK_SUCCESS) {
-            if (res == VK_ERROR_FORMAT_NOT_SUPPORTED) {
-                info->supported = false;
-                return true;
-            } else {
-                GFXSTREAM_ERROR(
-                    "vkGetPhysicalDeviceImageFormatProperties query "
-                    "failed with %s "
-                    "for format 0x%x type 0x%x usage 0x%x flags 0x%x",
-                    string_VkResult(res), info->format, info->type, info->usageFlags,
-                    info->createFlags);
-                return false;
-            }
-        }
-
-        info->supported = true;
-
-        GFXSTREAM_DEBUG("Supported (not externally): %s %s %s %s %s", string_VkFormat(info->format),
-                        string_VkImageType(info->type), string_VkImageTiling(info->tiling),
-                        string_VkImageUsageFlags(info->usageFlags).c_str(),
-                        string_VkImageCreateFlags(info->createFlags).c_str());
-
-        return true;
-    }
-
-    VkPhysicalDeviceImageFormatInfo2 formatInfo2 = {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
-        nullptr,
-        info->format,
-        info->type,
-        info->tiling,
-        info->usageFlags,
-        info->createFlags,
-    };
-
-    VkImageFormatProperties2 outProps2 = {
-        VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
-        nullptr,
-        {},
-    };
-
-    VkPhysicalDeviceExternalImageFormatInfo extInfo = {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
-        nullptr,
-        static_cast<VkExternalMemoryHandleTypeFlagBits>(0),
-    };
-
-    VkExternalImageFormatProperties outExternalProps = {
-        VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
-        nullptr,
-        {},
-    };
-
-    const bool queryYcbcrConversionProps =
-        mDeviceInfo.supportsSamplerYcbcrConversion &&
-        formatRequiresSamplerYcbcrConversion(info->format);
-    VkSamplerYcbcrConversionImageFormatProperties outYcbcrProps = {
-        VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES,
-        nullptr,
-        0,
-    };
-
-    if (queryYcbcrConversionProps) {
-        outProps2.pNext = &outYcbcrProps;
-    }
-    if (supportsExternalMemory()) {
-        extInfo.handleType = getDefaultExternalMemoryHandleType();
-        formatInfo2.pNext = &extInfo;
-        outExternalProps.pNext = outProps2.pNext;
-        outProps2.pNext = &outExternalProps;
-    }
-
-    VkResult res = mGetImageFormatProperties2Func(physdev, &formatInfo2, &outProps2);
-
-    if (res != VK_SUCCESS) {
-        if (res == VK_ERROR_FORMAT_NOT_SUPPORTED) {
-            GFXSTREAM_DEBUG("Not Supported: %s %s %s %s %s", string_VkFormat(info->format),
-                            string_VkImageType(info->type), string_VkImageTiling(info->tiling),
-                            string_VkImageUsageFlags(info->usageFlags).c_str(),
-                            string_VkImageCreateFlags(info->createFlags).c_str());
-
-            info->supported = false;
-            return true;
-        } else {
-            GFXSTREAM_ERROR(
-                "vkGetPhysicalDeviceImageFormatProperties2KHR query "
-                "failed with %s "
-                "for format 0x%x type 0x%x usage 0x%x flags 0x%x",
-                string_VkResult(res), info->format, info->type, info->usageFlags,
-                info->createFlags);
-            return false;
-        }
-    }
-
-    info->supported = true;
-    if (queryYcbcrConversionProps) {
-        info->combinedImageSamplerDescriptorCount =
-            outYcbcrProps.combinedImageSamplerDescriptorCount;
-    }
-
-    VkExternalMemoryFeatureFlags featureFlags =
-        outExternalProps.externalMemoryProperties.externalMemoryFeatures;
-
-    VkExternalMemoryHandleTypeFlags compatibleHandleTypes =
-        outExternalProps.externalMemoryProperties.compatibleHandleTypes;
-
-    bool externalMemorySupported = supportsExternalMemory() &&
-                                   (getDefaultExternalMemoryHandleType() & compatibleHandleTypes) &&
-                                   (VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT & featureFlags) &&
-                                   (VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT & featureFlags);
-
-    bool requiresDedicatedAllocation =
-        (VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT & featureFlags);
-
-    GFXSTREAM_DEBUG("Supported: %s %s %s %s %s, supportsExternalMemory? %d, requiresDedicated? %d",
-                    string_VkFormat(info->format), string_VkImageType(info->type),
-                    string_VkImageTiling(info->tiling),
-                    string_VkImageUsageFlags(info->usageFlags).c_str(),
-                    string_VkImageCreateFlags(info->createFlags).c_str(),
-                    externalMemorySupported, requiresDedicatedAllocation);
-
-    return true;
-}
-
 // Vulkan driverVersions are bit-shift packs of their dotted versions
 // For example, nvidia driverversion 1934229504 unpacks to 461.40
 // note: while this is equivalent to VkPhysicalDeviceDriverProperties.driverInfo on NVIDIA,
@@ -1325,10 +1149,20 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
     // Postcondition: emulation has valid device support info
 
     // Collect image support info of the selected device
-    for (size_t i = 0; i < emulation->mImageSupportInfo.mSupportInfos.size(); ++i) {
-        emulation->populateImageFormatExternalMemorySupportInfo(ivk, emulation->mPhysicalDevice,
-                                                                &emulation->mImageSupportInfo.mSupportInfos[i]);
-    }
+    emulation->mImageSupportInfo.Populate(
+        *ivk, emulation->mPhysicalDevice,
+        ImageSupportProbeConfig{
+            .supportsExternalMemoryCapabilities =
+                emulation->mInstanceSupportsExternalMemoryCapabilities,
+            .supportsSamplerYcbcrConversion =
+                emulation->mDeviceInfo.supportsSamplerYcbcrConversion,
+            .defaultExternalHandleType =
+                (emulation->mInstanceSupportsExternalMemoryCapabilities &&
+                 emulation->supportsExternalMemory())
+                    ? emulation->getDefaultExternalMemoryHandleType()
+                    : static_cast<VkExternalMemoryHandleTypeFlagBits>(0),
+            .getImageFormatProperties2 = emulation->mGetImageFormatProperties2Func,
+        });
 
     if (!emulation->mDeviceInfo.hasGraphicsQueueFamily) {
         GFXSTREAM_ERROR("No Vulkan devices with graphics queues found.");
@@ -2155,9 +1989,7 @@ AhbShapeKey VkEmulation::computeAhbShapeKey(const VkImageCreateInfo* imageCreate
         supportInfo = mImageSupportInfo.GetSupportedInfo(resolvedFormat, imageCreateInfo->tiling);
     }
     const VkImageUsageFlags vkUsage =
-        supportInfo ? getSupportedImageUsageFlags(supportInfo->formatProps2.formatProperties,
-                                                  supportInfo->tiling)
-                    : imageCreateInfo->usage;
+        supportInfo ? supportInfo->usageFlags : imageCreateInfo->usage;
 
     uint64_t ahbUsage = 0;
     if (vkUsage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
@@ -3146,8 +2978,7 @@ std::unique_ptr<VkImageCreateInfo> VkEmulation::generateColorBufferVkImageCreate
         return nullptr;
     }
 
-    const VkImageUsageFlags usage =
-        getSupportedImageUsageFlags(imageSupportInfo.formatProps2.formatProperties, tiling);
+    const VkImageUsageFlags usage = imageSupportInfo.usageFlags;
 
     return std::make_unique<VkImageCreateInfo>(VkImageCreateInfo{
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
