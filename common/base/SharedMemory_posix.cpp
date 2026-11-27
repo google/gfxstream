@@ -16,7 +16,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#if !defined(HAVE_MEMFD_CREATE)
+#if !defined(HAVE_MEMFD_CREATE) && defined(__linux__)
 #include <sys/syscall.h>
 #endif
 #include <unistd.h>
@@ -29,6 +29,7 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__)
 #ifndef __NR_memfd_create
 #if __aarch64__
 #define __NR_memfd_create 279
@@ -40,6 +41,26 @@
 #define         __NR_memfd_create 356
 #elif __x86_64__
 #define __NR_memfd_create 319
+#endif
+#endif
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL 0x0001
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
 #endif
 #endif
 
@@ -126,8 +147,10 @@ int SharedMemory::openInternal(int oflag, int mode, bool doMapping) {
         }
 #elif defined(HAVE_MEMFD_CREATE)
         mFd = memfd_create(mName.c_str(), MFD_CLOEXEC | MFD_ALLOW_SEALING);
+#elif defined(__linux__)
+        mFd = syscall(__NR_memfd_create, mName.c_str(), MFD_CLOEXEC | MFD_ALLOW_SEALING);
 #else
-        mFd = syscall(__NR_memfd_create, mName.c_str(), FD_CLOEXEC);
+        mFd = ::shm_open(mName.c_str(), oflag, mode);
 #endif
     } else {
         mFd = ::open(mName.c_str(), oflag, mode);
@@ -158,8 +181,9 @@ int SharedMemory::openInternal(int oflag, int mode, bool doMapping) {
             return err;
         }
 
-#if defined(HAVE_MEMFD_CREATE)
-        if (fcntl(mFd, F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW) == -1) {
+#if defined(HAVE_MEMFD_CREATE) || defined(__linux__)
+        if (mShareType == ShareType::SHARED_MEMORY &&
+            fcntl(mFd, F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW) == -1) {
             err = -errno;
             close();
             return err;

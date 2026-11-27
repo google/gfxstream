@@ -48,3 +48,21 @@ cc_library_static {
         "com.android.virt",
     ],
 }
+
+// Run with `atest --host GfxstreamSharedMemoryTests`
+cc_test_host {
+    name: "GfxstreamSharedMemoryTests",
+    defaults: ["gfxstream_host_cc_defaults"],
+    srcs: [
+        "SharedMemory_unittest.cpp",
+    ],
+    static_libs: [
+        "libgfxstream_common_base",
+    ],
+    test_options: {
+        unit_test: true,
+    },
+    test_suites: [
+        "general-tests",
+    ],
+}
