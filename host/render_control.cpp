@@ -424,15 +424,6 @@ static std::string replaceESVersionString(const std::string& prev,
     return res;
 }
 
-// If the GLES3 feature is disabled, we also want to splice out
-// OpenGL extensions that should not appear in a GLES2 system.
-static void removeExtension(std::string& currExts, const std::string& toRemove) {
-    size_t pos = currExts.find(toRemove);
-
-    if (pos != std::string::npos)
-        currExts.erase(pos, toRemove.length());
-}
-
 static EGLint rcGetGLString(EGLenum name, void* buffer, EGLint bufferSize) {
     FrameBuffer* fb = FrameBuffer::getFB();
 

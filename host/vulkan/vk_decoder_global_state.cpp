@@ -175,8 +175,8 @@ static bool isValidImageLayoutForSnapshot(uint32_t layout) {
     }
 }
 
-static VK_EXT_SYNC_HANDLE dupExternalSync(VK_EXT_SYNC_HANDLE h) {
 #ifdef _WIN32
+static VK_EXT_SYNC_HANDLE dupExternalSync(VK_EXT_SYNC_HANDLE h) {
     auto myProcessHandle = GetCurrentProcess();
     VK_EXT_SYNC_HANDLE res;
     DuplicateHandle(myProcessHandle, h,     // source process and handle
@@ -184,10 +184,8 @@ static VK_EXT_SYNC_HANDLE dupExternalSync(VK_EXT_SYNC_HANDLE h) {
                     0 /* desired access (ignored) */, true /* inherit */,
                     DUPLICATE_SAME_ACCESS /* same access option */);
     return res;
-#else
-    return dup(h);
-#endif
 }
+#endif
 
 // A list of device extensions that should not be passed to the host driver.
 // These will mainly include Vulkan features that we emulate ourselves.
