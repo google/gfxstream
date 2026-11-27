@@ -2435,6 +2435,13 @@ class VkDecoderSnapshot::Impl {
                                      VkResult input_result, VkDevice device,
                                      const VkReleaseSwapchainImagesInfoKHR* pReleaseInfo) {}
 #endif
+#ifdef VK_KHR_cooperative_matrix
+    void vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+        gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
+        const uint8_t* apiCallPacket, size_t apiCallPacketSize, VkResult input_result,
+        VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount,
+        VkCooperativeMatrixPropertiesKHR* pProperties) {}
+#endif
 #ifdef VK_KHR_line_rasterization
     void vkCmdSetLineStippleKHR(gfxstream::base::BumpPool* pool,
                                 VkSnapshotApiCallHandle apiCallHandle, const uint8_t* apiCallPacket,
@@ -6435,6 +6442,17 @@ void VkDecoderSnapshot::vkReleaseSwapchainImagesKHR(
     const VkReleaseSwapchainImagesInfoKHR* pReleaseInfo) {
     mImpl->vkReleaseSwapchainImagesKHR(pool, apiCallHandle, apiCallPacket, apiCallPacketSize,
                                        input_result, device, pReleaseInfo);
+}
+#endif
+#ifdef VK_KHR_cooperative_matrix
+void VkDecoderSnapshot::vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
+    const uint8_t* apiCallPacket, size_t apiCallPacketSize, VkResult input_result,
+    VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount,
+    VkCooperativeMatrixPropertiesKHR* pProperties) {
+    mImpl->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+        pool, apiCallHandle, apiCallPacket, apiCallPacketSize, input_result, physicalDevice,
+        pPropertyCount, pProperties);
 }
 #endif
 #ifdef VK_KHR_line_rasterization
