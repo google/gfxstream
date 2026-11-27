@@ -1210,59 +1210,6 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     } mScreenBackgroundImage;
 };
 
-static void MaybeIncreaseFileDescriptorSoftLimit() {
-#if defined(__linux__)
-    // Cuttlefish with Gfxstream on Nvidia and SwiftShader often hits the default nofile
-    // soft limit (1024) when running large test suites.
-    struct rlimit nofileLimits = {
-        .rlim_cur = 0,
-        .rlim_max = 0,
-    };
-
-    int ret = getrlimit(RLIMIT_NOFILE, &nofileLimits);
-    if (ret) {
-        GFXSTREAM_ERROR("Warning: failed to query nofile limits.");
-        return;
-    }
-
-    const auto softLimit = nofileLimits.rlim_cur;
-    const auto hardLimit = nofileLimits.rlim_max;
-
-    constexpr const rlim_t kDesiredNofileSoftLimit = 4096;
-
-    if (softLimit < kDesiredNofileSoftLimit) {
-        if (softLimit == hardLimit) {
-            GFXSTREAM_ERROR("Warning: unable to raise nofile soft limit - already at hard limit.");
-            return;
-        }
-
-        if (kDesiredNofileSoftLimit > hardLimit) {
-            GFXSTREAM_ERROR(
-                "Warning: unable to raise nofile soft limit to desired %d - hard limit is %d.",
-                static_cast<int>(kDesiredNofileSoftLimit), static_cast<int>(hardLimit));
-        }
-
-        const rlim_t requestedSoftLimit = std::min(kDesiredNofileSoftLimit, hardLimit);
-
-        struct rlimit requestedNofileLimits = {
-            .rlim_cur = requestedSoftLimit,
-            .rlim_max = hardLimit,
-        };
-
-        ret = setrlimit(RLIMIT_NOFILE, &requestedNofileLimits);
-        if (ret) {
-            GFXSTREAM_ERROR("Warning: failed to raise nofile soft limit to %d: %s (%d)",
-                            static_cast<int>(requestedSoftLimit), strerror(errno), errno);
-            return;
-        }
-
-        GFXSTREAM_INFO("Raised nofile soft limit to %d.", static_cast<int>(requestedSoftLimit));
-    } else {
-        GFXSTREAM_INFO("Not raising nofile soft limit from %d.", static_cast<int>(softLimit));
-    }
-#endif
-}
-
 std::unique_ptr<FrameBuffer::Impl> FrameBuffer::Impl::Create(FrameBuffer* framebuffer,
                                                              uint32_t width, uint32_t height,
                                                              const FeatureSet& features,
