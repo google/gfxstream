@@ -19,6 +19,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "render-utils/stream.h"
 #include "gfxstream/common/logging.h"
@@ -67,6 +68,10 @@ public:
 
         unsigned char* ptr = m_buf + (m_bufsize - m_free);
         m_free -= len;
+
+        if (len > 0) {
+            memset(ptr, 0, len);
+        }
 
         return ptr;
     }

@@ -10,22 +10,27 @@ rcGetEGLVersion
     len major sizeof(EGLint)
     dir minor out
     len minor sizeof(EGLint)
+    decoder_check size_major >= sizeof(EGLint) && size_minor >= sizeof(EGLint)
 
 rcQueryEGLString
     dir buffer out
     len buffer bufferSize
+    decoder_check var_bufferSize >= 0 && static_cast<uint64_t>(var_bufferSize) <= size_buffer
 
 rcGetGLString
     dir buffer out
     len buffer bufferSize
+    decoder_check var_bufferSize >= 0 && static_cast<uint64_t>(var_bufferSize) <= size_buffer
 
 rcGetNumConfigs
     dir numAttribs out
     len numAttribs sizeof(uint32_t)
+    decoder_check size_numAttribs >= sizeof(uint32_t)
 
 rcGetConfigs
     dir buffer out
     len buffer bufSize
+    decoder_check var_bufSize <= size_buffer
 
 rcChooseConfig
     dir attribs in
@@ -33,6 +38,7 @@ rcChooseConfig
     dir configs out
     var_flag configs nullAllowed
     len configs configs_size*sizeof(uint32_t)
+    decoder_check size_attribs % sizeof(EGLint) == 0 && var_attribs_size % sizeof(EGLint) == 0 && var_attribs_size <= size_attribs && IsAttribListTerminated(inptr_attribs.get(), var_attribs_size, EGL_NONE) && (size_configs == 0 || static_cast<uint64_t>(var_configs_size) * sizeof(uint32_t) <= size_configs)
 
 rcReadColorBuffer
     dir pixels out
@@ -42,6 +48,7 @@ rcReadColorBuffer
 rcReadColorBufferYUV
     dir pixels out
     len pixels pixels_size
+    decoder_check var_pixels_size <= size_pixels
 
 rcUpdateColorBuffer
     dir pixels in
@@ -64,23 +71,28 @@ rcCreateSyncKHR
     len glsync_out sizeof(uint64_t)
     dir syncthread_out out
     len syncthread_out sizeof(uint64_t)
+    decoder_check var_num_attribs <= size_attribs && size_glsync_out >= sizeof(uint64_t) && size_syncthread_out >= sizeof(uint64_t)
 
 rcCompose
     dir buffer in
     len buffer bufferSize
     flag flushOnEncode
+    decoder_check var_bufferSize <= size_buffer
 
 rcCreateDisplay
     dir displayId out
     len displayId sizeof(uint32_t)
+    decoder_check size_displayId >= sizeof(uint32_t)
 
 rcGetDisplayColorBuffer
     dir colorBuffer out
     len colorBuffer sizeof(uint32_t)
+    decoder_check size_colorBuffer >= sizeof(uint32_t)
 
 rcGetColorBufferDisplay
     dir displayId out
     len displayId sizeof(uint32_t)
+    decoder_check size_displayId >= sizeof(uint32_t)
 
 rcGetDisplayPose
     dir x out
@@ -91,6 +103,7 @@ rcGetDisplayPose
     len w sizeof(uint32_t)
     dir h out
     len h sizeof(uint32_t)
+    decoder_check size_x >= sizeof(GLint) && size_y >= sizeof(GLint) && size_w >= sizeof(uint32_t) && size_h >= sizeof(uint32_t)
 
 rcMakeCurrentAsync
     flag flushOnEncode
@@ -99,6 +112,7 @@ rcComposeAsync
     dir buffer in
     len buffer bufferSize
     flag flushOnEncode
+    decoder_check var_bufferSize <= size_buffer
 
 rcDestroySyncKHRAsync
     flag flushOnEncode
@@ -107,11 +121,13 @@ rcComposeWithoutPost
     dir buffer in
     len buffer bufferSize
     flag flushOnEncode
+    decoder_check var_bufferSize <= size_buffer
 
 rcComposeAsyncWithoutPost
     dir buffer in
     len buffer bufferSize
     flag flushOnEncode
+    decoder_check var_bufferSize <= size_buffer
 
 rcReadColorBufferDMA
     dir pixels out
@@ -121,10 +137,12 @@ rcReadColorBufferDMA
 rcSetProcessMetadata
     len key (strlen(key) + 1)
     len valuePtr valueSize
+    decoder_check inptr_key.get() != nullptr && size_key > 0 && static_cast<const char*>(inptr_key.get())[size_key - 1] == '\0' && var_valueSize <= size_valuePtr
 
 rcGetHostExtensionsString
     dir buffer out
     len buffer bufferSize
+    decoder_check var_bufferSize <= size_buffer && var_bufferSize <= static_cast<uint32_t>(INT_MAX)
 
 rcGetDisplayColorTransform
     flag server_add_size_param_for_buffers
@@ -135,3 +153,4 @@ rcSetDisplayColorTransform
 rcGetDisplayPowerMode
     dir mode out
     len mode sizeof(uint32_t)
+    decoder_check size_mode >= sizeof(uint32_t)

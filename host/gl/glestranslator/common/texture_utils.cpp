@@ -478,7 +478,7 @@ void doCompressedTexImage2D(GLEScontext* ctx, GLenum target, GLint level,
             SET_ERROR_IF(!data, GL_INVALID_OPERATION);
         } else {
             if (!data) {
-                emulatedData.reset(new char[compressedSize]);
+                emulatedData.reset(new char[compressedSize]());
                 data = emulatedData.get();
             }
         }
@@ -506,7 +506,7 @@ void doCompressedTexImage2D(GLEScontext* ctx, GLenum target, GLint level,
             SET_ERROR_IF(!data, GL_INVALID_OPERATION);
         } else {
             if (!data) {
-                emulatedData.reset(new char[imageSize]);
+                emulatedData.reset(new char[imageSize]());
                 data = emulatedData.get();
             }
         }
@@ -596,7 +596,7 @@ void doCompressedTexImage2D(GLEScontext* ctx, GLenum target, GLint level,
             SET_ERROR_IF(!data, GL_INVALID_OPERATION);
         } else {
             if (!data) {
-                emulatedData.reset(new char[compressedSize]);
+                emulatedData.reset(new char[compressedSize]());
                 data = emulatedData.get();
             }
         }

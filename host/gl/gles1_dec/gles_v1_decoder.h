@@ -49,8 +49,13 @@ public:
     ~GLESv1Decoder();
     int initGL(get_proc_func_t getProcFunc, void *getProcFuncData);
     void setContextData(GLDecoderContextData *contextData) { m_contextData = contextData; }
+    void setGLerror(GLenum err);
+    GLenum getGLerror();
 
 private:
+    static void s_onUnsupportedOpcode(void *self, const char *opcodeName);
+    static void s_onInvalidParam(void *self, const char *opcodeName);
+    static void s_onOutOfMemory(void *self, const char *opcodeName);
     static GLenum gles1_APIENTRY s_glGetError(void *self);
     static void gles1_APIENTRY s_glGetCompressedTextureFormats(void * self, GLint cont, GLint *data);
     static void gles1_APIENTRY s_glVertexPointerData(void *self, GLint size, GLenum type, GLsizei stride, void *data, GLuint datalen);
@@ -97,6 +102,7 @@ private:
 
     GLDecoderContextData *m_contextData;
     gfxstream::host::SharedLibrary* m_glesDso;
+    GLenum m_pendingError = GL_NO_ERROR;
 };
 
 }  // namespace gl

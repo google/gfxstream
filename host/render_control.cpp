@@ -738,11 +738,15 @@ static EGLint rcChooseConfig(EGLint *attribs,
         return 0;
     }
 
-    if (attribs_size == 0) {
+    // The decoder guarantees a non-empty |attribs| is EGL_NONE-terminated within
+    // |attribs_size| bytes. An empty list carries no terminator (and may point at a
+    // zero-sized buffer), so use a local one instead of writing through |attribs|.
+    EGLint emptyAttribs[] = {EGL_NONE};
+    if (attribs_size == 0 || !attribs) {
+        attribs = emptyAttribs;
         if (configs && configs_size > 0) {
             // Pick the first config
             *configs = 0;
-            if (attribs) *attribs = EGL_NONE;
         }
     }
 
@@ -1650,9 +1654,18 @@ static int rcGetFBDisplayActiveConfig() {
 
 static void rcSetProcessMetadata(char* key, RenderControlByte* valuePtr, uint32_t valueSize) {
     RenderThreadInfo* tInfo = RenderThreadInfo::get();
+    if (!tInfo || !key) {
+        GFXSTREAM_ERROR("%s: cannot set process metadata (tInfo=%p, key=%p)", __func__, tInfo,
+                        key);
+        return;
+    }
     if (strcmp(key, "process_name") == 0) {
-        // We know this is a c formatted string
-        tInfo->m_processName = std::string((char*) valuePtr);
+        if (!valuePtr || valueSize == 0) {
+            tInfo->m_processName = std::string();
+        } else {
+            const char* str = reinterpret_cast<const char*>(valuePtr);
+            tInfo->m_processName = std::string(str, strnlen(str, valueSize));
+        }
 
         GFXSTREAM_TRACE_NAME_TRACK(GFXSTREAM_TRACE_TRACK_FOR_CURRENT_THREAD(),
                                    *tInfo->m_processName);

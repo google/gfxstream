@@ -193,7 +193,16 @@ void RingStream::reloadRingConfig() {
 
 void* RingStream::allocBuffer(size_t minSize) {
     if (mWriteBuffer.size() < minSize) {
+        // The size is guest-controlled (decoder reply buffers), so report allocation
+        // failure to the caller instead of letting SmallVector abort the process.
+        if (!mWriteBuffer.try_reserve(minSize)) {
+            GFXSTREAM_ERROR("%s: failed to allocate %zu byte write buffer", __func__, minSize);
+            return nullptr;
+        }
         mWriteBuffer.resize(minSize);
+    }
+    if (minSize > 0) {
+        memset(mWriteBuffer.data(), 0, minSize);
     }
     return mWriteBuffer.data();
 }
@@ -541,7 +550,13 @@ void RingStream::unlockDma(uint64_t guest_paddr) {
 }
 
 int RingStream::writeFully(const void* buf, size_t len) {
+    if (len == 0) {
+        return 0;
+    }
     void* dstBuf = alloc(len);
+    if (!dstBuf) {
+        return -1;
+    }
     memcpy(dstBuf, buf, len);
     flush();
     return 0;
