@@ -710,3 +710,109 @@ glReadnPixelsEXT
 
 glGetError
     flag custom_decoder
+
+# Decoder parameter and buffer-size bounds validation
+glBufferData
+    decoder_check var_size >= 0 && (size_data == 0 || static_cast<uint64_t>(var_size) <= size_data)
+
+glBufferSubData
+    decoder_check var_size >= 0 && static_cast<uint64_t>(var_size) <= size_data
+
+glCompressedTexImage2D
+    decoder_check var_imageSize >= 0 && static_cast<uint64_t>(var_imageSize) <= size_data
+
+glCompressedTexSubImage2D
+    decoder_check var_imageSize >= 0 && static_cast<uint64_t>(var_imageSize) <= size_data
+
+glDeleteBuffers
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_buffers
+
+glDeleteTextures
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_textures
+
+glGenBuffers
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_buffers
+
+glGenTextures
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_textures
+
+glDeleteRenderbuffersOES
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_renderbuffers
+
+glGenRenderbuffersOES
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_renderbuffers
+
+glDeleteFramebuffersOES
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_framebuffers
+
+glGenFramebuffersOES
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_framebuffers
+
+glDeleteVertexArraysOES
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_arrays
+
+glGenVertexArraysOES
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_arrays
+
+glDeleteFencesNV
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_fences
+
+glGenFencesNV
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_fences
+
+glVertexPointerData
+    decoder_check var_datalen <= size_data
+
+glColorPointerData
+    decoder_check var_datalen <= size_data
+
+glNormalPointerData
+    decoder_check var_datalen <= size_data
+
+glTexCoordPointerData
+    decoder_check var_datalen <= size_data
+
+glPointSizePointerData
+    decoder_check var_datalen <= size_data
+
+glWeightPointerData
+    decoder_check var_datalen <= size_data
+
+glMatrixIndexPointerData
+    decoder_check var_datalen <= size_data
+
+glDrawElementsData
+    decoder_check var_datalen <= size_data
+
+glGetCompressedTextureFormats
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * sizeof(GLint) <= size_formats
+
+glDiscardFramebufferEXT
+    decoder_check var_numAttachments >= 0 && static_cast<uint64_t>(var_numAttachments) * sizeof(GLenum) <= size_attachments
+
+glGetDriverControlsQCOM
+    decoder_check size_num >= sizeof(GLint) && var_size >= 0 && static_cast<uint64_t>(var_size) * sizeof(GLuint) <= size_driverControls
+
+glGetDriverControlStringQCOM
+    decoder_check size_length >= sizeof(GLsizei) && var_bufSize >= 0 && static_cast<uint64_t>(var_bufSize) <= size_driverControlString
+
+glExtGetTexturesQCOM
+    decoder_check var_maxTextures >= 0 && static_cast<uint64_t>(var_maxTextures) * sizeof(GLuint) <= size_textures && size_numTextures >= sizeof(GLint)
+
+glExtGetBuffersQCOM
+    decoder_check var_maxBuffers >= 0 && static_cast<uint64_t>(var_maxBuffers) * sizeof(GLuint) <= size_buffers && size_numBuffers >= sizeof(GLint)
+
+glExtGetRenderbuffersQCOM
+    decoder_check var_maxRenderbuffers >= 0 && static_cast<uint64_t>(var_maxRenderbuffers) * sizeof(GLuint) <= size_renderbuffers && size_numRenderbuffers >= sizeof(GLint)
+
+glExtGetFramebuffersQCOM
+    decoder_check var_maxFramebuffers >= 0 && static_cast<uint64_t>(var_maxFramebuffers) * sizeof(GLuint) <= size_framebuffers && size_numFramebuffers >= sizeof(GLint)
+
+glExtGetShadersQCOM
+    decoder_check var_maxShaders >= 0 && static_cast<uint64_t>(var_maxShaders) * sizeof(GLuint) <= size_shaders && size_numShaders >= sizeof(GLint)
+
+glExtGetProgramsQCOM
+    decoder_check var_maxPrograms >= 0 && static_cast<uint64_t>(var_maxPrograms) * sizeof(GLuint) <= size_programs && size_numPrograms >= sizeof(GLint)
+
+glReadnPixelsEXT
+    decoder_check var_bufSize >= 0 && static_cast<uint64_t>(var_bufSize) <= size_data

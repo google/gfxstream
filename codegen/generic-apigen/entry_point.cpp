@@ -34,6 +34,9 @@ void EntryPoint::reset() {
     m_notApi = false;
     m_flushOnEncode = false;
     m_serverAddSizeParamForBuffers = false;
+    m_customHostApi.clear();
+    m_decoderChecks.clear();
+    m_decoderCheckRetval.clear();
     m_vars.clear();
 }
 
@@ -386,6 +389,26 @@ int EntryPoint::setAttribute(const std::string& line, size_t lc) {
         pos = last;
         std::string apiname = getNextToken(line, pos, &last, WHITESPACE);
         setCustomHostApi(apiname);
+    } else if (token == "decoder_check") {
+        std::string expr = trim(line.substr(last));
+        if (expr.empty()) {
+            fprintf(stderr, "ERROR: %u: missing decoder_check expression\n", (unsigned int)lc);
+            return -4;
+        }
+        addDecoderCheck(expr);
+    } else if (token == "decoder_check_retval") {
+        std::string expr = trim(line.substr(last));
+        if (expr.empty()) {
+            fprintf(stderr, "ERROR: %u: missing decoder_check_retval expression\n",
+                    (unsigned int)lc);
+            return -4;
+        }
+        if (m_retval.isVoid() || m_retval.isPointer()) {
+            fprintf(stderr, "ERROR: %u: decoder_check_retval on %s, which does not return a value\n",
+                    (unsigned int)lc, m_name.c_str());
+            return -4;
+        }
+        setDecoderCheckRetval(expr);
     } else {
         fprintf(stderr, "WARNING: %u: unknown attribute %s\n", (unsigned int)lc, token.c_str());
     }

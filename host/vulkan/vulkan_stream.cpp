@@ -14,6 +14,7 @@
 #include "vulkan_stream.h"
 
 #include <inttypes.h>
+#include <string.h>
 
 #include <vector>
 
@@ -55,6 +56,8 @@ void VulkanStream::alloc(void** ptrAddr, size_t bytes) {
     if (!*ptrAddr) {
         GFXSTREAM_FATAL("Alloc failed. Wanted size: %zu", bytes);
     }
+
+    memset(*ptrAddr, 0, bytes);
 }
 
 void VulkanStream::loadStringInPlace(char** forOutput) {

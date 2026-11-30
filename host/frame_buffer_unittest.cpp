@@ -49,6 +49,7 @@
 #include "host/renderControl_dec/renderControl_opcodes.h"
 #undef OP_last
 #include "render_channel_impl.h"
+#include "render_control.h"
 #include "render_thread_info.h"
 #include "renderer_impl.h"
 #include "gfxstream/host/address_space_device.h"
@@ -3681,6 +3682,1098 @@ TEST_F(FrameBufferGuestVulkanOnlyTest, ComposeWithNeedPostAndDisplayConfigResize
 
     mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
     mFb->closeColorBuffer(target);
+}
+
+class CapturingPoisonedIOStream : public IOStream {
+  public:
+    CapturingPoisonedIOStream() : IOStream(4096) {}
+
+    void* allocBuffer(size_t minSize) override {
+        size_t allocSize = std::max(m_bufsize, minSize);
+        mWriteBuffer.assign(allocSize, 0xA5);
+        return mWriteBuffer.data();
+    }
+
+    int commitBuffer(size_t size) override {
+        mLastReply.assign(mWriteBuffer.begin(), mWriteBuffer.begin() + size);
+        return static_cast<int>(size);
+    }
+
+    int writeFully(const void* buf, size_t len) override {
+        const auto* p = static_cast<const unsigned char*>(buf);
+        mLastReply.assign(p, p + len);
+        return 0;
+    }
+
+    const unsigned char* readFully(void*, size_t) override { return nullptr; }
+    void* getDmaForReading(uint64_t) override { return nullptr; }
+    void unlockDma(uint64_t) override {}
+
+    const std::vector<unsigned char>& lastReply() const { return mLastReply; }
+    void clearLastReply() { mLastReply.clear(); }
+
+  protected:
+    const unsigned char* readRaw(void*, size_t*) override { return nullptr; }
+    void onSave(gfxstream::Stream*) override {}
+    unsigned char* onLoad(gfxstream::Stream*) override { return nullptr; }
+
+  private:
+    std::vector<unsigned char> mWriteBuffer;
+    std::vector<unsigned char> mLastReply;
+};
+
+TEST_F(FrameBufferTest, Gles2GetInfoLogZeroInitializedAndBufsizeValidated) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+
+    // Compile a deliberately invalid shader so glGetShaderInfoLog produces a non-empty log.
+    GLuint shader = gl2.glCreateShader_dec(&gl2, GL_VERTEX_SHADER);
+    ASSERT_NE(0u, shader);
+    const char kBadShader[] = "not valid glsl syntax !!!";
+    gl2.glShaderString(&gl2, shader, kBadShader, static_cast<GLsizei>(sizeof(kBadShader)));
+    gl2.glCompileShader_dec(&gl2, shader);
+
+    GLuint prog = gl2.glCreateProgram_dec(&gl2);
+    ASSERT_NE(0u, prog);
+    gl2.glAttachShader_dec(&gl2, prog, shader);
+    gl2.glLinkProgram_dec(&gl2, prog);
+    (void)gl2.getGLerror();
+
+    // Exact info-leak scenario from b/581433550: size_length=4 puts &tmpBuf[4] at a 4-byte
+    // (non-8-byte) alignment with size_infolog=1024 (hitting GenericOutputBuffer's stack array),
+    // while var_bufsize=4 writes at most 4 bytes. All trailing bytes must be 0x00.
+    {
+        ioStream.clearLastReply();
+        uint32_t packet[6] = {
+            OP_glGetShaderInfoLog,
+            24,
+            shader,
+            4,     // var_bufsize
+            4,     // size_length (unaligns infolog offset to +4)
+            1024,  // size_infolog
+        };
+        EXPECT_EQ(sizeof(packet), gl2.decode(packet, sizeof(packet), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+        ASSERT_EQ(1028u, ioStream.lastReply().size());
+        GLsizei writtenLen = 0;
+        std::memcpy(&writtenLen, ioStream.lastReply().data(), sizeof(writtenLen));
+        EXPECT_GE(writtenLen, 0);
+        EXPECT_LE(writtenLen, 3);
+        for (size_t i = 4u + static_cast<size_t>(writtenLen); i < ioStream.lastReply().size();
+             ++i) {
+            EXPECT_EQ(0u, ioStream.lastReply()[i]) << "Leaked non-zero reply byte at offset " << i;
+        }
+    }
+
+    // Overflow (bufsize > size_infolog), negative bufsize, and undersized length buffer must be
+    // rejected with GL_INVALID_VALUE without calling host GL or overflowing the output buffer.
+    {
+        ioStream.clearLastReply();
+        uint32_t overflowPacket[6] = {
+            OP_glGetShaderInfoLog, 24, shader, 4096, 4, 4,
+        };
+        EXPECT_EQ(sizeof(overflowPacket),
+                  gl2.decode(overflowPacket, sizeof(overflowPacket), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+        ASSERT_EQ(8u, ioStream.lastReply().size());
+        for (unsigned char b : ioStream.lastReply()) {
+            EXPECT_EQ(0u, b);
+        }
+
+        uint32_t negativePacket[6] = {
+            OP_glGetShaderInfoLog, 24, shader, static_cast<uint32_t>(-1), 4, 16,
+        };
+        EXPECT_EQ(sizeof(negativePacket),
+                  gl2.decode(negativePacket, sizeof(negativePacket), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t tinyLenPacket[6] = {
+            OP_glGetShaderInfoLog, 24, shader, 4, 2, 16,
+        };
+        EXPECT_EQ(sizeof(tinyLenPacket),
+                  gl2.decode(tinyLenPacket, sizeof(tinyLenPacket), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+    }
+
+    // Sibling GLES2 query opcodes with var_bufsize > wire output buffer size.
+    {
+        uint32_t progLogPkt[6] = {OP_glGetProgramInfoLog, 24, prog, 4096, 4, 4};
+        EXPECT_EQ(sizeof(progLogPkt),
+                  gl2.decode(progLogPkt, sizeof(progLogPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t shaderSrcPkt[6] = {OP_glGetShaderSource, 24, shader, 4096, 4, 4};
+        EXPECT_EQ(sizeof(shaderSrcPkt),
+                  gl2.decode(shaderSrcPkt, sizeof(shaderSrcPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t activeAttribOverflow[9] = {OP_glGetActiveAttrib, 36, prog, 0, 4096, 4, 4, 4, 4};
+        EXPECT_EQ(sizeof(activeAttribOverflow),
+                  gl2.decode(activeAttribOverflow, sizeof(activeAttribOverflow), &ioStream,
+                             &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        // Legitimate nullAllowed call (size_name == 0) must NOT be rejected by decoder_check.
+        uint32_t activeAttribNullName[9] = {OP_glGetActiveAttrib, 36, prog, 0, 64, 0, 0, 0, 0};
+        EXPECT_EQ(sizeof(activeAttribNullName),
+                  gl2.decode(activeAttribNullName, sizeof(activeAttribNullName), &ioStream,
+                             &checksumCalc));
+        // Program failed link so GL itself may report GL_INVALID_VALUE for index 0; drain error.
+        (void)gl2.getGLerror();
+
+        uint32_t activeUniformOverflow[9] = {OP_glGetActiveUniform, 36, prog, 0, 4096, 4, 4, 4, 4};
+        EXPECT_EQ(sizeof(activeUniformOverflow),
+                  gl2.decode(activeUniformOverflow, sizeof(activeUniformOverflow), &ioStream,
+                             &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t ubNameOverflow[7] = {
+            OP_glGetActiveUniformBlockName, 28, prog, 0, 4096, 4, 4,
+        };
+        EXPECT_EQ(sizeof(ubNameOverflow),
+                  gl2.decode(ubNameOverflow, sizeof(ubNameOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t tfVaryingOverflow[9] = {
+            OP_glGetTransformFeedbackVarying, 36, prog, 0, 4096, 4, 4, 4, 4,
+        };
+        EXPECT_EQ(
+            sizeof(tfVaryingOverflow),
+            gl2.decode(tfVaryingOverflow, sizeof(tfVaryingOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t progBinOverflow[7] = {OP_glGetProgramBinary, 28, prog, 4096, 4, 4, 4};
+        EXPECT_EQ(sizeof(progBinOverflow),
+                  gl2.decode(progBinOverflow, sizeof(progBinOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t pipeLogOverflow[6] = {OP_glGetProgramPipelineInfoLog, 24, 1, 4096, 4, 4};
+        EXPECT_EQ(sizeof(pipeLogOverflow),
+                  gl2.decode(pipeLogOverflow, sizeof(pipeLogOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t resNameOverflow[8] = {
+            OP_glGetProgramResourceName, 32, prog, GL_UNIFORM, 0, 4096, 4, 4,
+        };
+        EXPECT_EQ(sizeof(resNameOverflow),
+                  gl2.decode(resNameOverflow, sizeof(resNameOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t resIvOverflow[11] = {
+            OP_glGetProgramResourceiv, 44, prog, GL_UNIFORM, 0, 1, 4, GL_TYPE, 1024, 4, 4,
+        };
+        EXPECT_EQ(sizeof(resIvOverflow),
+                  gl2.decode(resIvOverflow, sizeof(resIvOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t syncIvOverflow[8] = {
+            OP_glGetSyncivAEMU, 32, 0, 0, GL_SYNC_STATUS, 1024, 4, 4,
+        };
+        EXPECT_EQ(sizeof(syncIvOverflow),
+                  gl2.decode(syncIvOverflow, sizeof(syncIvOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t internalFmtOverflow[7] = {
+            OP_glGetInternalformativ, 28, GL_RENDERBUFFER, GL_RGBA8, GL_SAMPLES, 1024, 4,
+        };
+        EXPECT_EQ(
+            sizeof(internalFmtOverflow),
+            gl2.decode(internalFmtOverflow, sizeof(internalFmtOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t attachedOverflow[6] = {OP_glGetAttachedShaders, 24, prog, 1024, 4, 4};
+        EXPECT_EQ(sizeof(attachedOverflow),
+                  gl2.decode(attachedOverflow, sizeof(attachedOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t readnOverflow[10] = {
+            OP_glReadnPixelsEXT, 40, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 4096, 4,
+        };
+        EXPECT_EQ(sizeof(readnOverflow),
+                  gl2.decode(readnOverflow, sizeof(readnOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t getnFvOverflow[6] = {OP_glGetnUniformfvEXT, 24, prog, 0, 4096, 4};
+        EXPECT_EQ(sizeof(getnFvOverflow),
+                  gl2.decode(getnFvOverflow, sizeof(getnFvOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t getnIvOverflow[6] = {OP_glGetnUniformivEXT, 24, prog, 0, 4096, 4};
+        EXPECT_EQ(sizeof(getnIvOverflow),
+                  gl2.decode(getnIvOverflow, sizeof(getnIvOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t compFmtOverflow[4] = {OP_glGetCompressedTextureFormats, 16, 1024, 4};
+        EXPECT_EQ(sizeof(compFmtOverflow),
+                  gl2.decode(compFmtOverflow, sizeof(compFmtOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t mapBufOverflow[7] = {
+            OP_glMapBufferRangeAEMU, 28, GL_ARRAY_BUFFER, 0, 4096, GL_MAP_READ_BIT, 4,
+        };
+        EXPECT_EQ(sizeof(mapBufOverflow),
+                  gl2.decode(mapBufOverflow, sizeof(mapBufOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+    }
+
+    gl2.glDeleteProgram_dec(&gl2, prog);
+    gl2.glDeleteShader_dec(&gl2, shader);
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
+TEST_F(FrameBufferTest, Gles1AndGles2UnsupportedRawPointerOpcodesRejectedWithInvalidOperation) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+
+    // Part 1: GLES2 unsupported opcodes (including double-pointer and pointer-return opcodes).
+    {
+        HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+        ASSERT_NE((HandleType)0, ctx);
+        HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+        ASSERT_NE((HandleType)0, surface);
+        EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+        auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
+        (void)gl2.getGLerror();
+
+        // OP_glMultiDrawElementsEXT with bogus 64-bit guest pointer in indices array.
+        uint32_t multiDrawPkt[10] = {
+            OP_glMultiDrawElementsEXT, 40, GL_TRIANGLES, 4, 3, GL_UNSIGNED_SHORT, 8,
+            0xdeadbeefu, 0xdeadbeefu, 1,
+        };
+        EXPECT_EQ(sizeof(multiDrawPkt),
+                  gl2.decode(multiDrawPkt, sizeof(multiDrawPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl2.getGLerror());
+
+        // OP_glGetVertexAttribPointerv, OP_glGetBufferPointerv, OP_glGetProgramBinaryOES,
+        // OP_glGetBufferParameteri64v, OP_glExtGetBufferPointervQCOM, OP_glDrawElements.
+        const uint32_t kUnsupportedGles2[][5] = {
+            {OP_glGetVertexAttribPointerv, 20, 0, GL_VERTEX_ATTRIB_ARRAY_POINTER, 0},
+            {OP_glGetBufferPointerv, 20, GL_ARRAY_BUFFER, GL_BUFFER_MAP_POINTER, 0},
+            {OP_glGetBufferParameteri64v, 20, GL_ARRAY_BUFFER, GL_BUFFER_SIZE, 0},
+            {OP_glExtGetBufferPointervQCOM, 16, GL_ARRAY_BUFFER, 0, 0},
+            {OP_glDrawElements, 20, GL_TRIANGLES, 3, GL_UNSIGNED_SHORT},
+        };
+        for (const auto& pkt : kUnsupportedGles2) {
+            size_t pktLen = pkt[1];
+            EXPECT_EQ(pktLen, gl2.decode(const_cast<uint32_t*>(pkt), pktLen, &ioStream,
+                                         &checksumCalc));
+            EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl2.getGLerror());
+            EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+        }
+
+        uint32_t progBinOesPkt[7] = {OP_glGetProgramBinaryOES, 28, 1, 4096, 0, 0, 0};
+        EXPECT_EQ(sizeof(progBinOesPkt),
+                  gl2.decode(progBinOesPkt, sizeof(progBinOesPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_OPERATION, gl2.getGLerror());
+
+        EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+        mFb->destroyEmulatedEglContext(ctx);
+        mFb->destroyEmulatedEglWindowSurface(surface);
+    }
+
+    // Part 2: GLES1 unsupported opcodes and s_glGetCompressedTextureFormats bounds check.
+    {
+        // Opcode values from host/gl/gles1_dec/gles1_opcodes.h (avoiding macro collision with
+        // gles2_opcodes.h in this translation unit).
+        constexpr uint32_t kGles1OpGetError = 1105;
+        constexpr uint32_t kGles1OpGetPointerv = 1110;
+        constexpr uint32_t kGles1OpGetCompressedTextureFormats = 1184;
+        constexpr uint32_t kGles1OpGetBufferPointervOES = 1257;
+        constexpr uint32_t kGles1OpMultiDrawElementsEXT = 1285;
+        constexpr uint32_t kGles1OpMultiDrawElementsSUN = 1287;
+        constexpr uint32_t kGles1OpExtGetBufferPointervQCOM = 1308;
+
+        HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_CM);
+        ASSERT_NE((HandleType)0, ctx);
+        HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+        ASSERT_NE((HandleType)0, surface);
+        EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+        auto& gl1 = mRenderThreadInfo->m_glInfo->m_glDec;
+        auto readWireGl1Error = [&]() -> GLenum {
+            ioStream.clearLastReply();
+            uint32_t getErrPkt[2] = {kGles1OpGetError, 8};
+            EXPECT_EQ(sizeof(getErrPkt),
+                      gl1.decode(getErrPkt, sizeof(getErrPkt), &ioStream, &checksumCalc));
+            EXPECT_EQ(sizeof(GLenum), ioStream.lastReply().size());
+            GLenum err = GL_NO_ERROR;
+            if (ioStream.lastReply().size() >= sizeof(GLenum)) {
+                std::memcpy(&err, ioStream.lastReply().data(), sizeof(GLenum));
+            }
+            return err;
+        };
+        (void)readWireGl1Error();
+
+        const uint32_t kUnsupportedGles1[][10] = {
+            {kGles1OpMultiDrawElementsEXT, 40, GL_TRIANGLES, 4, 3, GL_UNSIGNED_SHORT, 8,
+             0xdeadbeefu, 0xdeadbeefu, 1},
+            {kGles1OpMultiDrawElementsSUN, 40, GL_TRIANGLES, 4, 3, GL_UNSIGNED_SHORT, 8,
+             0xdeadbeefu, 0xdeadbeefu, 1},
+            {kGles1OpGetPointerv, 16, 0x808E, 0, 0, 0, 0, 0, 0, 0},
+            {kGles1OpGetBufferPointervOES, 20, GL_ARRAY_BUFFER, 0x88BD, 0, 0, 0, 0, 0, 0},
+            {kGles1OpExtGetBufferPointervQCOM, 16, GL_ARRAY_BUFFER, 0, 0, 0, 0, 0, 0, 0},
+        };
+        for (const auto& pkt : kUnsupportedGles1) {
+            size_t pktLen = pkt[1];
+            EXPECT_EQ(pktLen, gl1.decode(const_cast<uint32_t*>(pkt), pktLen, &ioStream,
+                                         &checksumCalc));
+            EXPECT_EQ((GLenum)GL_INVALID_OPERATION, readWireGl1Error());
+            EXPECT_EQ((GLenum)GL_NO_ERROR, readWireGl1Error());
+        }
+
+        // GLES1 glGetCompressedTextureFormats: count > wire buffer size AND count < nFormats.
+        uint32_t gl1CompOverflow[4] = {kGles1OpGetCompressedTextureFormats, 16, 1024, 4};
+        EXPECT_EQ(sizeof(gl1CompOverflow),
+                  gl1.decode(gl1CompOverflow, sizeof(gl1CompOverflow), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, readWireGl1Error());
+
+        GLint nFormats = 0;
+        gl1.glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &nFormats);
+        if (nFormats > 1) {
+            uint32_t gl1CompTooSmall[4] = {kGles1OpGetCompressedTextureFormats, 16, 1, 4};
+            EXPECT_EQ(sizeof(gl1CompTooSmall),
+                      gl1.decode(gl1CompTooSmall, sizeof(gl1CompTooSmall), &ioStream,
+                                 &checksumCalc));
+            EXPECT_EQ((GLenum)GL_INVALID_VALUE, readWireGl1Error());
+        }
+
+        EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+        mFb->destroyEmulatedEglContext(ctx);
+        mFb->destroyEmulatedEglWindowSurface(surface);
+    }
+}
+
+TEST_F(FrameBufferTest, Gles2PackedVarNamesAndShaderStringBoundsValidated) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+
+    GLuint shader = gl2.glCreateShader_dec(&gl2, GL_VERTEX_SHADER);
+    GLuint prog = gl2.glCreateProgram_dec(&gl2);
+    ASSERT_NE(0u, shader);
+    ASSERT_NE(0u, prog);
+    (void)gl2.getGLerror();
+
+    // OP_glTransformFeedbackVaryingsAEMU with missing ';' delimiter and no NUL terminator.
+    {
+        uint32_t noDelimPkt[8] = {
+            OP_glTransformFeedbackVaryingsAEMU,
+            32,
+            prog,
+            1,          // count
+            4,          // size_packedVaryings
+            0x61616161, // "aaaa" (no ';' and no '\0')
+            4,          // packedVaryingsLen
+            GL_INTERLEAVED_ATTRIBS,
+        };
+        EXPECT_EQ(sizeof(noDelimPkt),
+                  gl2.decode(noDelimPkt, sizeof(noDelimPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        // Insufficient delimiters (count=2, only 1 ';').
+        uint32_t shortDelimPkt[8] = {
+            OP_glTransformFeedbackVaryingsAEMU,
+            32,
+            prog,
+            2,          // count
+            4,          // size_packedVaryings
+            0x00613b61, // "a;a\0"
+            4,          // packedVaryingsLen
+            GL_INTERLEAVED_ATTRIBS,
+        };
+        EXPECT_EQ(sizeof(shortDelimPkt),
+                  gl2.decode(shortDelimPkt, sizeof(shortDelimPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        // packedVaryingsLen > size_packedVaryings.
+        uint32_t lenOverflowPkt[8] = {
+            OP_glTransformFeedbackVaryingsAEMU,
+            32,
+            prog,
+            1,
+            4,
+            0x00003b61, // "a;\0\0"
+            1024,       // packedVaryingsLen > 4
+            GL_INTERLEAVED_ATTRIBS,
+        };
+        EXPECT_EQ(sizeof(lenOverflowPkt),
+                  gl2.decode(lenOverflowPkt, sizeof(lenOverflowPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        // Valid packed varyings "a;b;" must succeed.
+        uint32_t validPkt[8] = {
+            OP_glTransformFeedbackVaryingsAEMU,
+            32,
+            prog,
+            2,
+            4,
+            0x3b623b61, // "a;b;"
+            4,
+            GL_INTERLEAVED_ATTRIBS,
+        };
+        EXPECT_EQ(sizeof(validPkt),
+                  gl2.decode(validPkt, sizeof(validPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+    }
+
+    // OP_glGetUniformIndicesAEMU with missing ';' delimiter and overflowed uniformCount.
+    {
+        uint32_t noDelimPkt[8] = {
+            OP_glGetUniformIndicesAEMU,
+            32,
+            prog,
+            1,
+            4,
+            0x62626262, // "bbbb" (no ';')
+            4,          // packedLen
+            4,          // size_uniformIndices
+        };
+        EXPECT_EQ(sizeof(noDelimPkt),
+                  gl2.decode(noDelimPkt, sizeof(noDelimPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t outOverflowPkt[8] = {
+            OP_glGetUniformIndicesAEMU,
+            32,
+            prog,
+            100,        // uniformCount * 4 > size_uniformIndices
+            4,
+            0x00003b61,
+            4,
+            4,
+        };
+        EXPECT_EQ(sizeof(outOverflowPkt),
+                  gl2.decode(outOverflowPkt, sizeof(outOverflowPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+    }
+
+    // OP_glShaderString with non-NUL-terminated string (must not OOB-read) and len > size_string.
+    {
+        uint32_t nonNulShaderPkt[6] = {
+            OP_glShaderString,
+            24,
+            shader,
+            4,
+            0x20202020, // "    " (no NUL terminator)
+            4,          // var_len
+        };
+        EXPECT_EQ(sizeof(nonNulShaderPkt),
+                  gl2.decode(nonNulShaderPkt, sizeof(nonNulShaderPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+
+        uint32_t lenOverflowShaderPkt[6] = {
+            OP_glShaderString, 24, shader, 4, 0x00202020, 4096,
+        };
+        EXPECT_EQ(sizeof(lenOverflowShaderPkt),
+                  gl2.decode(lenOverflowShaderPkt, sizeof(lenOverflowShaderPkt), &ioStream,
+                             &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+    }
+
+    // OP_glCreateShaderProgramvAEMU with non-NUL-terminated string and len > size_packedStrings.
+    {
+        uint32_t nonNulCreatePkt[7] = {
+            OP_glCreateShaderProgramvAEMU,
+            28,
+            GL_VERTEX_SHADER,
+            1,
+            4,
+            0x20202020, // "    " (no NUL)
+            4,
+        };
+        EXPECT_EQ(sizeof(nonNulCreatePkt),
+                  gl2.decode(nonNulCreatePkt, sizeof(nonNulCreatePkt), &ioStream, &checksumCalc));
+        (void)gl2.getGLerror();
+
+        uint32_t lenOverflowCreatePkt[7] = {
+            OP_glCreateShaderProgramvAEMU, 28, GL_VERTEX_SHADER, 1, 4, 0x00202020, 4096,
+        };
+        EXPECT_EQ(sizeof(lenOverflowCreatePkt),
+                  gl2.decode(lenOverflowCreatePkt, sizeof(lenOverflowCreatePkt), &ioStream,
+                             &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+    }
+
+    // OP_glGetUniformLocation with non-NUL-terminated name must be rejected without OOB strlen.
+    {
+        uint32_t nonNulNamePkt[5] = {
+            OP_glGetUniformLocation, 20, prog, 4, 0x78787878, // "xxxx" (no NUL)
+        };
+        EXPECT_EQ(sizeof(nonNulNamePkt),
+                  gl2.decode(nonNulNamePkt, sizeof(nonNulNamePkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+    }
+
+    // OP_glMapBufferRangeDMA / OP_glUnmapBufferDMA with unmapped paddr must not NULL-deref.
+    {
+        GLuint vbo = 0;
+        gl2.glGenBuffers_dec(&gl2, 1, &vbo);
+        ASSERT_NE(0u, vbo);
+        gl2.glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        uint8_t initData[16] = {};
+        gl2.glBufferData(GL_ARRAY_BUFFER, sizeof(initData), initData, GL_DYNAMIC_DRAW);
+        (void)gl2.getGLerror();
+
+        uint32_t mapDmaPkt[8] = {
+            OP_glMapBufferRangeDMA, 32, GL_ARRAY_BUFFER, 0, 16, GL_MAP_READ_BIT, 0x1000, 0,
+        };
+        EXPECT_EQ(sizeof(mapDmaPkt),
+                  gl2.decode(mapDmaPkt, sizeof(mapDmaPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        uint32_t unmapDmaPkt[9] = {
+            OP_glUnmapBufferDMA, 36, GL_ARRAY_BUFFER, 0, 16, GL_MAP_WRITE_BIT, 0x1000, 0, 1,
+        };
+        EXPECT_EQ(sizeof(unmapDmaPkt),
+                  gl2.decode(unmapDmaPkt, sizeof(unmapDmaPkt), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        gl2.glBindBuffer(GL_ARRAY_BUFFER, 0);
+        gl2.glDeleteBuffers_dec(&gl2, 1, &vbo);
+    }
+
+    gl2.glDeleteProgram_dec(&gl2, prog);
+    gl2.glDeleteShader_dec(&gl2, shader);
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
+TEST_F(FrameBufferTest, DecodersRejectTruncatedPacketsAndInvalidRenderControlBufsize) {
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+    auto& rc = mRenderThreadInfo->m_rcDec;
+    initRenderControlContext(&rc);
+
+    // packetLen < 8 must return 0 immediately (no infinite loop on packetLen == 0).
+    {
+        uint32_t zeroLenRc[2] = {OP_rcGetRendererVersion, 0};
+        EXPECT_EQ(0u, rc.decode(zeroLenRc, sizeof(zeroLenRc), &ioStream, &checksumCalc));
+
+        uint32_t shortLenRc[2] = {OP_rcGetRendererVersion, 4};
+        EXPECT_EQ(0u, rc.decode(shortLenRc, sizeof(shortLenRc), &ioStream, &checksumCalc));
+    }
+
+    if (mFb->hasEmulationGl()) {
+        HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+        ASSERT_NE((HandleType)0, ctx);
+        HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+        ASSERT_NE((HandleType)0, surface);
+        EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+        auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
+        (void)gl2.getGLerror();
+
+        uint32_t zeroLenGl2[2] = {OP_glGetError, 0};
+        EXPECT_EQ(0u, gl2.decode(zeroLenGl2, sizeof(zeroLenGl2), &ioStream, &checksumCalc));
+
+        // Truncated packet: declares size_data=1024 inside a 24-byte packet.
+        uint32_t truncatedBufData[6] = {OP_glBufferData, 24, GL_ARRAY_BUFFER, 1024, 1024, 0};
+        EXPECT_EQ(sizeof(truncatedBufData),
+                  gl2.decode(truncatedBufData, sizeof(truncatedBufData), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+        EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+        mFb->destroyEmulatedEglContext(ctx);
+        mFb->destroyEmulatedEglWindowSurface(surface);
+    }
+
+    // OP_rcQueryEGLString: valid length query (bufferSize=0, size_buffer=0) returns negative size.
+    {
+        ioStream.clearLastReply();
+        uint32_t validQuery[5] = {OP_rcQueryEGLString, 20, EGL_EXTENSIONS, 0, 0};
+        EXPECT_EQ(sizeof(validQuery),
+                  rc.decode(validQuery, sizeof(validQuery), &ioStream, &checksumCalc));
+        ASSERT_EQ(sizeof(EGLint), ioStream.lastReply().size());
+        EGLint ret = 0;
+        std::memcpy(&ret, ioStream.lastReply().data(), sizeof(ret));
+        EXPECT_LT(ret, 0);
+    }
+
+    // OP_rcQueryEGLString: var_bufferSize > size_buffer and negative bufferSize must be rejected
+    // without overflowing the small output buffer, returning 0 and zeroed buffer.
+    {
+        ioStream.clearLastReply();
+        uint32_t overflowQuery[5] = {OP_rcQueryEGLString, 20, EGL_EXTENSIONS, 4, 4096};
+        EXPECT_EQ(sizeof(overflowQuery),
+                  rc.decode(overflowQuery, sizeof(overflowQuery), &ioStream, &checksumCalc));
+        ASSERT_EQ(4u + sizeof(EGLint), ioStream.lastReply().size());
+        for (unsigned char b : ioStream.lastReply()) {
+            EXPECT_EQ(0u, b);
+        }
+
+        ioStream.clearLastReply();
+        uint32_t negativeQuery[5] = {
+            OP_rcQueryEGLString, 20, EGL_EXTENSIONS, 16, static_cast<uint32_t>(-1),
+        };
+        EXPECT_EQ(sizeof(negativeQuery),
+                  rc.decode(negativeQuery, sizeof(negativeQuery), &ioStream, &checksumCalc));
+        ASSERT_EQ(16u + sizeof(EGLint), ioStream.lastReply().size());
+        for (unsigned char b : ioStream.lastReply()) {
+            EXPECT_EQ(0u, b);
+        }
+    }
+
+    // OP_rcGetGLString, OP_rcGetHostExtensionsString, OP_rcGetConfigs, OP_rcChooseConfig overflows.
+    {
+        ioStream.clearLastReply();
+        uint32_t glStrOverflow[5] = {OP_rcGetGLString, 20, GL_EXTENSIONS, 4, 4096};
+        EXPECT_EQ(sizeof(glStrOverflow),
+                  rc.decode(glStrOverflow, sizeof(glStrOverflow), &ioStream, &checksumCalc));
+        ASSERT_EQ(4u + sizeof(EGLint), ioStream.lastReply().size());
+        for (unsigned char b : ioStream.lastReply()) {
+            EXPECT_EQ(0u, b);
+        }
+
+        ioStream.clearLastReply();
+        uint32_t hostExtOverflow[4] = {OP_rcGetHostExtensionsString, 16, 4096, 4};
+        EXPECT_EQ(sizeof(hostExtOverflow),
+                  rc.decode(hostExtOverflow, sizeof(hostExtOverflow), &ioStream, &checksumCalc));
+        ASSERT_EQ(4u + sizeof(int), ioStream.lastReply().size());
+        for (unsigned char b : ioStream.lastReply()) {
+            EXPECT_EQ(0u, b);
+        }
+
+        ioStream.clearLastReply();
+        uint32_t configsOverflow[4] = {OP_rcGetConfigs, 16, 4096, 4};
+        EXPECT_EQ(sizeof(configsOverflow),
+                  rc.decode(configsOverflow, sizeof(configsOverflow), &ioStream, &checksumCalc));
+        ASSERT_EQ(4u + sizeof(EGLint), ioStream.lastReply().size());
+        for (unsigned char b : ioStream.lastReply()) {
+            EXPECT_EQ(0u, b);
+        }
+
+        ioStream.clearLastReply();
+        uint32_t chooseOverflow[7] = {
+            OP_rcChooseConfig, 28, 4, EGL_NONE, 4, 4, 1024,
+        };
+        EXPECT_EQ(sizeof(chooseOverflow),
+                  rc.decode(chooseOverflow, sizeof(chooseOverflow), &ioStream, &checksumCalc));
+        ASSERT_EQ(4u + sizeof(EGLint), ioStream.lastReply().size());
+        for (unsigned char b : ioStream.lastReply()) {
+            EXPECT_EQ(0u, b);
+        }
+    }
+}
+
+
+// Builds a decoder wire packet: [opcode, packetLen, payload...], with packetLen patched in.
+class WirePacket {
+  public:
+    explicit WirePacket(uint32_t opcode) {
+        Put32(opcode);
+        Put32(0);
+    }
+    WirePacket& Put32(uint32_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        mBytes.insert(mBytes.end(), p, p + sizeof(v));
+        Patch();
+        return *this;
+    }
+    WirePacket& PutBytes(const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        mBytes.insert(mBytes.end(), p, p + len);
+        Patch();
+        return *this;
+    }
+    // Appends a wire buffer: its 32-bit size followed by its bytes.
+    WirePacket& PutBuffer(const void* data, size_t len) {
+        Put32(static_cast<uint32_t>(len));
+        return PutBytes(data, len);
+    }
+    uint8_t* data() { return mBytes.data(); }
+    size_t size() const { return mBytes.size(); }
+
+  private:
+    void Patch() {
+        if (mBytes.size() < 8) {
+            return;
+        }
+        const uint32_t len = static_cast<uint32_t>(mBytes.size());
+        std::memcpy(mBytes.data() + 4, &len, sizeof(len));
+    }
+    std::vector<uint8_t> mBytes;
+};
+
+// A GLESv2Decoder with no host GL library behind it; tests stub the entry points they need.
+class StubGles2Decoder : public gl::GLESv2Decoder {
+  public:
+    StubGles2Decoder() {
+        initGL([](const char*, void*) -> void* { return nullptr; }, nullptr);
+        glGetError = []() -> GLenum { return GL_NO_ERROR; };
+    }
+};
+
+TEST(DecoderHardeningReproTest, BufferSubDataNullWithPositiveSizeRejected) {
+    StubGles2Decoder gl2;
+    static bool s_called = false;
+    s_called = false;
+    gl2.glBufferSubData = [](GLenum, GLintptr, GLsizeiptr, const GLvoid*) { s_called = true; };
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+
+    uint32_t nullSubDataPkt[6] = {
+        OP_glBufferSubData, 24, GL_ARRAY_BUFFER, 0, 16, 0,
+    };
+    EXPECT_EQ(sizeof(nullSubDataPkt),
+              gl2.decode(nullSubDataPkt, sizeof(nullSubDataPkt), &ioStream, &checksumCalc));
+    EXPECT_FALSE(s_called);
+    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+    // Compressed sub-image uploads with no data but a positive imageSize are rejected too.
+    static bool s_compressedCalled = false;
+    s_compressedCalled = false;
+    gl2.glCompressedTexSubImage2D = [](GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum,
+                                       GLsizei, const GLvoid*) { s_compressedCalled = true; };
+    // var_imageSize=8 followed by an empty data buffer (size_data=0).
+    WirePacket compressedSub(OP_glCompressedTexSubImage2D);
+    compressedSub.Put32(GL_TEXTURE_2D).Put32(0).Put32(0).Put32(0).Put32(4).Put32(4)
+            .Put32(GL_ETC1_RGB8_OES).Put32(8).PutBuffer(nullptr, 0);
+    EXPECT_EQ(compressedSub.size(),
+              gl2.decode(compressedSub.data(), compressedSub.size(), &ioStream, &checksumCalc));
+    EXPECT_FALSE(s_compressedCalled);
+    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+
+    // A matching data buffer is still forwarded.
+    uint32_t validSubDataPkt[10] = {
+        OP_glBufferSubData, 40, GL_ARRAY_BUFFER, 0, 16, 16, 1, 2, 3, 4,
+    };
+    EXPECT_EQ(sizeof(validSubDataPkt),
+              gl2.decode(validSubDataPkt, sizeof(validSubDataPkt), &ioStream, &checksumCalc));
+    EXPECT_TRUE(s_called);
+    EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+}
+
+TEST(DecoderHardeningReproTest, TransformFeedbackVaryingsHugeCountRejectsWithoutOom) {
+    StubGles2Decoder gl2;
+    static bool s_called = false;
+    s_called = false;
+    gl2.glTransformFeedbackVaryings = [](GLuint, GLsizei, const char**, GLenum) {
+        s_called = true;
+    };
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+
+    uint32_t hugeCountPkt[8] = {
+        OP_glTransformFeedbackVaryingsAEMU,
+        32,
+        1,
+        static_cast<uint32_t>(INT32_MAX),
+        4,
+        0x3b623b61,  // "a;b;"
+        4,
+        GL_INTERLEAVED_ATTRIBS,
+    };
+    EXPECT_EQ(sizeof(hugeCountPkt),
+              gl2.decode(hugeCountPkt, sizeof(hugeCountPkt), &ioStream, &checksumCalc));
+    EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+    EXPECT_FALSE(s_called);
+}
+
+TEST(DecoderHardeningReproTest, DrawIndirectDataRejectsShortCommandStructs) {
+    StubGles2Decoder gl2;
+    static int s_arraysCalls = 0;
+    static int s_elementsCalls = 0;
+    s_arraysCalls = 0;
+    s_elementsCalls = 0;
+    gl2.glDrawArraysIndirect = [](GLenum, const void*) { ++s_arraysCalls; };
+    gl2.glDrawElementsIndirect = [](GLenum, GLenum, const void*) { ++s_elementsCalls; };
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+    const uint32_t cmd[5] = {3, 1, 0, 0, 0};
+
+    // DrawArraysIndirectCommand is 16 bytes and DrawElementsIndirectCommand is 20 bytes.
+    for (uint32_t len : {0u, 4u, 12u}) {
+        WirePacket arrays(OP_glDrawArraysIndirectDataAEMU);
+        arrays.Put32(GL_TRIANGLES).PutBuffer(cmd, len).Put32(len);
+        EXPECT_EQ(arrays.size(),
+                  gl2.decode(arrays.data(), arrays.size(), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror()) << "datalen " << len;
+    }
+    for (uint32_t len : {0u, 16u}) {
+        WirePacket elements(OP_glDrawElementsIndirectDataAEMU);
+        elements.Put32(GL_TRIANGLES).Put32(GL_UNSIGNED_SHORT).PutBuffer(cmd, len).Put32(len);
+        EXPECT_EQ(elements.size(),
+                  gl2.decode(elements.data(), elements.size(), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror()) << "datalen " << len;
+    }
+    EXPECT_EQ(0, s_arraysCalls);
+    EXPECT_EQ(0, s_elementsCalls);
+}
+
+// When the guest enables protocol checksums, rejecting an unsupported opcode must still consume
+// its checksum; otherwise the next packet fails validation and aborts the host.
+TEST(DecoderHardeningReproTest, UnsupportedOpcodeKeepsChecksumCountersInSync) {
+    StubGles2Decoder gl2;
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator hostCalc;
+    ASSERT_TRUE(hostCalc.setVersion(1));
+    ChecksumCalculator guestCalc;
+    ASSERT_TRUE(guestCalc.setVersion(1));
+    const size_t checksumSize = hostCalc.checksumByteSize();
+    ASSERT_EQ(8u, checksumSize);
+
+    auto seal = [&](WirePacket& pkt) {
+        const uint32_t zero[2] = {0, 0};
+        pkt.PutBytes(zero, checksumSize);
+        guestCalc.addBuffer(pkt.data(), pkt.size() - checksumSize);
+        ASSERT_TRUE(guestCalc.writeChecksum(pkt.data() + pkt.size() - checksumSize,
+                                            checksumSize));
+    };
+    WirePacket unsupported(OP_glGetBufferPointerv);
+    unsupported.Put32(GL_ARRAY_BUFFER).Put32(GL_BUFFER_MAP_POINTER).Put32(0);
+    seal(unsupported);
+    WirePacket getError(OP_glGetError);
+    seal(getError);
+
+    std::vector<uint8_t> stream(unsupported.data(), unsupported.data() + unsupported.size());
+    stream.insert(stream.end(), getError.data(), getError.data() + getError.size());
+    EXPECT_EQ(stream.size(), gl2.decode(stream.data(), stream.size(), &ioStream, &hostCalc));
+
+    ASSERT_EQ(sizeof(GLenum) + checksumSize, ioStream.lastReply().size());
+    GLenum err = GL_NO_ERROR;
+    std::memcpy(&err, ioStream.lastReply().data(), sizeof(err));
+    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, err);
+}
+
+TEST(DecoderHardeningReproTest, UnmapAndFlushMappedBufferAemuValidateLengths) {
+    StubGles2Decoder gl2;
+    static std::vector<uint8_t> s_gpuBuffer;
+    static int s_mapCalls = 0;
+    static int s_flushCalls = 0;
+    s_gpuBuffer.assign(16, 0);
+    s_mapCalls = 0;
+    s_flushCalls = 0;
+    gl2.glMapBufferRange = [](GLenum, GLintptr, GLsizeiptr length, GLbitfield) -> void* {
+        ++s_mapCalls;
+        return length <= static_cast<GLsizeiptr>(s_gpuBuffer.size()) ? s_gpuBuffer.data()
+                                                                      : nullptr;
+    };
+    gl2.glUnmapBuffer = [](GLenum) -> GLboolean { return GL_TRUE; };
+    gl2.glFlushMappedBufferRange = [](GLenum, GLintptr, GLsizeiptr) { ++s_flushCalls; };
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+    const uint8_t guestData[4] = {0x11, 0x22, 0x33, 0x44};
+
+    auto unmapPacket = [&](uint32_t opcode, uint32_t length, size_t guestBytes,
+                           uint32_t sizeOutRes) {
+        WirePacket pkt(opcode);
+        pkt.Put32(GL_ARRAY_BUFFER).Put32(0).Put32(length).Put32(GL_MAP_WRITE_BIT)
+                .PutBuffer(guestData, guestBytes);
+        if (opcode == OP_glUnmapBufferAsyncAEMU) {
+            // The async variant carries out_res as an input buffer and sends no reply.
+            const uint8_t outRes[1] = {0};
+            pkt.PutBuffer(outRes, sizeOutRes);
+        } else {
+            pkt.Put32(sizeOutRes);
+        }
+        return pkt;
+    };
+    auto flushPacket = [&](uint32_t opcode, uint32_t length, size_t guestBytes) {
+        WirePacket pkt(opcode);
+        pkt.Put32(GL_ARRAY_BUFFER).Put32(0).Put32(length).Put32(GL_MAP_WRITE_BIT)
+                .PutBuffer(guestData, guestBytes);
+        return pkt;
+    };
+
+    for (uint32_t opcode : {OP_glUnmapBufferAEMU, OP_glUnmapBufferAsyncAEMU}) {
+        SCOPED_TRACE(opcode);
+        // length larger than the guest buffer, negative length, and a missing out_res.
+        for (auto pkt : {unmapPacket(opcode, 16, 4, 1),
+                         unmapPacket(opcode, static_cast<uint32_t>(-1), 4, 1),
+                         unmapPacket(opcode, 4, 4, 0)}) {
+            ioStream.clearLastReply();
+            EXPECT_EQ(pkt.size(), gl2.decode(pkt.data(), pkt.size(), &ioStream, &checksumCalc));
+            EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+            for (unsigned char b : ioStream.lastReply()) {
+                EXPECT_EQ(0u, b) << "rejected unmap must reply GL_FALSE";
+            }
+        }
+        EXPECT_EQ(0, s_mapCalls);
+
+        // A well-formed unmap copies the guest bytes and reports GL_TRUE.
+        s_gpuBuffer.assign(16, 0);
+        ioStream.clearLastReply();
+        auto ok = unmapPacket(opcode, 4, 4, 1);
+        EXPECT_EQ(ok.size(), gl2.decode(ok.data(), ok.size(), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+        EXPECT_EQ(1, s_mapCalls);
+        EXPECT_EQ(0, std::memcmp(s_gpuBuffer.data(), guestData, sizeof(guestData)));
+        if (opcode == OP_glUnmapBufferAEMU) {
+            ASSERT_EQ(1u, ioStream.lastReply().size());
+            EXPECT_EQ(GL_TRUE, ioStream.lastReply()[0]);
+        }
+        s_mapCalls = 0;
+    }
+
+    for (uint32_t opcode : {OP_glFlushMappedBufferRangeAEMU, OP_glFlushMappedBufferRangeAEMU2}) {
+        SCOPED_TRACE(opcode);
+        for (auto pkt : {flushPacket(opcode, 16, 4),
+                         flushPacket(opcode, static_cast<uint32_t>(-1), 4)}) {
+            EXPECT_EQ(pkt.size(), gl2.decode(pkt.data(), pkt.size(), &ioStream, &checksumCalc));
+            EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+        }
+        EXPECT_EQ(0, s_mapCalls);
+        EXPECT_EQ(0, s_flushCalls);
+
+        s_gpuBuffer.assign(16, 0);
+        auto ok = flushPacket(opcode, 4, 4);
+        EXPECT_EQ(ok.size(), gl2.decode(ok.data(), ok.size(), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+        EXPECT_EQ(1, s_mapCalls);
+        EXPECT_EQ(1, s_flushCalls);
+        EXPECT_EQ(0, std::memcmp(s_gpuBuffer.data(), guestData, sizeof(guestData)));
+        s_mapCalls = 0;
+        s_flushCalls = 0;
+    }
+}
+
+TEST(DecoderHardeningReproTest, LocationAndIndexQueriesReturnErrorSentinelsOnInvalidName) {
+    StubGles2Decoder gl2;
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+    const char kNoNul[4] = {'x', 'x', 'x', 'x'};
+
+    struct LocationQuery {
+        uint32_t opcode;
+        bool hasInterface;
+    };
+    for (const LocationQuery& q : {LocationQuery{OP_glGetAttribLocation, false},
+                                   LocationQuery{OP_glGetUniformLocation, false},
+                                   LocationQuery{OP_glGetFragDataLocation, false},
+                                   LocationQuery{OP_glGetProgramResourceLocation, true}}) {
+        SCOPED_TRACE(q.opcode);
+        WirePacket pkt(q.opcode);
+        pkt.Put32(1);
+        if (q.hasInterface) pkt.Put32(GL_UNIFORM);
+        pkt.PutBuffer(kNoNul, sizeof(kNoNul));
+        ioStream.clearLastReply();
+        EXPECT_EQ(pkt.size(), gl2.decode(pkt.data(), pkt.size(), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+        ASSERT_EQ(sizeof(GLint), ioStream.lastReply().size());
+        GLint location = 0;
+        std::memcpy(&location, ioStream.lastReply().data(), sizeof(location));
+        EXPECT_EQ(-1, location);
+    }
+
+    for (const LocationQuery& q : {LocationQuery{OP_glGetUniformBlockIndex, false},
+                                   LocationQuery{OP_glGetProgramResourceIndex, true}}) {
+        SCOPED_TRACE(q.opcode);
+        WirePacket pkt(q.opcode);
+        pkt.Put32(1);
+        if (q.hasInterface) pkt.Put32(GL_UNIFORM);
+        pkt.PutBuffer(kNoNul, sizeof(kNoNul));
+        ioStream.clearLastReply();
+        EXPECT_EQ(pkt.size(), gl2.decode(pkt.data(), pkt.size(), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, gl2.getGLerror());
+        ASSERT_EQ(sizeof(GLuint), ioStream.lastReply().size());
+        GLuint index = 0;
+        std::memcpy(&index, ioStream.lastReply().data(), sizeof(index));
+        EXPECT_EQ(0xFFFFFFFFu, index);  // GL_INVALID_INDEX
+    }
+}
+
+TEST_F(FrameBufferTest, RcChooseConfigRejectsMalformedAttribLists) {
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+    auto& rc = mRenderThreadInfo->m_rcDec;
+    initRenderControlContext(&rc);
+
+    auto choose = [&](const std::vector<EGLint>& attribs, uint32_t sizeAttribsBytes,
+                      uint32_t attribsSizeBytes, uint32_t configsSize) {
+        WirePacket pkt(OP_rcChooseConfig);
+        pkt.PutBuffer(attribs.data(), sizeAttribsBytes)
+                .Put32(attribsSizeBytes)
+                .Put32(configsSize * sizeof(uint32_t))
+                .Put32(configsSize);
+        ioStream.clearLastReply();
+        EXPECT_EQ(pkt.size(), rc.decode(pkt.data(), pkt.size(), &ioStream, &checksumCalc));
+        EGLint ret = -1;
+        EXPECT_EQ(configsSize * sizeof(uint32_t) + sizeof(EGLint), ioStream.lastReply().size());
+        if (ioStream.lastReply().size() >= sizeof(EGLint)) {
+            std::memcpy(&ret, ioStream.lastReply().data() + configsSize * sizeof(uint32_t),
+                        sizeof(ret));
+        }
+        return ret;
+    };
+
+    // Not EGL_NONE-terminated within attribs_size.
+    EXPECT_EQ(0, choose({EGL_RED_SIZE, 8}, 8, 8, 1));
+    // EGL_NONE only in a value position.
+    EXPECT_EQ(0, choose({EGL_RED_SIZE, EGL_NONE}, 8, 8, 1));
+    // Trailing key without a value.
+    EXPECT_EQ(0, choose({EGL_RED_SIZE, 8, EGL_GREEN_SIZE}, 12, 12, 1));
+    // attribs_size not a multiple of sizeof(EGLint).
+    EXPECT_EQ(0, choose({EGL_NONE, 0}, 8, 6, 1));
+    // EGL_NONE is past attribs_size even though it is in the wire buffer.
+    EXPECT_EQ(0, choose({EGL_RED_SIZE, 8, EGL_NONE}, 12, 8, 1));
+
+    // A terminated list and an empty list are both accepted.
+    EXPECT_GT(choose({EGL_RED_SIZE, 8, EGL_NONE}, 12, 12, 1), 0);
+    EXPECT_GT(choose({}, 0, 0, 1), 0);
+}
+
+TEST_F(FrameBufferTest, RcSetProcessMetadataBoundsKeyAndValue) {
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+    auto& rc = mRenderThreadInfo->m_rcDec;
+    initRenderControlContext(&rc);
+    static const char kKey[] = "process_name";
+
+    auto setMetadata = [&](const void* key, size_t keyBytes, const void* value,
+                           size_t valueBytes, uint32_t valueSize) {
+        WirePacket pkt(OP_rcSetProcessMetadata);
+        pkt.PutBuffer(key, keyBytes).PutBuffer(value, valueBytes).Put32(valueSize);
+        EXPECT_EQ(pkt.size(), rc.decode(pkt.data(), pkt.size(), &ioStream, &checksumCalc));
+    };
+
+    // A value without a NUL terminator is bounded by valueSize.
+    const char kNoNul[4] = {'a', 'b', 'c', 'd'};
+    setMetadata(kKey, sizeof(kKey), kNoNul, sizeof(kNoNul), sizeof(kNoNul));
+    ASSERT_TRUE(mRenderThreadInfo->m_processName.has_value());
+    EXPECT_EQ("abcd", *mRenderThreadInfo->m_processName);
+
+    // An embedded NUL ends the name.
+    const char kEmbeddedNul[4] = {'x', 'y', '\0', 'z'};
+    setMetadata(kKey, sizeof(kKey), kEmbeddedNul, sizeof(kEmbeddedNul), sizeof(kEmbeddedNul));
+    EXPECT_EQ("xy", *mRenderThreadInfo->m_processName);
+
+    // Rejected by the decoder: key without NUL terminator, empty key, valueSize larger than the
+    // value buffer. None of them may change the name.
+    setMetadata(kKey, sizeof(kKey) - 1, kNoNul, sizeof(kNoNul), sizeof(kNoNul));
+    EXPECT_EQ("xy", *mRenderThreadInfo->m_processName);
+    setMetadata(kKey, 0, kNoNul, sizeof(kNoNul), sizeof(kNoNul));
+    EXPECT_EQ("xy", *mRenderThreadInfo->m_processName);
+    setMetadata(kKey, sizeof(kKey), kNoNul, sizeof(kNoNul), 4096);
+    EXPECT_EQ("xy", *mRenderThreadInfo->m_processName);
 }
 
 }  // namespace

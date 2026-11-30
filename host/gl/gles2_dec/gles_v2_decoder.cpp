@@ -17,6 +17,7 @@
 #include "gles_v2_decoder.h"
 #include "OpenGLESDispatch/GLESv2Dispatch.h"
 
+#include <inttypes.h>
 #include <string>
 #include <string.h>
 #include <vector>
@@ -81,6 +82,9 @@ GLESv2Decoder::GLESv2Decoder()
     m_contextData = NULL;
     m_GL2library = NULL;
     m_snapshot = NULL;
+    onUnsupportedOpcode = s_onUnsupportedOpcode;
+    onInvalidParam = s_onInvalidParam;
+    onOutOfMemory = s_onOutOfMemory;
 }
 
 GLESv2Decoder::~GLESv2Decoder()
@@ -100,6 +104,18 @@ GLenum GLESv2Decoder::getGLerror() {
         return err;
     }
     return this->glGetError();
+}
+
+void GLESv2Decoder::s_onUnsupportedOpcode(void* self, const char* /*opcodeName*/) {
+    static_cast<GLESv2Decoder*>(self)->setGLerror(GL_INVALID_OPERATION);
+}
+
+void GLESv2Decoder::s_onInvalidParam(void* self, const char* /*opcodeName*/) {
+    static_cast<GLESv2Decoder*>(self)->setGLerror(GL_INVALID_VALUE);
+}
+
+void GLESv2Decoder::s_onOutOfMemory(void* self, const char* /*opcodeName*/) {
+    static_cast<GLESv2Decoder*>(self)->setGLerror(GL_OUT_OF_MEMORY);
 }
 
 void GLESv2Decoder::rejectUnsupportedOpcode(const char* rawOpcode,
@@ -144,6 +160,10 @@ int GLESv2Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
     sGetProcFunc = getProcFunc;
     sGetProcFuncData = getProcFuncData;
     static_cast<gles2_decoder_extended_context&>(*this) = sContextTemplate()->context;
+
+    onUnsupportedOpcode = s_onUnsupportedOpcode;
+    onInvalidParam = s_onInvalidParam;
+    onOutOfMemory = s_onOutOfMemory;
 
     glGetCompressedTextureFormats = s_glGetCompressedTextureFormats;
     glVertexAttribPointerData = s_glVertexAttribPointerData;
@@ -338,11 +358,14 @@ void GLESv2Decoder::s_glGetCompressedTextureFormats(void *self, int count, GLint
 {
     GLESv2Decoder *ctx = (GLESv2Decoder *) self;
 
-    int nFormats;
+    int nFormats = 0;
     ctx->glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &nFormats);
-    if (nFormats > count) {
-        fprintf(stderr, "%s: GetCompressedTextureFormats: The requested number of formats does not match the number that is reported by OpenGL\n", __FUNCTION__);
-    } else {
+    if (nFormats < 0 || count < 0 || nFormats > count || (nFormats > 0 && !formats)) {
+        GFXSTREAM_ERROR("%s: invalid compressed texture format query (count=%d, nFormats=%d, "
+                        "formats=%p)",
+                        __func__, count, nFormats, static_cast<void*>(formats));
+        ctx->setGLerror(GL_INVALID_VALUE);
+    } else if (nFormats > 0) {
         ctx->glGetIntegerv(GL_COMPRESSED_TEXTURE_FORMATS, formats);
     }
 }
@@ -429,10 +452,24 @@ void GLESv2Decoder::s_glDrawElementsOffsetNullAEMU(void *self, GLenum mode, GLsi
 void GLESv2Decoder::s_glMapBufferRangeAEMU(void* self, GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access, void* mapped)
 {
     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
+    if (length < 0) {
+        GFXSTREAM_ERROR("%s: invalid negative length %td", __func__, static_cast<ptrdiff_t>(length));
+        ctx->setGLerror(GL_INVALID_VALUE);
+        return;
+    }
     if ((access & GL_MAP_READ_BIT) ||
         ((access & GL_MAP_WRITE_BIT) &&
          (!(access & GL_MAP_INVALIDATE_RANGE_BIT) &&
           !(access & GL_MAP_INVALIDATE_BUFFER_BIT)))) {
+        if (length == 0) {
+            return;
+        }
+        if (!mapped) {
+            GFXSTREAM_ERROR("%s: null output buffer for length %td", __func__,
+                            static_cast<ptrdiff_t>(length));
+            ctx->setGLerror(GL_INVALID_VALUE);
+            return;
+        }
         void* gpu_ptr = ctx->glMapBufferRange(target, offset, length, access);
 
         // map failed, no need to copy or unmap
@@ -445,17 +482,29 @@ void GLESv2Decoder::s_glMapBufferRangeAEMU(void* self, GLenum target, GLintptr o
         ctx->glUnmapBuffer(target);
     } else {
         // if writing while not wanting to preserve previous contents,
-        // let |mapped| stay as garbage.
+        // let |mapped| stay as zero-initialized.
     }
 }
 
 void GLESv2Decoder::s_glUnmapBufferAEMU(void* self, GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access, void* guest_buffer, GLboolean* out_res)
 {
     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
+    if (!out_res) {
+        GFXSTREAM_ERROR("%s: null out_res pointer", __func__);
+        ctx->setGLerror(GL_INVALID_VALUE);
+        return;
+    }
     *out_res = GL_TRUE;
 
+    if (length < 0) {
+        GFXSTREAM_ERROR("%s: invalid negative length %td", __func__, static_cast<ptrdiff_t>(length));
+        *out_res = GL_FALSE;
+        ctx->setGLerror(GL_INVALID_VALUE);
+        return;
+    }
+
     if (access & GL_MAP_WRITE_BIT) {
-        if (!guest_buffer) {
+        if (!guest_buffer || length == 0) {
             // guest can flush 0 in some cases
             return;
         }
@@ -473,10 +522,23 @@ void GLESv2Decoder::s_glUnmapBufferAEMU(void* self, GLenum target, GLintptr offs
 void GLESv2Decoder::s_glMapBufferRangeDMA(void* self, GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access, uint64_t paddr)
 {
     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
+    if (length < 0) {
+        GFXSTREAM_ERROR("%s: invalid negative length %td", __func__, static_cast<ptrdiff_t>(length));
+        ctx->setGLerror(GL_INVALID_VALUE);
+        return;
+    }
     // Check if this is a read or write request and not an invalidate one.
     if ((access & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT)) &&
         !(access & (GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT))) {
+        if (length == 0) {
+            return;
+        }
         void* guest_buffer = gfxstream::host::g_gfxstream_dma_get_host_addr(paddr);
+        if (!guest_buffer) {
+            GFXSTREAM_ERROR("%s: invalid DMA paddr 0x%" PRIx64, __func__, paddr);
+            ctx->setGLerror(GL_INVALID_VALUE);
+            return;
+        }
         void* gpu_ptr = ctx->glMapBufferRange(target, offset, length, access);
 
         // map failed, no need to copy or unmap
@@ -487,23 +549,38 @@ void GLESv2Decoder::s_glMapBufferRangeDMA(void* self, GLenum target, GLintptr of
 
         memcpy(guest_buffer, gpu_ptr, length);
         ctx->glUnmapBuffer(target);
-    } else {
-        // if writing while not wanting to preserve previous contents,
-        // let |mapped| stay as garbage.
     }
 }
 
 void GLESv2Decoder::s_glUnmapBufferDMA(void* self, GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access, uint64_t paddr, GLboolean* out_res)
 {
     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
+    if (!out_res) {
+        GFXSTREAM_ERROR("%s: null out_res pointer", __func__);
+        ctx->setGLerror(GL_INVALID_VALUE);
+        return;
+    }
     *out_res = GL_TRUE;
 
+    if (length < 0) {
+        GFXSTREAM_ERROR("%s: invalid negative length %td", __func__, static_cast<ptrdiff_t>(length));
+        *out_res = GL_FALSE;
+        ctx->setGLerror(GL_INVALID_VALUE);
+        return;
+    }
+
     if (access & GL_MAP_WRITE_BIT) {
-        if (!paddr) {
+        if (!paddr || length == 0) {
             // guest can flush 0 in some cases
             return;
         }
         void* guest_buffer = gfxstream::host::g_gfxstream_dma_get_host_addr(paddr);
+        if (!guest_buffer) {
+            GFXSTREAM_ERROR("%s: invalid DMA paddr 0x%" PRIx64, __func__, paddr);
+            *out_res = GL_FALSE;
+            ctx->setGLerror(GL_INVALID_VALUE);
+            return;
+        }
         void* gpu_ptr = ctx->glMapBufferRange(target, offset, length, access);
         if (!gpu_ptr) {
             fprintf(stderr, "%s: could not get host gpu pointer!\n", __FUNCTION__);
@@ -553,7 +630,12 @@ void GLESv2Decoder::s_glUnmapBufferDirect(void* self, GLenum target, GLintptr of
 
 void GLESv2Decoder::s_glFlushMappedBufferRangeAEMU(void* self, GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access, void* guest_buffer) {
     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
-    if (!guest_buffer) {
+    if (length < 0) {
+        GFXSTREAM_ERROR("%s: invalid negative length %td", __func__, static_cast<ptrdiff_t>(length));
+        ctx->setGLerror(GL_INVALID_VALUE);
+        return;
+    }
+    if (!guest_buffer || length == 0) {
         // guest can end up flushing 0 bytes in a lot of cases
         return;
     }
@@ -602,41 +684,68 @@ void GLESv2Decoder::s_glTexSubImage2DOffsetAEMU(void* self, GLenum target, GLint
 	ctx->glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, SafePointerFromUInt(offset));
 }
 
-static const char* const kNameDelimiter = ";";
+static const char kNameDelimiter = ';';
 
-static std::vector<std::string> sUnpackVarNames(GLsizei count, const char* packedNames) {
-    std::vector<std::string> unpacked;
-    GLsizei current = 0;
-
-    while (current < count) {
-        const char* delimPos = strstr(packedNames, kNameDelimiter);
-        size_t nameLen = delimPos - packedNames;
-        std::string next;
-        next.resize(nameLen);
-        memcpy(&next[0], packedNames, nameLen);
-        unpacked.push_back(next);
-        packedNames = delimPos + 1;
-        current++;
+static bool sUnpackVarNames(GLsizei count, const char* packedNames, size_t packedLen,
+                            std::vector<std::string>* unpacked) {
+    unpacked->clear();
+    if (count < 0) {
+        return false;
+    }
+    if (count == 0) {
+        return true;
+    }
+    if (!packedNames || packedLen == 0) {
+        return false;
+    }
+    // Every name is terminated by a one-byte delimiter, so |packedLen| bounds |count|. Check
+    // this before reserving so a huge guest |count| cannot trigger a huge allocation.
+    if (static_cast<size_t>(count) > packedLen) {
+        return false;
     }
 
-    return unpacked;
+    unpacked->reserve(static_cast<size_t>(count));
+    const char* cur = packedNames;
+    const char* const end = packedNames + packedLen;
+    for (GLsizei i = 0; i < count; ++i) {
+        if (cur >= end) {
+            return false;
+        }
+        const void* delim = memchr(cur, kNameDelimiter, static_cast<size_t>(end - cur));
+        if (!delim) {
+            return false;
+        }
+        const char* delimPos = static_cast<const char*>(delim);
+        unpacked->emplace_back(cur, static_cast<size_t>(delimPos - cur));
+        cur = delimPos + 1;
+    }
+
+    return true;
 }
 
 void GLESv2Decoder::s_glGetUniformIndicesAEMU(void* self, GLuint program, GLsizei uniformCount, const GLchar* packedNames, GLsizei packedLen, GLuint* uniformIndices) {
     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
 
-    std::vector<std::string> unpacked = sUnpackVarNames(uniformCount, packedNames);
-
-    GLchar** unpackedArray = new GLchar*[unpacked.size()];
-    GLsizei i = 0;
-    for (auto& elt : unpacked) {
-        unpackedArray[i] = (GLchar*)&elt[0];
-        i++;
+    std::vector<std::string> unpacked;
+    if (packedLen < 0 || (uniformCount > 0 && !uniformIndices) ||
+        !sUnpackVarNames(uniformCount, packedNames, static_cast<size_t>(packedLen), &unpacked)) {
+        GFXSTREAM_ERROR("%s: invalid parameters (uniformCount=%d, packedLen=%d, "
+                        "packedNames=%p, uniformIndices=%p)",
+                        __func__, uniformCount, packedLen, static_cast<const void*>(packedNames),
+                        static_cast<void*>(uniformIndices));
+        ctx->setGLerror(GL_INVALID_VALUE);
+        return;
     }
 
-    ctx->glGetUniformIndices(program, uniformCount, (const GLchar**)unpackedArray, uniformIndices);
+    std::vector<const GLchar*> unpackedArray;
+    unpackedArray.reserve(unpacked.size());
+    for (const auto& elt : unpacked) {
+        unpackedArray.push_back(elt.c_str());
+    }
 
-    delete [] unpackedArray;
+    ctx->glGetUniformIndices(program, uniformCount,
+                             unpackedArray.empty() ? nullptr : unpackedArray.data(),
+                             uniformIndices);
 }
 
 void GLESv2Decoder::s_glVertexAttribIPointerDataAEMU(void *self, GLuint indx, GLint size, GLenum type, GLsizei stride, void * data, GLuint datalen)
@@ -663,21 +772,25 @@ void GLESv2Decoder::s_glVertexAttribIPointerOffsetAEMU(void *self, GLuint indx, 
 }
 
 void GLESv2Decoder::s_glTransformFeedbackVaryingsAEMU(void* self, GLuint program, GLsizei count, const char* packedVaryings, GLuint packedVaryingsLen, GLenum bufferMode) {
-
     GLESv2Decoder *ctx = (GLESv2Decoder *) self;
 
-    std::vector<std::string> unpacked = sUnpackVarNames(count, packedVaryings);
-
-    char** unpackedArray = new char*[unpacked.size()];
-    GLsizei i = 0;
-    for (auto& elt : unpacked) {
-        unpackedArray[i] = &elt[0];
-        i++;
+    std::vector<std::string> unpacked;
+    if (!sUnpackVarNames(count, packedVaryings, packedVaryingsLen, &unpacked)) {
+        GFXSTREAM_ERROR("%s: invalid packed varyings (count=%d, packedVaryingsLen=%u)",
+                        __func__, count, packedVaryingsLen);
+        ctx->setGLerror(GL_INVALID_VALUE);
+        return;
     }
 
-    ctx->glTransformFeedbackVaryings(program, count, (const char**)unpackedArray, bufferMode);
+    std::vector<const char*> unpackedArray;
+    unpackedArray.reserve(unpacked.size());
+    for (const auto& elt : unpacked) {
+        unpackedArray.push_back(elt.c_str());
+    }
 
-    delete [] unpackedArray;
+    ctx->glTransformFeedbackVaryings(program, count,
+                                     unpackedArray.empty() ? nullptr : unpackedArray.data(),
+                                     bufferMode);
 }
 
 void GLESv2Decoder::s_glTexImage3DOffsetAEMU(void* self, GLenum target, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, GLuint offset) {
@@ -721,7 +834,16 @@ void GLESv2Decoder::s_glReadPixelsOffsetAEMU(void* self, GLint x, GLint y, GLsiz
 
 GLuint GLESv2Decoder::s_glCreateShaderProgramvAEMU(void* self, GLenum type, GLsizei count, const char* packedStrings, GLuint packedLen) {
     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
-    return ctx->glCreateShaderProgramv(type, 1, &packedStrings);
+    if (count < 0 || (packedLen > 0 && !packedStrings)) {
+        GFXSTREAM_ERROR("%s: invalid parameters (count=%d, packedLen=%u)", __func__, count,
+                        packedLen);
+        ctx->setGLerror(GL_INVALID_VALUE);
+        return 0;
+    }
+    size_t safeLen = packedStrings ? strnlen(packedStrings, packedLen) : 0;
+    std::string bounded(packedStrings ? packedStrings : "", safeLen);
+    const char* cstr = bounded.c_str();
+    return ctx->glCreateShaderProgramv(type, 1, &cstr);
     // TODO: Snapshot names
 }
 
@@ -971,10 +1093,20 @@ void GLESv2Decoder::s_glShaderString(void *self, GLuint shader, const GLchar* st
 {
     SNAPSHOT_PROGRAM_NAME(shader);
 
-    ctx->glShaderSource(shader, 1, &string, NULL);
+    if (len < 0 || (len > 0 && !string)) {
+        GFXSTREAM_ERROR("%s: invalid shader string parameters (len=%d)", __func__, len);
+        ctx->setGLerror(GL_INVALID_VALUE);
+        return;
+    }
+
+    size_t safeLen = string ? strnlen(string, static_cast<size_t>(len)) : 0;
+    std::string bounded(string ? string : "", safeLen);
+    const GLchar* cstr = bounded.c_str();
+    GLint boundedLen = static_cast<GLint>(bounded.size());
+    ctx->glShaderSource(shader, 1, &cstr, &boundedLen);
 
     if (ctx->m_snapshot) {
-        ctx->m_snapshot->shaderString(shader, string);
+        ctx->m_snapshot->shaderString(shader, cstr);
     }
 }
 

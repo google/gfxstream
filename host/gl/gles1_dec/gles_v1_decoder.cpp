@@ -88,10 +88,40 @@ GLESv1Decoder::GLESv1Decoder()
 {
     m_contextData = NULL;
     m_glesDso = NULL;
+    onUnsupportedOpcode = s_onUnsupportedOpcode;
+    onInvalidParam = s_onInvalidParam;
+    onOutOfMemory = s_onOutOfMemory;
 }
 
 GLESv1Decoder::~GLESv1Decoder()
 {
+}
+
+void GLESv1Decoder::setGLerror(GLenum err) {
+    if (m_pendingError == GL_NO_ERROR) {
+        m_pendingError = err;
+    }
+}
+
+GLenum GLESv1Decoder::getGLerror() {
+    if (m_pendingError != GL_NO_ERROR) {
+        GLenum err = m_pendingError;
+        m_pendingError = GL_NO_ERROR;
+        return err;
+    }
+    return this->glGetError();
+}
+
+void GLESv1Decoder::s_onUnsupportedOpcode(void *self, const char * /*opcodeName*/) {
+    static_cast<GLESv1Decoder *>(self)->setGLerror(GL_INVALID_OPERATION);
+}
+
+void GLESv1Decoder::s_onInvalidParam(void *self, const char * /*opcodeName*/) {
+    static_cast<GLESv1Decoder *>(self)->setGLerror(GL_INVALID_VALUE);
+}
+
+void GLESv1Decoder::s_onOutOfMemory(void *self, const char * /*opcodeName*/) {
+    static_cast<GLESv1Decoder *>(self)->setGLerror(GL_OUT_OF_MEMORY);
 }
 
 int GLESv1Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
@@ -100,6 +130,10 @@ int GLESv1Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
     sGetProcFunc = getProcFunc;
     sGetProcFuncData = getProcFuncData;
     static_cast<gles1_decoder_extended_context&>(*this) = sContextTemplate()->context;
+
+    onUnsupportedOpcode = s_onUnsupportedOpcode;
+    onInvalidParam = s_onInvalidParam;
+    onOutOfMemory = s_onOutOfMemory;
 
     glGetCompressedTextureFormats = s_glGetCompressedTextureFormats;
     glVertexPointerOffset = s_glVertexPointerOffset;
@@ -144,7 +178,7 @@ int GLESv1Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
 GLenum GLESv1Decoder::s_glGetError(void *self)
 {
     GLESv1Decoder *ctx = (GLESv1Decoder *)self;
-    return ctx->glGetError();
+    return ctx->getGLerror();
 }
 
 int GLESv1Decoder::s_glFinishRoundTrip(void *self)
@@ -398,7 +432,19 @@ void GLESv1Decoder::s_glDrawElementsData(void *self, GLenum mode, GLsizei count,
 void GLESv1Decoder::s_glGetCompressedTextureFormats(void *self, GLint count, GLint *data)
 {
     GLESv1Decoder *ctx = (GLESv1Decoder *) self;
-    ctx->glGetIntegerv(GL_COMPRESSED_TEXTURE_FORMATS, data);
+    GLint nFormats = 0;
+    ctx->glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &nFormats);
+    if (nFormats < 0 || count < 0 || nFormats > count || (nFormats > 0 && !data)) {
+        fprintf(stderr,
+                "%s: GetCompressedTextureFormats: requested count (%d) is insufficient for "
+                "reported format count (%d)\n",
+                __FUNCTION__, count, nFormats);
+        ctx->setGLerror(GL_INVALID_VALUE);
+        return;
+    }
+    if (nFormats > 0) {
+        ctx->glGetIntegerv(GL_COMPRESSED_TEXTURE_FORMATS, data);
+    }
 }
 
 void GLESv1Decoder::s_glGenBuffers(void* self, GLsizei n, GLuint* buffers) {
