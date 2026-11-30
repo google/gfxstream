@@ -2378,7 +2378,7 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
                 if (!screenStreamBuffer) {
                     GFXSTREAM_ERROR(
                         "Could not create QNX Screen stream-buffer to emulate external memory "
-                        "allocation (width: %d, height: %d, GfxstreamFormat: %s)",
+                        "allocation (handle: %d, width: %d, height: %d, GfxstreamFormat: %s)",
                         cbInfoPtr->handle, cbInfoPtr->width, cbInfoPtr->height,
                         ToString(cbInfoPtr->format));
                     return false;
