@@ -26,8 +26,11 @@
 
 // Only the constexpr format traits of Vulkan-Hpp, generated from vk.xml, are used. Keep them in a
 // dedicated namespace, and return defaults for unknown formats instead of asserting.
+#undef VULKAN_HPP_NAMESPACE
 #define VULKAN_HPP_NAMESPACE gfxstream_vkhpp
+#undef VULKAN_HPP_NO_EXCEPTIONS
 #define VULKAN_HPP_NO_EXCEPTIONS
+#undef VULKAN_HPP_ASSERT
 #define VULKAN_HPP_ASSERT(expr) static_cast<void>(0)
 #include <vulkan/vulkan_format_traits.hpp>
 
