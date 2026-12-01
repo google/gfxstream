@@ -11470,112 +11470,68 @@ class VkDecoderGlobalState::Impl {
     VkResult on_vkQueueBindSparse(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                                   Boxed<VkQueue> boxed_queue, uint32_t bindInfoCount,
                                   const VkBindSparseInfo* pBindInfo, VkFence fence) {
-        // If pBindInfo contains VkTimelineSemaphoreSubmitInfo, then it's
-        // possible the host driver isn't equipped to deal with them yet.  To
-        // work around this, send empty vkQueueSubmits before and after the
-        // call to vkQueueBindSparse that contain the right values for
-        // wait/signal semaphores and contains the user's
-        // VkTimelineSemaphoreSubmitInfo structure, following the *submission
-        // order* implied by the indices of pBindInfo.
-
-        // TODO: Detect if we are running on a driver that supports timeline
-        // semaphore signal/wait operations in vkQueueBindSparse
-        const bool needTimelineSubmitInfoWorkaround = true;
-        (void)needTimelineSubmitInfoWorkaround;
-
-        bool hasTimelineSemaphoreSubmitInfo = false;
-
-        for (uint32_t i = 0; i < bindInfoCount; ++i) {
-            const VkTimelineSemaphoreSubmitInfoKHR* tsSi =
-                vk_find_struct<VkTimelineSemaphoreSubmitInfoKHR>(pBindInfo + i);
-            if (tsSi) {
-                hasTimelineSemaphoreSubmitInfo = true;
-            }
-        }
-
+        (void)pool;
         auto queue = unbox_VkQueue(boxed_queue);
         auto vk = dispatch_VkQueue(boxed_queue);
 
-        if (!hasTimelineSemaphoreSubmitInfo) {
-            (void)pool;
-            return vk->vkQueueBindSparse(queue, bindInfoCount, pBindInfo, fence);
-        } else {
-            std::vector<VkPipelineStageFlags> waitDstStageMasks;
-            VkTimelineSemaphoreSubmitInfoKHR currTsSi = {
-                VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, 0, 0, nullptr, 0, nullptr,
-            };
-
-            VkSubmitInfo currSi = {
-                VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                &currTsSi,
-                0,
-                nullptr,
-                nullptr,
-                0,
-                nullptr,  // No commands
-                0,
-                nullptr,
-            };
-
-            VkBindSparseInfo currBi;
-
-            VkResult res;
-
-            for (uint32_t i = 0; i < bindInfoCount; ++i) {
-                const VkTimelineSemaphoreSubmitInfoKHR* tsSi =
-                    vk_find_struct<VkTimelineSemaphoreSubmitInfoKHR>(pBindInfo + i);
-                if (!tsSi) {
-                    res = vk->vkQueueBindSparse(queue, 1, pBindInfo + i, fence);
-                    if (VK_SUCCESS != res) return res;
-                    continue;
-                }
-
-                currTsSi.waitSemaphoreValueCount = tsSi->waitSemaphoreValueCount;
-                currTsSi.pWaitSemaphoreValues = tsSi->pWaitSemaphoreValues;
-                currTsSi.signalSemaphoreValueCount = 0;
-                currTsSi.pSignalSemaphoreValues = nullptr;
-
-                currSi.waitSemaphoreCount = pBindInfo[i].waitSemaphoreCount;
-                currSi.pWaitSemaphores = pBindInfo[i].pWaitSemaphores;
-                waitDstStageMasks.resize(pBindInfo[i].waitSemaphoreCount,
-                                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-                currSi.pWaitDstStageMask = waitDstStageMasks.data();
-
-                currSi.signalSemaphoreCount = 0;
-                currSi.pSignalSemaphores = nullptr;
-
-                res = vk->vkQueueSubmit(queue, 1, &currSi, nullptr);
-                if (VK_SUCCESS != res) return res;
-
-                currBi = pBindInfo[i];
-
-                vk_struct_chain_remove(tsSi, &currBi);
-
-                currBi.waitSemaphoreCount = 0;
-                currBi.pWaitSemaphores = nullptr;
-                currBi.signalSemaphoreCount = 0;
-                currBi.pSignalSemaphores = nullptr;
-
-                res = vk->vkQueueBindSparse(queue, 1, &currBi, nullptr);
-                if (VK_SUCCESS != res) return res;
-
-                currTsSi.waitSemaphoreValueCount = 0;
-                currTsSi.pWaitSemaphoreValues = nullptr;
-                currTsSi.signalSemaphoreValueCount = tsSi->signalSemaphoreValueCount;
-                currTsSi.pSignalSemaphoreValues = tsSi->pSignalSemaphoreValues;
-
-                currSi.waitSemaphoreCount = 0;
-                currSi.pWaitSemaphores = nullptr;
-                currSi.signalSemaphoreCount = pBindInfo[i].signalSemaphoreCount;
-                currSi.pSignalSemaphores = pBindInfo[i].pSignalSemaphores;
-
-                res =
-                    vk->vkQueueSubmit(queue, 1, &currSi, i == bindInfoCount - 1 ? fence : nullptr);
-                if (VK_SUCCESS != res) return res;
+        std::shared_ptr<std::mutex> queueMutex;
+        bool sharedQueue = false;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            auto* queueInfo = gfxstream::base::find(mQueueInfo, queue);
+            if (!queueInfo || !queueInfo->queueMutex) {
+                GFXSTREAM_ERROR("vkQueueBindSparse cannot find queue info for %p", queue);
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
-
-            return VK_SUCCESS;
+            queueMutex = queueInfo->queueMutex;
+            sharedQueue = queueInfo->usingSharedPhysicalQueue;
         }
+
+        VkResult res = VK_SUCCESS;
+        {
+            std::lock_guard<std::mutex> queueLock(*queueMutex);
+            res = vk->vkQueueBindSparse(queue, bindInfoCount, pBindInfo, fence);
+        }
+
+        if (res == VK_SUCCESS && (sharedQueue || getFeatures().VulkanVirtualQueue.enabled()) &&
+            pBindInfo) {
+            std::vector<std::pair<VkSemaphore, uint64_t>> signaledSemaphores;
+            {
+                std::lock_guard<std::mutex> lock(mMutex);
+                for (uint32_t i = 0; i < bindInfoCount; ++i) {
+                    if (!pBindInfo[i].pSignalSemaphores) {
+                        continue;
+                    }
+                    const auto* tsSi = vk_find_struct<VkTimelineSemaphoreSubmitInfo>(pBindInfo + i);
+                    for (uint32_t j = 0; j < pBindInfo[i].signalSemaphoreCount; ++j) {
+                        VkSemaphore sem = pBindInfo[i].pSignalSemaphores[j];
+                        auto* semInfo = gfxstream::base::find(mSemaphoreInfo, sem);
+                        if (!semInfo) {
+                            continue;
+                        }
+                        if (semInfo->isTimelineSemaphore) {
+                            if (tsSi && tsSi->pSignalSemaphoreValues &&
+                                j < tsSi->signalSemaphoreValueCount) {
+                                signaledSemaphores.emplace_back(sem,
+                                                                tsSi->pSignalSemaphoreValues[j]);
+                            }
+                        } else {
+                            // Binary semaphores use signal value 1 to match dispatchVkQueueSubmit /
+                            // safeToSubmit tracking on shared virtual queues.
+                            signaledSemaphores.emplace_back(sem, 1);
+                        }
+                    }
+                }
+            }
+            for (const auto& [sem, val] : signaledSemaphores) {
+                VkResult notifyRes = onSemaphoreSignalledOnSharedQueue(vk, sem, val);
+                if (notifyRes != VK_SUCCESS) {
+                    return notifyRes;
+                }
+            }
+        }
+
+        return res;
     }
 
     VkResult on_vkQueuePresentKHR(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
