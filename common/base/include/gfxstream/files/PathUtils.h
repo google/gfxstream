@@ -15,6 +15,7 @@
 #pragma once
 
 #include <stddef.h>                   // for size_t
+#include <filesystem>
 #include <optional>
 #include <string>                     // for string, basic_string
 #include <string_view>
@@ -297,6 +298,17 @@ public:
 #else
     static std::string asUnicodePath(const char* path) { return path; }
 #endif
+
+    // Convert between UTF-8 std::string paths (the gfxstream::base convention)
+    // and std::filesystem::path without relying on Windows CP_ACP narrow
+    // conversions.
+    static std::filesystem::path toFilesystemPath(const std::string& utf8Path);
+    static std::string fromFilesystemPath(const std::filesystem::path& path);
+
+    // Resolve a UTF-8 path to an absolute UTF-8 path using non-throwing
+    // filesystem calls. On Windows, lexically collapses `..` against CWD so
+    // deep working directories + relative paths do not trip MAX_PATH (260).
+    static std::string makeAbsolute(const std::string& utf8Path);
 };
 
 // Useful shortcuts to avoid too much typing.
