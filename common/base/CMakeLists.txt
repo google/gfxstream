@@ -171,6 +171,7 @@ if (ENABLE_VKCEREAL_TESTS)
                    FileMatcher_unittest.cpp
                    LruCache_unittest.cpp
                    ManagedDescriptor_unittest.cpp
+                   PathUtils_unittest.cpp
                    SharedMemory_unittest.cpp
                    StringFormat_unittest.cpp
                    TypeTraits_unittest.cpp

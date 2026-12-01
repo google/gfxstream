@@ -15,8 +15,10 @@
 #include "gfxstream/files/PathUtils.h"
 
 #include <string.h>                      // for size_t, strncmp
+#include <filesystem>
 #include <iterator>                      // for reverse_iterator, operator!=
 #include <numeric>                       // for accumulate
+#include <system_error>
 #include <type_traits>                   // for enable_if<>::type
 
 #ifndef _WIN32
@@ -94,6 +96,13 @@ bool PathUtils::isAbsolute(const char* path, HostType hostType) {
     }
     if (hostType != HOST_WIN32) {
         return true;
+    }
+    // On Win32, drive-less root-relative paths (e.g. "\foo", "/foo") have
+    // prefixSize == 1 and require a drive letter to be absolute. Only
+    // "<drive>:\" (prefixSize == 3 with ':'), "\\.\" / "\\?\" (prefixSize == 4),
+    // and UNC "\\server\" (prefixSize >= 4) are absolute.
+    if (prefixSize < 3 || (prefixSize == 3 && path[1] != ':')) {
+        return false;
     }
     return isDirSeparator(path[prefixSize - 1], HOST_WIN32);
 }
@@ -349,21 +358,84 @@ std::string PathUtils::relativeTo(const std::string& base,
 }
 
 bool PathUtils::move(const std::string& from, const std::string& to) {
-    // std::rename returns 0 on success.
-    if (std::rename(from.data(), to.data())) {
-#ifdef _SUPPORT_FILESYSTEM
-        // Rename can fail if files are on different disks
-        if (std::filesystem::copy_file(from.data(), to.data())) {
-            std::filesystem::remove(from.data());
-            return true;
-        } else {
-            return false;
-        }
-#else   // _SUPPORT_FILESYSTEM
-        return false;
-#endif  // _SUPPORT_FILESYSTEM
+    const std::filesystem::path fromPath = toFilesystemPath(from);
+    const std::filesystem::path toPath = toFilesystemPath(to);
+    std::error_code ec;
+    std::filesystem::rename(fromPath, toPath, ec);
+    if (!ec) {
+        return true;
     }
-    return true;
+    // Rename can fail across filesystems/volumes; fall back to copy + remove
+    // when the source exists.
+    std::error_code existsEc;
+    if (!std::filesystem::exists(fromPath, existsEc) || existsEc) {
+        return false;
+    }
+    ec.clear();
+    if (std::filesystem::copy_file(
+            fromPath, toPath, std::filesystem::copy_options::overwrite_existing, ec) &&
+        !ec) {
+        std::filesystem::remove(fromPath, ec);
+        return !ec;
+    }
+    return false;
+}
+
+// static
+std::filesystem::path PathUtils::toFilesystemPath(const std::string& utf8Path) {
+#ifdef _WIN32
+    return std::filesystem::path(Win32UnicodeString(utf8Path).c_str());
+#else
+    return std::filesystem::path(utf8Path);
+#endif
+}
+
+// static
+std::string PathUtils::fromFilesystemPath(const std::filesystem::path& path) {
+#ifdef _WIN32
+    return Win32UnicodeString::convertToUtf8(path.wstring().c_str());
+#else
+    return path.string();
+#endif
+}
+
+// static
+std::string PathUtils::makeAbsolute(const std::string& utf8Path) {
+    if (utf8Path.empty()) {
+        return utf8Path;
+    }
+    std::filesystem::path resolved = toFilesystemPath(utf8Path);
+#ifdef _WIN32
+    if (resolved.is_relative() && !resolved.has_root_path()) {
+        // Collapse `..` lexically against CWD before touching Win32 file APIs
+        // so deep working directories + relative paths do not trip Windows
+        // MAX_PATH (260).
+        std::error_code ec;
+        if (const std::filesystem::path cwd = std::filesystem::current_path(ec); !ec) {
+            resolved = (cwd / resolved).lexically_normal();
+        }
+    }
+    if (resolved.is_relative()) {
+        // Also collapse internal `..` segments in drive-relative (`C:a\..\b`)
+        // and drive-less root-relative (`\a\..\b`) paths before calling Win32
+        // file APIs.
+        resolved = resolved.lexically_normal();
+        std::error_code ec;
+        if (const std::filesystem::path absPath = std::filesystem::absolute(resolved, ec); !ec) {
+            resolved = absPath.lexically_normal();
+        }
+    } else {
+        resolved = resolved.lexically_normal();
+    }
+#else
+    if (resolved.is_relative()) {
+        std::error_code ec;
+        if (const std::filesystem::path absPath = std::filesystem::absolute(resolved, ec); !ec) {
+            resolved = absPath;
+        }
+    }
+#endif
+    return fromFilesystemPath(resolved);
 }
 
 #ifdef _WIN32
