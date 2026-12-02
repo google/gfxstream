@@ -60,6 +60,7 @@
 #include "render_thread_info_vk.h"
 #include "trivial_stream.h"
 #include "vk_android_native_buffer_gfxstream.h"
+#include "vk_android_native_buffer_operations.h"
 #include "vk_common_operations.h"
 #include "vk_decoder.h"
 #include "vk_decoder_snapshot.h"
@@ -74,6 +75,38 @@
 namespace gfxstream {
 namespace host {
 namespace vk {
+
+struct AndroidNativeBufferInfoTestPeer {
+    static std::unique_ptr<AndroidNativeBufferInfo> createForTest(
+        VulkanDispatch* vk, VkDevice device, VkImage image, bool useVulkanNativeImage = false) {
+        std::unique_ptr<AndroidNativeBufferInfo> info(new AndroidNativeBufferInfo());
+        info->mDeviceDispatch = vk;
+        info->mDevice = device;
+        info->mImage = image;
+        info->mUseVulkanNativeImage = useVulkanNativeImage;
+        info->mQsriWaitFencePool =
+            std::make_unique<AndroidNativeBufferInfo::QsriWaitFencePool>(vk, device);
+        info->mQsriTimeline = std::make_unique<VkQsriTimeline>();
+        return info;
+    }
+
+    static std::unique_ptr<VkEmulation> createEmulationForTest(
+        gfxstream::host::GlobalState* globalState) {
+        std::unique_ptr<VkEmulation> emu(new VkEmulation());
+        emu->m_globalState = globalState;
+        emu->mDeviceInfo.externalMemoryMode = ExternalMemory::Mode::NotSupported;
+        return emu;
+    }
+
+    static VkResult getFenceFromPool(AndroidNativeBufferInfo& info, VkFence* outFence) {
+        return info.mQsriWaitFencePool->getFenceFromPool(outFence);
+    }
+
+    static void returnFenceToPool(AndroidNativeBufferInfo& info, VkFence fence) {
+        info.mQsriWaitFencePool->returnFence(fence);
+    }
+};
+
 namespace {
 
 class RecordingGlobalState : public gfxstream::host::GlobalState {
@@ -3139,6 +3172,198 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, UnsubmittedFenceWithPendingWaitNotRe
 
     destroyFence(boxedFence2);
     destroyFence(boxedFence3);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest,
+       AsyncQueueSubmitDeviceLostWakesBlockedWaiterAndShortCircuits) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence unboxedFence = unbox_VkFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
+    ASSERT_EQ(unboxedFence, syncFdFence.fence);
+
+    static std::atomic<int> sSubmitCalls{0};
+    static std::atomic<int> sWaitOrStatusCalls{0};
+    sSubmitCalls.store(0);
+    sWaitOrStatusCalls.store(0);
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(deviceVk, nullptr);
+    deviceVk->vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+        sSubmitCalls.fetch_add(1);
+        return VK_ERROR_DEVICE_LOST;
+    };
+    deviceVk->vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32,
+                                   uint64_t) -> VkResult {
+        sWaitOrStatusCalls.fetch_add(1);
+        return VK_TIMEOUT;
+    };
+    deviceVk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult {
+        sWaitOrStatusCalls.fetch_add(1);
+        return VK_NOT_READY;
+    };
+    deviceVk->vkQueueWaitIdle = [](VkQueue) -> VkResult {
+        sWaitOrStatusCalls.fetch_add(1);
+        return VK_SUCCESS;
+    };
+    deviceVk->vkWaitSemaphores = [](VkDevice, const VkSemaphoreWaitInfo*, uint64_t) -> VkResult {
+        sWaitOrStatusCalls.fetch_add(1);
+        return VK_TIMEOUT;
+    };
+    deviceVk->vkSignalSemaphore = [](VkDevice, const VkSemaphoreSignalInfo*) -> VkResult {
+        sWaitOrStatusCalls.fetch_add(1);
+        return VK_SUCCESS;
+    };
+
+    // Block a waiter inside waitForSyncFdFence on an unsubmitted (kNotWaitable) fence before
+    // the queue submission fails with VK_ERROR_DEVICE_LOST.
+    std::promise<VkResult> waitPromise;
+    std::future<VkResult> waitFuture = waitPromise.get_future();
+    std::thread waiter(
+        [&] { waitPromise.set_value(waitForSyncFdFence(syncFdFence, 5 * kWaitTimeoutNs)); });
+    EXPECT_EQ(std::future_status::timeout, waitFuture.wait_for(std::chrono::milliseconds(50)));
+
+    VkSubmitInfo submitInfo = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue, 1,
+                                       &submitInfo, unboxedFence));
+
+    ASSERT_EQ(std::future_status::ready, waitFuture.wait_for(std::chrono::seconds(5)));
+    waiter.join();
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST, waitFuture.get());
+
+    // Subsequent submissions and wait/status calls must short-circuit without hitting the driver.
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue, 1,
+                                       &submitInfo, unboxedFence));
+    EXPECT_EQ(1, sSubmitCalls.load());
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->on_vkWaitForFences(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 1,
+                                         &unboxedFence, VK_TRUE, 10'000'000ULL));
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->on_vkGetFenceStatus(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                          unboxedFence));
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->on_vkQueueWaitIdle(&mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue));
+    VkSemaphoreWaitInfo semWaitInfo = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->on_vkWaitSemaphores(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                          &semWaitInfo, 10'000'000ULL));
+    VkSemaphoreSignalInfo semSignalInfo = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->on_vkSignalSemaphore(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                           &semSignalInfo));
+    const auto syncFdFence2 = acquireSyncFdFence(boxedFence);
+    ASSERT_EQ(unboxedFence, syncFdFence2.fence);
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST, waitWithDeadline(syncFdFence2, 10'000'000ULL));
+    EXPECT_EQ(0, sWaitOrStatusCalls.load());
+
+    destroyFence(boxedFence);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, StepPollingSyncFdWaitExitsOnDeviceLost) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence exportedFence = unbox_VkFence(boxedFence);
+    markFenceSubmitted(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
+    ASSERT_EQ(exportedFence, syncFdFence.fence);
+
+    std::atomic<bool> enteredDriverWait{false};
+    setFakeWaitHook([&](VkFence) {
+        enteredDriverWait = true;
+        return VK_TIMEOUT;
+    });
+
+    std::promise<VkResult> waitResultPromise;
+    std::future<VkResult> waitResult = waitResultPromise.get_future();
+    std::thread waiter([&] {
+        waitResultPromise.set_value(waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!enteredDriverWait.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(enteredDriverWait.load());
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(deviceVk, nullptr);
+    deviceVk->vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+        return VK_ERROR_DEVICE_LOST;
+    };
+    VkSubmitInfo submitInfo = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue, 1,
+                                       &submitInfo, VK_NULL_HANDLE));
+
+    ASSERT_EQ(std::future_status::ready, waitResult.wait_for(std::chrono::seconds(5)));
+    waiter.join();
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST, waitResult.get());
+
+    destroyFence(boxedFence);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, WaitForSyncFdFenceDriverDeviceLostMarksDevice) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/true);
+    const VkFence exportedFence = unbox_VkFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
+    ASSERT_EQ(exportedFence, syncFdFence.fence);
+
+    setFakeWaitHook([](VkFence) { return VK_ERROR_DEVICE_LOST; });
+
+    static std::atomic<int> sStatusCalls{0};
+    sStatusCalls.store(0);
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(deviceVk, nullptr);
+    deviceVk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult {
+        sStatusCalls.fetch_add(1);
+        return VK_NOT_READY;
+    };
+
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST, waitWithDeadline(syncFdFence, kWaitTimeoutNs));
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->on_vkGetFenceStatus(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                          exportedFence));
+    EXPECT_EQ(0, sStatusCalls.load());
+
+    destroyFence(boxedFence);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, WaitForFencesDeviceLostWakesConcurrentWaitSemaphores) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/false, /*signaled=*/false);
+    const VkFence unboxedFence = unbox_VkFence(boxedFence);
+
+    static std::promise<void>* sEnteredSemWait = nullptr;
+    std::promise<void> enteredSemWait;
+    sEnteredSemWait = &enteredSemWait;
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(deviceVk, nullptr);
+    deviceVk->vkWaitSemaphores = [](VkDevice, const VkSemaphoreWaitInfo*, uint64_t) -> VkResult {
+        if (sEnteredSemWait) {
+            sEnteredSemWait->set_value();
+            sEnteredSemWait = nullptr;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return VK_TIMEOUT;
+    };
+    deviceVk->vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32,
+                                   uint64_t) -> VkResult { return VK_ERROR_DEVICE_LOST; };
+
+    VkSemaphoreWaitInfo semWaitInfo = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    auto semWaitFuture = std::async(std::launch::async, [&]() {
+        return mState->on_vkWaitSemaphores(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                           &semWaitInfo, 5 * kWaitTimeoutNs);
+    });
+    ASSERT_EQ(std::future_status::ready,
+              enteredSemWait.get_future().wait_for(std::chrono::seconds(5)));
+
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->on_vkWaitForFences(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 1,
+                                         &unboxedFence, VK_TRUE, 10'000'000ULL));
+
+    ASSERT_EQ(std::future_status::ready, semWaitFuture.wait_for(std::chrono::seconds(5)));
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST, semWaitFuture.get());
+
+    destroyFence(boxedFence);
 }
 
 std::vector<uint8_t> makeBindImageMemoryPacket(bool withSeqno, uint64_t boxedDevice,
@@ -6972,6 +7197,152 @@ TEST_F(VkDecoderGlobalStateExportFenceRecycleTest,
     destroyFence(rig.boxedDevice, boxedOrigFence);
 }
 
+TEST_F(VkDecoderGlobalStateExportFenceRecycleTest,
+       ResetFencesAndExternalFencePoolPropagateDeviceLost) {
+    // Case 1: vkResetFences on regular fences propagates VK_ERROR_DEVICE_LOST and marks device.
+    {
+        DeviceRig rig = createMockedDevice(/*contextId=*/91u);
+        mExtraDevices.push_back(rig);
+        Boxed<VkFence> boxedFence = createFence(rig.boxedDevice, /*exportSyncFd=*/false);
+        VkFence unboxedFence = unbox_VkFence(boxedFence);
+
+        static std::atomic<int> sStatusCalls{0};
+        sStatusCalls.store(0);
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(rig.boxedDevice));
+        ASSERT_NE(deviceVk, nullptr);
+        deviceVk->vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        deviceVk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult {
+            sStatusCalls.fetch_add(1);
+            return VK_NOT_READY;
+        };
+
+        EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+                  mState->on_vkResetFences(&mPool, kInvalidSnapshotApiCallHandle, rig.boxedDevice, 1,
+                                           &unboxedFence));
+        EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+                  mState->on_vkGetFenceStatus(&mPool, kInvalidSnapshotApiCallHandle,
+                                              rig.boxedDevice, unboxedFence));
+        EXPECT_EQ(0, sStatusCalls.load());
+        destroyFence(rig.boxedDevice, boxedFence);
+    }
+
+    // Case 2: ExternalFencePool::pop observing VK_ERROR_DEVICE_LOST during on_vkCreateFence
+    // propagates the error instead of aborting via VK_CHECK and retains the pooled fence.
+    {
+        DeviceRig rig = createMockedDevice(/*contextId=*/92u);
+        mExtraDevices.push_back(rig);
+        Boxed<VkFence> boxedPooled =
+            createFence(rig.boxedDevice, /*exportSyncFd=*/true, /*signaled=*/true);
+        const VkFence pooledFence = unbox_VkFence(boxedPooled);
+        destroyFence(rig.boxedDevice, boxedPooled);
+
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(rig.boxedDevice));
+        ASSERT_NE(deviceVk, nullptr);
+        deviceVk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult {
+            return VK_ERROR_DEVICE_LOST;
+        };
+
+        VkExportFenceCreateInfo exportCi = {
+            .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+        };
+        VkFenceCreateInfo createInfo = {
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .pNext = &exportCi,
+            .flags = 0,
+        };
+        VkFence outFence = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+                  mState->on_vkCreateFence(&mPool, kInvalidSnapshotApiCallHandle, rig.boxedDevice,
+                                           &createInfo, nullptr, &outFence));
+        EXPECT_EQ(VK_NULL_HANDLE, outFence);
+
+        // Destroying the device still destroys the retained pooled fence.
+        mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, rig.boxedDevice, nullptr);
+        mExtraDevices.back().boxedDevice = VK_NULL_HANDLE;
+        EXPECT_THAT(destroyedFences(), ::testing::Contains(pooledFence));
+    }
+
+    // Case 3: vkCreateFence failing during external fence reset propagates VK_ERROR_DEVICE_LOST
+    // and marks the device lost so subsequent resets short-circuit.
+    {
+        DeviceRig rig = createMockedDevice(/*contextId=*/93u);
+        mExtraDevices.push_back(rig);
+        Boxed<VkFence> boxedExtFence = createFence(rig.boxedDevice, /*exportSyncFd=*/true);
+        VkFence extFence = unbox_VkFence(boxedExtFence);
+
+        static std::atomic<int> sCreateFenceCalls{0};
+        sCreateFenceCalls.store(0);
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(rig.boxedDevice));
+        ASSERT_NE(deviceVk, nullptr);
+        deviceVk->vkCreateFence = [](VkDevice, const VkFenceCreateInfo*,
+                                     const VkAllocationCallbacks*, VkFence*) -> VkResult {
+            sCreateFenceCalls.fetch_add(1);
+            return VK_ERROR_DEVICE_LOST;
+        };
+
+        EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+                  mState->on_vkResetFences(&mPool, kInvalidSnapshotApiCallHandle, rig.boxedDevice, 1,
+                                           &extFence));
+        EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+                  mState->on_vkResetFences(&mPool, kInvalidSnapshotApiCallHandle, rig.boxedDevice, 1,
+                                           &extFence));
+        EXPECT_EQ(1, sCreateFenceCalls.load());
+        destroyFence(rig.boxedDevice, boxedExtFence);
+    }
+}
+
+TEST_F(VkDecoderGlobalStateExportFenceRecycleTest,
+       WaitForExportedSemaphoreSyncPropagatesDeviceLostAndShortCircuits) {
+    DeviceRig rig = createMockedDevice(/*contextId=*/95u);
+    mBoxedDevice = rig.boxedDevice;
+
+    Boxed<VkFence> boxedFence1 = createFence(rig.boxedDevice, /*exportSyncFd=*/true);
+    Boxed<VkFence> boxedFence2 = createFence(rig.boxedDevice, /*exportSyncFd=*/true);
+    Boxed<VkSemaphore> boxedSem1 = createSemaphore(rig.boxedDevice);
+    Boxed<VkSemaphore> boxedSem2 = createSemaphore(rig.boxedDevice);
+
+    submitSignalSemaphore(rig.boxedQueue, unbox_VkSemaphore(boxedSem1), unbox_VkFence(boxedFence1));
+    submitSignalSemaphore(rig.boxedQueue, unbox_VkSemaphore(boxedSem2), unbox_VkFence(boxedFence2));
+
+    constexpr uint64_t kSyncId1 = 101ULL;
+    constexpr uint64_t kSyncId2 = 102ULL;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetSemaphoreGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          rig.boxedDevice,
+                                                          unbox_VkSemaphore(boxedSem1), kSyncId1));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetSemaphoreGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          rig.boxedDevice,
+                                                          unbox_VkSemaphore(boxedSem2), kSyncId2));
+
+    std::atomic<int> waitCalls{0};
+    {
+        std::lock_guard<std::mutex> lock(sFakeMutex);
+        sWaitHook = [&](VkDevice, VkFence) {
+            waitCalls.fetch_add(1);
+            return VK_ERROR_DEVICE_LOST;
+        };
+    }
+
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->waitForExportedSemaphoreSync(Boxed<VkDevice>(rig.boxedDevice), kSyncId1,
+                                                   10'000'000ULL));
+    EXPECT_EQ(1, waitCalls.load());
+
+    // Second exported semaphore wait on the same lost device must short-circuit without calling
+    // vkWaitForFences again.
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->waitForExportedSemaphoreSync(Boxed<VkDevice>(rig.boxedDevice), kSyncId2,
+                                                   10'000'000ULL));
+    EXPECT_EQ(1, waitCalls.load());
+
+    destroySemaphore(rig.boxedDevice, boxedSem1);
+    destroySemaphore(rig.boxedDevice, boxedSem2);
+    destroyFence(rig.boxedDevice, boxedFence1);
+    destroyFence(rig.boxedDevice, boxedFence2);
+}
+
 TEST(VkDecoderAsyncResetsTest, DecodesReplyLessResetOpcodes) {
     ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
         << "Failed to configure graphics test environment";
@@ -8046,6 +8417,381 @@ TEST(VkCommonOperationsExternalMemoryTest, DupExternalMemoryHandlesAhbAndPosixFd
     EXPECT_FALSE(dupExternalMemory(std::nullopt).has_value());
 }
 #endif
+
+class FakeAnbGlobalState : public gfxstream::host::GlobalState {
+   public:
+    IColorBufferRef findColorBuffer(uint32_t) override { return nullptr; }
+    void openColorBufferByWindow(uint32_t) override {}
+    bool closeColorBufferByWindow(uint32_t) override { return false; }
+    uint32_t genHandleLocked() override { return ++mNextHandle; }
+
+    bool registerProcessCleanupCallback(void*, uint64_t, std::function<void()>) override {
+        return true;
+    }
+    bool unregisterProcessCleanupCallback(void*) override { return true; }
+    std::shared_ptr<const ProcessResources> getProcessResources(uint64_t) override {
+        return nullptr;
+    }
+
+    gfxstream::base::Lock& getGlobalLock() override { return mGlobalLock; }
+    void lockGlobalState() override ACQUIRE(getGlobalLock()) {
+        ++lockCount;
+        mGlobalLock.lock();
+    }
+    void unlockGlobalState() override RELEASE(getGlobalLock()) {
+        ++unlockCount;
+        mGlobalLock.unlock();
+    }
+
+    int getColorBufferScreenshot(IColorBuffer*, int, int, int, GfxstreamFormat, void*, const Rect&,
+                                 const std::optional<std::array<float, 16>>&) override {
+        return -1;
+    }
+
+    float getDpr() const override { return 1.0f; }
+    int windowWidth() const override { return 0; }
+    int windowHeight() const override { return 0; }
+    float getPx() const override { return 0.0f; }
+    float getPy() const override { return 0.0f; }
+    int getZrot() const override { return 0; }
+
+    bool bindContext(uint32_t, uint32_t, uint32_t) override { return false; }
+
+    void invalidateColorBuffer(uint32_t) override {}
+    void flushColorBuffer(uint32_t) override {}
+    void flushColorBufferFromBytes(uint32_t, const void*, size_t) override {}
+
+    CancelableFuture scheduleAsyncWork(std::function<void()> work, std::string_view) override {
+        auto promise = std::make_shared<AutoCancelingPromise>();
+        CancelableFuture future = promise->GetFuture();
+        pendingTasks.push_back({std::move(work), std::move(promise)});
+        return future;
+    }
+
+    void runPendingAsyncWork() {
+        auto tasks = std::move(pendingTasks);
+        pendingTasks.clear();
+        for (auto& task : tasks) {
+            if (task.work) {
+                task.work();
+            }
+            task.promise->MarkComplete();
+        }
+    }
+
+    struct PendingAsyncTask {
+        std::function<void()> work;
+        std::shared_ptr<AutoCancelingPromise> promise;
+    };
+
+    int lockCount = 0;
+    int unlockCount = 0;
+    std::vector<PendingAsyncTask> pendingTasks;
+
+   private:
+    gfxstream::base::Lock mGlobalLock;
+    uint32_t mNextHandle = 0;
+};
+
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
+       AnbAcquireAndQsriPropagateDeviceLostAndSignalTimeline) {
+    // Part 1: QsriWaitFencePool::getFenceFromPool propagates VK_ERROR_DEVICE_LOST on both
+    // vkCreateFence and vkResetFences and retains the fence for destructor cleanup.
+    {
+        static std::atomic<VkResult> sCreateFenceResult{VK_ERROR_DEVICE_LOST};
+        static std::atomic<VkResult> sResetFencesResult{VK_ERROR_DEVICE_LOST};
+        static std::atomic<int> sDestroyedFences{0};
+        sCreateFenceResult.store(VK_ERROR_DEVICE_LOST);
+        sResetFencesResult.store(VK_ERROR_DEVICE_LOST);
+        sDestroyedFences.store(0);
+
+        VulkanDispatch vk = {};
+        vk.vkCreateFence = [](VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*,
+                              VkFence* outFence) -> VkResult {
+            VkResult res = sCreateFenceResult.load();
+            if (res == VK_SUCCESS) {
+                *outFence = reinterpret_cast<VkFence>(0xc002'6010ULL);
+            }
+            return res;
+        };
+        vk.vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult {
+            return sResetFencesResult.load();
+        };
+        vk.vkDestroyFence = [](VkDevice, VkFence, const VkAllocationCallbacks*) {
+            sDestroyedFences.fetch_add(1);
+        };
+        vk.vkDestroyImage = [](VkDevice, VkImage, const VkAllocationCallbacks*) {};
+
+        VkDevice dev = reinterpret_cast<VkDevice>(0xc002'6000ULL);
+        VkImage img = reinterpret_cast<VkImage>(0xc002'6001ULL);
+        {
+            auto anbInfo = AndroidNativeBufferInfoTestPeer::createForTest(&vk, dev, img);
+            VkFence fence = reinterpret_cast<VkFence>(0xdead'beefULL);
+            EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+                      AndroidNativeBufferInfoTestPeer::getFenceFromPool(*anbInfo, &fence));
+            EXPECT_EQ(VK_NULL_HANDLE, fence);
+
+            sCreateFenceResult.store(VK_SUCCESS);
+            EXPECT_EQ(VK_SUCCESS,
+                      AndroidNativeBufferInfoTestPeer::getFenceFromPool(*anbInfo, &fence));
+            ASSERT_EQ(reinterpret_cast<VkFence>(0xc002'6010ULL), fence);
+            AndroidNativeBufferInfoTestPeer::returnFenceToPool(*anbInfo, fence);
+
+            // Second pop hits vkResetFences == VK_ERROR_DEVICE_LOST; fence must remain tracked
+            // in the pool and be destroyed by ~QsriWaitFencePool().
+            fence = reinterpret_cast<VkFence>(0xdead'beefULL);
+            EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+                      AndroidNativeBufferInfoTestPeer::getFenceFromPool(*anbInfo, &fence));
+            EXPECT_EQ(VK_NULL_HANDLE, fence);
+        }
+        EXPECT_EQ(1, sDestroyedFences.load());
+    }
+
+    // Part 2: on_vkAcquireImageANDROID propagates VK_ERROR_DEVICE_LOST, marks the device lost,
+    // short-circuits subsequent acquire calls, and on_vkQueueSignalReleaseImageANDROID
+    // short-circuits while signaling registered QSRI timeline callbacks.
+    {
+        const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+        createInstanceAndDevice();
+
+        constexpr uint32_t kCbHandle = 4501;
+        ASSERT_TRUE(mVkEmu->createVkColorBuffer(64, 64, GfxstreamFormat::R8G8B8A8_UNORM, kCbHandle,
+                                                /*vulkanOnly=*/false,
+                                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                                /*mipLevels=*/1));
+        struct CbCleanup {
+            VkEmulation* emu;
+            uint32_t handle;
+            ~CbCleanup() { emu->teardownVkColorBuffer(handle); }
+        } cbCleanup{mVkEmu.get(), kCbHandle};
+
+        uint32_t anbCbHandle = kCbHandle;
+        VkNativeBufferANDROID nativeBufferInfo = {
+            .sType = VK_STRUCTURE_TYPE_NATIVE_BUFFER_ANDROID,
+            .pNext = nullptr,
+            .handle = &anbCbHandle,
+            .stride = 64,
+            .format = 1,  // HAL_PIXEL_FORMAT_RGBA_8888
+            .usage = 0,
+        };
+        VkImageCreateInfo anbCi = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &nativeBufferInfo,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {64, 64, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        VkImage rawBoxedAnbImage = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedDevice, &anbCi, nullptr,
+                                                       &rawBoxedAnbImage));
+        VkImage unboxedAnbImage = unbox_VkImage(Boxed<VkImage>(rawBoxedAnbImage));
+
+        VkFenceCreateInfo fenceCi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence rawBoxedFence = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateFence(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedDevice, &fenceCi, nullptr,
+                                                       &rawBoxedFence));
+        VkFence unboxedFence = unbox_VkFence(Boxed<VkFence>(rawBoxedFence));
+
+        bool qsriCallbackFired = false;
+        ASSERT_TRUE(mState->registerQsriCallback(Boxed<VkImage>(rawBoxedAnbImage),
+                                                 [&]() { qsriCallbackFired = true; })
+                        .CallbackScheduledOrFired());
+
+        static std::atomic<int> sSubmitCalls{0};
+        sSubmitCalls.store(0);
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        ASSERT_NE(deviceVk, nullptr);
+        PFN_vkQueueSubmit realSubmit = deviceVk->vkQueueSubmit;
+        deviceVk->vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+            sSubmitCalls.fetch_add(1);
+            return VK_ERROR_DEVICE_LOST;
+        };
+
+        EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+                  mState->on_vkAcquireImageANDROID(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedDevice, unboxedAnbImage,
+                                                   /*nativeFenceFd=*/-1, VK_NULL_HANDLE,
+                                                   unboxedFence));
+        EXPECT_EQ(1, sSubmitCalls.load());
+
+        // Second acquire short-circuits without hitting vkQueueSubmit again.
+        EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+                  mState->on_vkAcquireImageANDROID(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedDevice, unboxedAnbImage,
+                                                   /*nativeFenceFd=*/-1, VK_NULL_HANDLE,
+                                                   unboxedFence));
+        EXPECT_EQ(1, sSubmitCalls.load());
+
+        // QSRI on the lost device short-circuits and signals mQsriTimeline so callbacks fire.
+        int fenceFd = 0;
+        EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+                  mState->on_vkQueueSignalReleaseImageANDROID(
+                      &mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue, 0, nullptr,
+                      unboxedAnbImage, &fenceFd));
+        EXPECT_TRUE(qsriCallbackFired);
+
+        deviceVk->vkQueueSubmit = realSubmit;
+        mState->on_vkDestroyFence(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, unboxedFence,
+                                  nullptr);
+        delete_VkFence(Boxed<VkFence>(rawBoxedFence));
+        mState->on_vkDestroyImage(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                  unboxedAnbImage, nullptr);
+        delete_VkImage(Boxed<VkImage>(rawBoxedAnbImage));
+        mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+        mBoxedDevice = VK_NULL_HANDLE;
+        mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance, nullptr);
+        mBoxedInstance = VK_NULL_HANDLE;
+        EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+    }
+}
+
+TEST(VkAndroidNativeBufferDeviceLostTest, AnbQsriRuntimeDeviceLostPathsRecoverAndSignalTimeline) {
+    struct QsriScenario {
+        bool useVulkanNativeImage;
+        VkResult qsriCreateFenceResult;
+        VkResult submitResult;
+        VkResult waitResult;
+        VkResult expectedQsriResult;
+        int expectedDestroyedQsriFences;
+        bool expectAsyncTask;
+    };
+
+    const QsriScenario scenarios[] = {
+        // 1. getFenceFromPool() returns VK_ERROR_DEVICE_LOST.
+        {false, VK_ERROR_DEVICE_LOST, VK_SUCCESS, VK_SUCCESS, VK_ERROR_DEVICE_LOST, 0, false},
+        // 2. vkQueueSubmit() returns VK_ERROR_DEVICE_LOST; qsriFence is returned to pool.
+        {false, VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_SUCCESS, VK_ERROR_DEVICE_LOST, 1, false},
+        // 3. mUseVulkanNativeImage async wait returns VK_ERROR_DEVICE_LOST; onDeviceLost runs.
+        {true, VK_SUCCESS, VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_SUCCESS, 1, true},
+        // 4. Non-native synchronous wait returns VK_ERROR_DEVICE_LOST; skips staging readback.
+        {false, VK_SUCCESS, VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_ERROR_DEVICE_LOST, 1, false},
+    };
+
+    static const VkFence kQueueFence = reinterpret_cast<VkFence>(0xc002'7010ULL);
+    static const VkFence kQsriFence = reinterpret_cast<VkFence>(0xc002'7020ULL);
+
+    for (size_t i = 0; i < std::size(scenarios); ++i) {
+        const auto& sc = scenarios[i];
+        SCOPED_TRACE(i);
+
+        static std::atomic<int> sCreateFenceCalls{0};
+        static std::atomic<VkResult> sQsriCreateFenceResult{VK_SUCCESS};
+        static std::atomic<VkResult> sSubmitResult{VK_SUCCESS};
+        static std::atomic<VkResult> sWaitResult{VK_SUCCESS};
+        static std::atomic<int> sDestroyedQsriFences{0};
+        static std::atomic<int> sInvalidateCalls{0};
+        sCreateFenceCalls.store(0);
+        sQsriCreateFenceResult.store(sc.qsriCreateFenceResult);
+        sSubmitResult.store(sc.submitResult);
+        sWaitResult.store(sc.waitResult);
+        sDestroyedQsriFences.store(0);
+        sInvalidateCalls.store(0);
+
+        VulkanDispatch vk = {};
+        vk.vkCreateCommandPool = [](VkDevice, const VkCommandPoolCreateInfo*,
+                                    const VkAllocationCallbacks*,
+                                    VkCommandPool* outPool) -> VkResult {
+            *outPool = reinterpret_cast<VkCommandPool>(0xc002'7001ULL);
+            return VK_SUCCESS;
+        };
+        vk.vkAllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo*,
+                                         VkCommandBuffer* outCb) -> VkResult {
+            *outCb = reinterpret_cast<VkCommandBuffer>(0xc002'7002ULL);
+            return VK_SUCCESS;
+        };
+        vk.vkCreateFence = [](VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*,
+                              VkFence* outFence) -> VkResult {
+            const int callIdx = sCreateFenceCalls.fetch_add(1);
+            if (callIdx == 0) {
+                // QueueState::setup() fence.
+                *outFence = kQueueFence;
+                return VK_SUCCESS;
+            }
+            const VkResult res = sQsriCreateFenceResult.load();
+            if (res == VK_SUCCESS) {
+                *outFence = kQsriFence;
+            }
+            return res;
+        };
+        vk.vkBeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo*) -> VkResult {
+            return VK_SUCCESS;
+        };
+        vk.vkCmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags,
+                                     VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
+                                     const VkBufferMemoryBarrier*, uint32_t,
+                                     const VkImageMemoryBarrier*) {};
+        vk.vkCmdCopyImageToBuffer = [](VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t,
+                                       const VkBufferImageCopy*) {};
+        vk.vkEndCommandBuffer = [](VkCommandBuffer) -> VkResult { return VK_SUCCESS; };
+        vk.vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+            return sSubmitResult.load();
+        };
+        vk.vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32,
+                                uint64_t) -> VkResult { return sWaitResult.load(); };
+        vk.vkInvalidateMappedMemoryRanges = [](VkDevice, uint32_t,
+                                               const VkMappedMemoryRange*) -> VkResult {
+            sInvalidateCalls.fetch_add(1);
+            return VK_SUCCESS;
+        };
+        vk.vkQueueWaitIdle = [](VkQueue) -> VkResult { return VK_SUCCESS; };
+        vk.vkFreeCommandBuffers = [](VkDevice, VkCommandPool, uint32_t, const VkCommandBuffer*) {};
+        vk.vkDestroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {};
+        vk.vkDestroyFence = [](VkDevice, VkFence fence, const VkAllocationCallbacks*) {
+            if (fence == kQsriFence) {
+                sDestroyedQsriFences.fetch_add(1);
+            }
+        };
+        vk.vkDestroyImage = [](VkDevice, VkImage, const VkAllocationCallbacks*) {};
+
+        FakeAnbGlobalState fakeGlobalState;
+        auto fakeEmu = AndroidNativeBufferInfoTestPeer::createEmulationForTest(&fakeGlobalState);
+        VkDevice dev = reinterpret_cast<VkDevice>(0xc002'7100ULL + i * 0x10);
+        VkQueue queue = reinterpret_cast<VkQueue>(0xc002'7101ULL + i * 0x10);
+        VkImage img = reinterpret_cast<VkImage>(0xc002'7102ULL + i * 0x10);
+        std::mutex queueMutex;
+
+        bool qsriCallbackFired = false;
+        bool onDeviceLostFired = false;
+        {
+            auto anbInfo = AndroidNativeBufferInfoTestPeer::createForTest(
+                &vk, dev, img, sc.useVulkanNativeImage);
+            ASSERT_TRUE(anbInfo->registerQsriCallback(img, [&]() { qsriCallbackFired = true; })
+                            .CallbackScheduledOrFired());
+
+            int fenceFd = 0;
+            EXPECT_EQ(sc.expectedQsriResult,
+                      anbInfo->on_vkQueueSignalReleaseImageANDROID(
+                          fakeEmu.get(), &vk, /*queueFamilyIndex=*/0, queue, &queueMutex, 0,
+                          nullptr, &fenceFd, [&]() { onDeviceLostFired = true; }));
+            EXPECT_EQ(-1, fenceFd);
+            EXPECT_EQ(1, fakeGlobalState.lockCount);
+            EXPECT_EQ(1, fakeGlobalState.unlockCount);
+            EXPECT_EQ(0, sInvalidateCalls.load());
+
+            if (sc.expectAsyncTask) {
+                ASSERT_EQ(1u, fakeGlobalState.pendingTasks.size());
+                EXPECT_FALSE(qsriCallbackFired);
+                EXPECT_FALSE(onDeviceLostFired);
+                fakeGlobalState.runPendingAsyncWork();
+                EXPECT_TRUE(onDeviceLostFired);
+            } else {
+                EXPECT_TRUE(fakeGlobalState.pendingTasks.empty());
+                EXPECT_FALSE(onDeviceLostFired);
+            }
+            EXPECT_TRUE(qsriCallbackFired);
+        }
+        EXPECT_EQ(sc.expectedDestroyedQsriFences, sDestroyedQsriFences.load());
+    }
+}
 
 }  // namespace
 }  // namespace vk

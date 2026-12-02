@@ -422,6 +422,7 @@ class VkDecoderGlobalState::Impl {
         }
         mExportedSemaphoreSyncs.clear();
         mNextFenceGeneration = 0;
+        mDeviceLostLogged.store(false, std::memory_order_relaxed);
 #ifdef _WIN32
         mSemaphoreId = 1;
         mExternalSemaphoresById.clear();
@@ -5452,9 +5453,19 @@ class VkDecoderGlobalState::Impl {
             std::lock_guard<std::mutex> lock(mMutex);
             auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
             if (!deviceInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
-            VkFence reused = deviceInfo->externalFencePool->pop(
-                &localCreateInfo,
+            if (isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            VkFence reused = VK_NULL_HANDLE;
+            VkResult popRes = deviceInfo->externalFencePool->pop(
+                &localCreateInfo, &reused,
                 [this](VkFence pooled) { return canRecycleExternalFence(pooled); });
+            if (popRes != VK_SUCCESS) {
+                if (popRes == VK_ERROR_DEVICE_LOST) {
+                    markDeviceLostLocked(device);
+                }
+                return popRes;
+            }
             if (reused != VK_NULL_HANDLE) {
                 auto& fenceInfo = mFenceInfo[reused];
                 fenceInfo = {};
@@ -5477,6 +5488,9 @@ class VkDecoderGlobalState::Impl {
 
         VkResult res = vk->vkCreateFence(device, &localCreateInfo, nullptr, pFence);
         if (res != VK_SUCCESS) {
+            if (res == VK_ERROR_DEVICE_LOST) {
+                markDeviceLost(device);
+            }
             return res;
         }
 
@@ -5501,7 +5515,10 @@ class VkDecoderGlobalState::Impl {
             fenceInfo.recycleWhenExportWaitsDone = false;
             fenceInfo.latestUse.reset();
 
-            if (localCreateInfo.flags & VK_FENCE_CREATE_SIGNALED_BIT) {
+            if (auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+                deviceInfo && isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
+                fenceInfo.setState(FenceInfo::State::kDeviceLost);
+            } else if (localCreateInfo.flags & VK_FENCE_CREATE_SIGNALED_BIT) {
                 fenceInfo.setState(FenceInfo::State::kWaitable);
             } else {
                 fenceInfo.setState(FenceInfo::State::kNotWaitable);
@@ -5515,6 +5532,7 @@ class VkDecoderGlobalState::Impl {
                                  Boxed<VkDevice> boxed_device, VkFence fence) {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
+        std::shared_ptr<AsyncDeviceWaitState> waitState;
         {
             std::lock_guard<std::mutex> lock(mMutex);
             auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
@@ -5522,10 +5540,18 @@ class VkDecoderGlobalState::Impl {
                 GFXSTREAM_ERROR("%s: Invalid fence %p", fence);
                 return VK_SUCCESS;
             }
+            if (auto* devInfo = gfxstream::base::find(mDeviceInfo, device)) {
+                waitState = devInfo->asyncWaitState;
+            }
+        }
+        if (isWaitStateDeviceLost(waitState)) {
+            return VK_ERROR_DEVICE_LOST;
         }
 
         VkResult res = vk->vkGetFenceStatus(device, fence);
-        if (res == VK_SUCCESS) {
+        if (res == VK_ERROR_DEVICE_LOST) {
+            markDeviceLost(device);
+        } else if (res == VK_SUCCESS) {
             syncEmulatedCoherentMemory(device, vk,
                                        CoherentEmulationSyncDirection::kInvalidateToHost);
         }
@@ -5554,6 +5580,10 @@ class VkDecoderGlobalState::Impl {
 
         {
             std::lock_guard<std::mutex> lock(mMutex);
+            if (auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+                deviceInfo && isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
+                return VK_ERROR_DEVICE_LOST;
+            }
 
             for (uint32_t i = 0; i < fenceCount; i++) {
                 VkFence fence = pFences[i];
@@ -5596,6 +5626,9 @@ class VkDecoderGlobalState::Impl {
                     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
                 }
                 DeviceInfo& deviceInfo = deviceInfoIt->second;
+                if (isWaitStateDeviceLost(deviceInfo.asyncWaitState)) {
+                    return VK_ERROR_DEVICE_LOST;
+                }
 
                 if (!deviceInfo.deviceOpTracker) {
                     GFXSTREAM_ERROR("VkDevice:%p missing op tracker?", device);
@@ -5616,8 +5649,14 @@ class VkDecoderGlobalState::Impl {
         }
 
         if (!cleanedFences.empty()) {
-            VK_CHECK(vk->vkResetFences(device, (uint32_t)cleanedFences.size(),
-                                       cleanedFences.data()));
+            VkResult res = vk->vkResetFences(device, (uint32_t)cleanedFences.size(),
+                                             cleanedFences.data());
+            if (res != VK_SUCCESS) {
+                if (res == VK_ERROR_DEVICE_LOST) {
+                    markDeviceLost(device);
+                }
+                return res;
+            }
         }
 
         // For external fences, we unilaterally put them in the pool to ensure they finish
@@ -5632,6 +5671,9 @@ class VkDecoderGlobalState::Impl {
 
         auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
         if (!deviceInfo) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        if (isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
         for (auto fence : externalFences) {
             auto fenceInfoIt = mFenceInfo.find(fence);
             if (fenceInfoIt == mFenceInfo.end() || !fenceInfoIt->second.boxed) {
@@ -5640,10 +5682,24 @@ class VkDecoderGlobalState::Impl {
             Boxed<VkFence> boxed_fence = fenceInfoIt->second.boxed;
             const auto poolState = pooledFenceState(fenceInfoIt->second);
 
-            VkFence replacement = deviceInfo->externalFencePool->pop(
-                &createInfo, [this](VkFence pooled) { return canRecycleExternalFence(pooled); });
+            VkFence replacement = VK_NULL_HANDLE;
+            VkResult popRes = deviceInfo->externalFencePool->pop(
+                &createInfo, &replacement,
+                [this](VkFence pooled) { return canRecycleExternalFence(pooled); });
+            if (popRes != VK_SUCCESS) {
+                if (popRes == VK_ERROR_DEVICE_LOST) {
+                    markDeviceLostLocked(device);
+                }
+                return popRes;
+            }
             if (replacement == VK_NULL_HANDLE) {
-                VK_CHECK(vk->vkCreateFence(device, &createInfo, 0, &replacement));
+                VkResult res = vk->vkCreateFence(device, &createInfo, 0, &replacement);
+                if (res != VK_SUCCESS) {
+                    if (res == VK_ERROR_DEVICE_LOST) {
+                        markDeviceLostLocked(device);
+                    }
+                    return res;
+                }
             }
 
             fenceInfoIt->second.boxed = {};
@@ -5989,9 +6045,42 @@ class VkDecoderGlobalState::Impl {
             return mState->closing;
         }
 
+        bool isDeviceLost() const {
+            return mState && mState->deviceLost.load(std::memory_order_acquire);
+        }
+
        private:
         std::shared_ptr<AsyncDeviceWaitState> mState;
     };
+
+    static bool isWaitStateDeviceLost(const std::shared_ptr<AsyncDeviceWaitState>& waitState) {
+        return waitState && waitState->deviceLost.load(std::memory_order_acquire);
+    }
+
+    void markDeviceLostLocked(VkDevice device) REQUIRES(mMutex) {
+        if (auto* devInfo = gfxstream::base::find(mDeviceInfo, device)) {
+            if (devInfo->asyncWaitState) {
+                devInfo->asyncWaitState->deviceLost.store(true, std::memory_order_release);
+            }
+        }
+        for (auto& [_, fenceInfo] : mFenceInfo) {
+            if (fenceInfo.device == device) {
+                fenceInfo.setState(FenceInfo::State::kDeviceLost);
+            }
+        }
+    }
+
+    void markDeviceLost(VkDevice device) EXCLUDES(mMutex) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        markDeviceLostLocked(device);
+    }
+
+    void markQueueDeviceLost(VkQueue queue) EXCLUDES(mMutex) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (auto* queueInfo = gfxstream::base::find(mQueueInfo, queue)) {
+            markDeviceLostLocked(queueInfo->device);
+        }
+    }
 
     template <typename WaitFn, typename AbortFn>
     VkResult waitWithProcessDeathCheck(uint64_t timeoutNs, WaitFn&& waitFn, AbortFn&& shouldAbort,
@@ -6036,9 +6125,30 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        VkResult res = waitWithProcessDeathCheck(timeout, [&](uint64_t stepTimeoutNs) {
-            return deviceDispatch->vkWaitSemaphores(device, pWaitInfo, stepTimeoutNs);
-        });
+        ScopedAsyncDeviceOp asyncOp;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (auto* devInfo = gfxstream::base::find(mDeviceInfo, device)) {
+                asyncOp = ScopedAsyncDeviceOp(devInfo->asyncWaitState);
+            }
+        }
+        if (asyncOp.isDeviceLost()) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+
+        VkResult res = waitWithProcessDeathCheck(
+            timeout,
+            [&](uint64_t stepTimeoutNs) {
+                return deviceDispatch->vkWaitSemaphores(device, pWaitInfo, stepTimeoutNs);
+            },
+            [&]() { return asyncOp.isClosing() || asyncOp.isDeviceLost(); });
+        if (res == VK_ERROR_DEVICE_LOST) {
+            markDeviceLost(device);
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (asyncOp.isDeviceLost()) {
+            return VK_ERROR_DEVICE_LOST;
+        }
         if (res == VK_SUCCESS && device != VK_NULL_HANDLE) {
             syncEmulatedCoherentMemory(device, deviceDispatch,
                                        CoherentEmulationSyncDirection::kInvalidateToHost);
@@ -6078,6 +6188,9 @@ class VkDecoderGlobalState::Impl {
                 GFXSTREAM_VERBOSE("%s: could not find device info for %p", __func__,
                                   semaphoreInfo->device);
                 return VK_SUCCESS;
+            }
+            if (isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
+                return VK_ERROR_DEVICE_LOST;
             }
 
             for (auto queue_iter : deviceInfo->queues) {
@@ -6175,6 +6288,9 @@ class VkDecoderGlobalState::Impl {
                             GFXSTREAM_VERBOSE(
                                 "%s failed to execute pending submissions, fence: %p.", __func__,
                                 pendingSubmitCall->mFence);
+                            if (res == VK_ERROR_DEVICE_LOST) {
+                                markDeviceLostLocked(semaphoreInfo->device);
+                            }
                             return res;
                         }
                     }
@@ -6199,8 +6315,22 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
+        std::shared_ptr<AsyncDeviceWaitState> waitState;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (auto* devInfo = gfxstream::base::find(mDeviceInfo, device)) {
+                waitState = devInfo->asyncWaitState;
+            }
+        }
+        if (isWaitStateDeviceLost(waitState)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+
         VkResult res = deviceDispatch->vkSignalSemaphore(device, pSignalInfo);
         if (res != VK_SUCCESS) {
+            if (res == VK_ERROR_DEVICE_LOST) {
+                markDeviceLost(device);
+            }
             return res;
         }
 
@@ -9754,6 +9884,9 @@ class VkDecoderGlobalState::Impl {
 
         auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
         if (!deviceInfo) return VK_ERROR_INITIALIZATION_FAILED;
+        if (isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
 
         auto* imageInfo = gfxstream::base::find(mImageInfo, image);
         if (!imageInfo) return VK_ERROR_INITIALIZATION_FAILED;
@@ -9780,6 +9913,10 @@ class VkDecoderGlobalState::Impl {
             anbInfo->on_vkAcquireImageANDROID(m_vkEmulation, vk, device, defaultQueue, defaultQueueFamilyIndex,
                                               defaultQueueMutex, semaphore, usedFence);
         if (result != VK_SUCCESS) {
+            builder.OnQueueSubmissionAborted(usedFence);
+            if (result == VK_ERROR_DEVICE_LOST) {
+                markDeviceLostLocked(device);
+            }
             return result;
         }
 
@@ -9833,10 +9970,17 @@ class VkDecoderGlobalState::Impl {
         auto* queueInfo = gfxstream::base::find(mQueueInfo, queue);
         if (!queueInfo) return VK_ERROR_INITIALIZATION_FAILED;
 
-        if (mRenderDocWithMultipleVkInstances) {
-            auto* deviceInfo = gfxstream::base::find(mDeviceInfo, queueInfo->device);
-            if (!deviceInfo) return VK_ERROR_INITIALIZATION_FAILED;
+        auto* deviceInfo = gfxstream::base::find(mDeviceInfo, queueInfo->device);
+        if (!deviceInfo) return VK_ERROR_INITIALIZATION_FAILED;
+        if (isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
+            if (auto* imageInfo = gfxstream::base::find(mImageInfo, image);
+                imageInfo && imageInfo->anbInfo) {
+                imageInfo->anbInfo->signalQsriTimeline();
+            }
+            return VK_ERROR_DEVICE_LOST;
+        }
 
+        if (mRenderDocWithMultipleVkInstances) {
             auto* phyDeviceInfo = gfxstream::base::find(mPhysdevInfo, deviceInfo->physicalDevice);
             if (!phyDeviceInfo) return VK_ERROR_INITIALIZATION_FAILED;
             mRenderDocWithMultipleVkInstances->onFrameDelimiter(phyDeviceInfo->instance);
@@ -9874,9 +10018,19 @@ class VkDecoderGlobalState::Impl {
                 semaphoreInfo.onQueueSubmissionWait();
             }
         }
-        return anbInfo->on_vkQueueSignalReleaseImageANDROID(
+        std::shared_ptr<AsyncDeviceWaitState> waitState = deviceInfo->asyncWaitState;
+        VkResult res = anbInfo->on_vkQueueSignalReleaseImageANDROID(
             m_vkEmulation, vk, queueInfo->queueFamilyIndex, queue, queueInfo->queueMutex.get(),
-            waitSemaphoreCount, pWaitSemaphores, pNativeFenceFd);
+            waitSemaphoreCount, pWaitSemaphores, pNativeFenceFd,
+            [waitState = std::move(waitState)]() {
+                if (waitState) {
+                    waitState->deviceLost.store(true, std::memory_order_release);
+                }
+            });
+        if (res == VK_ERROR_DEVICE_LOST) {
+            markDeviceLostLocked(queueInfo->device);
+        }
+        return res;
     }
 
     void on_vkTraceAsyncGOOGLE(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle, uint64_t id) {
@@ -10483,6 +10637,27 @@ class VkDecoderGlobalState::Impl {
         {
             std::lock_guard<std::mutex> lock(mMutex);
 
+            auto* queueInfo = gfxstream::base::find(mQueueInfo, queue);
+            if (!queueInfo) {
+                GFXSTREAM_ERROR("vkQueueSubmit cannot find queue info for %p", queue);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            device = queueInfo->device;
+            queueMutex = queueInfo->queueMutex;
+            pendingOps = queueInfo->pendingOps;
+            sharedQueue = queueInfo->usingSharedPhysicalQueue;
+
+            auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+            if (!deviceInfo) {
+                GFXSTREAM_ERROR("vkQueueSubmit cannot find device info for %p", device);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
+                return VK_ERROR_DEVICE_LOST;
+            }
+
+            deviceOpTracker = deviceInfo->deviceOpTracker;
+
             if (!getFeatures().GuestVulkanOnly.enabled()) {
                 for (uint32_t i = 0; i < submitCount; i++) {
                     for (int j = 0; j < getCommandBufferCount(pSubmits[i]); j++) {
@@ -10519,24 +10694,6 @@ class VkDecoderGlobalState::Impl {
                     }
                 }
             }
-
-            auto* queueInfo = gfxstream::base::find(mQueueInfo, queue);
-            if (!queueInfo) {
-                GFXSTREAM_ERROR("vkQueueSubmit cannot find queue info for %p", queue);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            device = queueInfo->device;
-            queueMutex = queueInfo->queueMutex;
-            pendingOps = queueInfo->pendingOps;
-            sharedQueue = queueInfo->usingSharedPhysicalQueue;
-
-            auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
-            if (!deviceInfo) {
-                GFXSTREAM_ERROR("vkQueueSubmit cannot find device info for %p", device);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-
-            deviceOpTracker = deviceInfo->deviceOpTracker;
 
             if (mRenderDocWithMultipleVkInstances && m_vkEmulation->supportsFrameBoundary()) {
                 // Check if this is a frame boundary submission, only the first submit call
@@ -10577,16 +10734,11 @@ class VkDecoderGlobalState::Impl {
         // Dispatch only if it's safe
         const bool canDispatch = safeToSubmit(sharedQueue, submitCount, pSubmits);
 
+        VkResult submitResult = VK_SUCCESS;
         {
             std::lock_guard<std::mutex> queueLock(*queueMutex);
             if (canDispatch) {
-                auto result = dispatchVkQueueSubmit(vk, queue, submitCount, pSubmits, usedFence);
-                if (result != VK_SUCCESS) {
-                    GFXSTREAM_WARNING("dispatchVkQueueSubmit failed: %s [%d]", string_VkResult(result),
-                                    result);
-                    builder.OnQueueSubmissionAborted(usedFence);
-                    return result;
-                }
+                submitResult = dispatchVkQueueSubmit(vk, queue, submitCount, pSubmits, usedFence);
             } else {
                 // Special handling of submissions where the signalling will be done later.
                 // (E.g. dEQP-VK.synchronization2.timeline_semaphore.wait_before_signal.*)
@@ -10618,14 +10770,19 @@ class VkDecoderGlobalState::Impl {
                 }
 #endif
 
-                auto result = pendingOps->queuePendingSubmission(submitCount, pSubmits, usedFence);
-                if (result != VK_SUCCESS) {
-                    GFXSTREAM_WARNING("dispatchVkQueueSubmit failed: %s [%d]", string_VkResult(result),
-                                    result);
-                    builder.OnQueueSubmissionAborted(usedFence);
-                    return result;
-                }
+                submitResult = pendingOps->queuePendingSubmission(submitCount, pSubmits, usedFence);
             }
+            if (submitResult != VK_SUCCESS) {
+                GFXSTREAM_WARNING("dispatchVkQueueSubmit failed: %s [%d]",
+                                  string_VkResult(submitResult), submitResult);
+                builder.OnQueueSubmissionAborted(usedFence);
+            }
+        }
+        if (submitResult != VK_SUCCESS) {
+            if (submitResult == VK_ERROR_DEVICE_LOST) {
+                markDeviceLost(device);
+            }
+            return submitResult;
         }
 
         std::weak_ptr<void> queueFenceLifetime = builder.GetCreatedFenceLifetime();
@@ -10714,6 +10871,9 @@ class VkDecoderGlobalState::Impl {
                     // This may cause presentation issues, but no need to return a failure
                     GFXSTREAM_ERROR("Cannot sync colorbuffers, vkWaitForFences failed: %s [%d]",
                                     string_VkResult(result), result);
+                    if (result == VK_ERROR_DEVICE_LOST) {
+                        markDeviceLost(device);
+                    }
                 } else {
                     for (HandleType cb : releasedColorBuffers) {
                         m_vkEmulation->getGlobalState()->flushColorBuffer(cb);
@@ -10787,12 +10947,19 @@ class VkDecoderGlobalState::Impl {
 
         std::shared_ptr<std::mutex> queueMutex;
         VkDevice device = VK_NULL_HANDLE;
+        std::shared_ptr<AsyncDeviceWaitState> waitState;
         {
             std::lock_guard<std::mutex> lock(mMutex);
             auto* queueInfo = gfxstream::base::find(mQueueInfo, queue);
             if (!queueInfo) return VK_SUCCESS;
             queueMutex = queueInfo->queueMutex;
             device = queueInfo->device;
+            if (auto* devInfo = gfxstream::base::find(mDeviceInfo, device)) {
+                waitState = devInfo->asyncWaitState;
+            }
+        }
+        if (isWaitStateDeviceLost(waitState)) {
+            return VK_ERROR_DEVICE_LOST;
         }
 
         // TODO(b/379862480): register and track gpu workload to wait only for the
@@ -10805,7 +10972,9 @@ class VkDecoderGlobalState::Impl {
             std::lock_guard<std::mutex> queueLock(*queueMutex);
             res = vk->vkQueueWaitIdle(queue);
         }
-        if (res == VK_SUCCESS && device != VK_NULL_HANDLE) {
+        if (res == VK_ERROR_DEVICE_LOST && device != VK_NULL_HANDLE) {
+            markDeviceLost(device);
+        } else if (res == VK_SUCCESS && device != VK_NULL_HANDLE) {
             syncEmulatedCoherentMemory(device, vk,
                                        CoherentEmulationSyncDirection::kInvalidateToHost);
         }
@@ -12703,8 +12872,19 @@ class VkDecoderGlobalState::Impl {
     }
 
     void on_DeviceLost() {
-        m_vkEmulation->getDeviceLostHelper().onDeviceLost();
+#ifdef __ANDROID__
+        if (!mDeviceLostLogged.exchange(true, std::memory_order_acq_rel)) {
+            if (m_vkEmulation) {
+                m_vkEmulation->getDeviceLostHelper().onDeviceLost();
+            }
+            GFXSTREAM_ERROR("Encountered device lost.");
+        }
+#else
+        if (m_vkEmulation) {
+            m_vkEmulation->getDeviceLostHelper().onDeviceLost();
+        }
         GFXSTREAM_FATAL("Encountered device lost.");
+#endif
     }
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
@@ -12855,6 +13035,9 @@ class VkDecoderGlobalState::Impl {
                 asyncOp = ScopedAsyncDeviceOp(devInfo->asyncWaitState);
             }
         }
+        if (asyncOp.isDeviceLost()) {
+            return VK_ERROR_DEVICE_LOST;
+        }
 
         const auto startTime = std::chrono::steady_clock::now();
         for (uint32_t i = 0; i < fenceCount; i++) {
@@ -12899,6 +13082,9 @@ class VkDecoderGlobalState::Impl {
                     if (waitedState == FenceInfo::State::kNotWaitable) {
                         return VK_TIMEOUT;
                     }
+                    if (waitedState == FenceInfo::State::kDeviceLost) {
+                        return VK_ERROR_DEVICE_LOST;
+                    }
                     if (waitedState == FenceInfo::State::kDestroyed) {
                         return VK_SUCCESS;
                     }
@@ -12918,7 +13104,14 @@ class VkDecoderGlobalState::Impl {
                 return vk->vkWaitForFences(unboxed_device, fenceCount, pFences, waitAll,
                                            stepTimeoutNs);
             },
-            [&]() { return asyncOp.isClosing(); }, stepSliceNs);
+            [&]() { return asyncOp.isClosing() || asyncOp.isDeviceLost(); }, stepSliceNs);
+        if (res == VK_ERROR_DEVICE_LOST) {
+            markDeviceLost(unboxed_device);
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (asyncOp.isDeviceLost()) {
+            return VK_ERROR_DEVICE_LOST;
+        }
         if (res == VK_SUCCESS) {
             syncEmulatedCoherentMemory(unboxed_device, vk,
                                        CoherentEmulationSyncDirection::kInvalidateToHost);
@@ -13003,13 +13196,21 @@ class VkDecoderGlobalState::Impl {
         return {.fence = fence, .id = it->second.id};
     }
 
-    VkResult waitForSyncFdFenceWithWaitState(VkDevice unboxed_device, VulkanDispatch* vk,
-                                             VkFence fence, FenceInfo::WaitState& waitState,
-                                             uint64_t timeout) EXCLUDES(mMutex) {
+    VkResult waitForSyncFdFenceWithWaitState(
+        VkDevice unboxed_device, VulkanDispatch* vk, VkFence fence,
+        FenceInfo::WaitState& waitState,
+        const std::shared_ptr<AsyncDeviceWaitState>& deviceWaitState,
+        uint64_t timeout) EXCLUDES(mMutex) {
+        if (isWaitStateDeviceLost(deviceWaitState) || waitState.isDeviceLost()) {
+            return VK_ERROR_DEVICE_LOST;
+        }
         const auto startTime = std::chrono::steady_clock::now();
         const FenceInfo::State waitedState = waitState.waitUntilWaitable(startTime, timeout);
         if (waitedState == FenceInfo::State::kNotWaitable) {
             return VK_TIMEOUT;
+        }
+        if (waitedState == FenceInfo::State::kDeviceLost) {
+            return VK_ERROR_DEVICE_LOST;
         }
         if (waitedState == FenceInfo::State::kDestroyed) {
             return VK_SUCCESS;
@@ -13029,14 +13230,26 @@ class VkDecoderGlobalState::Impl {
             if (waitState.isDestroyed()) {
                 return VK_SUCCESS;
             }
+            if (waitState.isDeviceLost() || isWaitStateDeviceLost(deviceWaitState)) {
+                return VK_ERROR_DEVICE_LOST;
+            }
             const uint64_t stepTimeoutNs = std::min(remainingTimeoutNs, kStepTimeoutNs);
             VkResult result =
                 vk->vkWaitForFences(unboxed_device, 1, &fence, VK_TRUE, stepTimeoutNs);
+            if (result == VK_ERROR_DEVICE_LOST) {
+                if (deviceWaitState) {
+                    deviceWaitState->deviceLost.store(true, std::memory_order_release);
+                }
+                return VK_ERROR_DEVICE_LOST;
+            }
             if (result != VK_TIMEOUT) {
                 return result;
             }
             if (waitState.isDestroyed()) {
                 return VK_SUCCESS;
+            }
+            if (waitState.isDeviceLost() || isWaitStateDeviceLost(deviceWaitState)) {
+                return VK_ERROR_DEVICE_LOST;
             }
             if (stepTimeoutNs == remainingTimeoutNs) {
                 return VK_TIMEOUT;
@@ -13063,6 +13276,7 @@ class VkDecoderGlobalState::Impl {
         VkDevice device = VK_NULL_HANDLE;
         VulkanDispatch* vk = nullptr;
         std::shared_ptr<FenceInfo::WaitState> waitState;
+        std::shared_ptr<AsyncDeviceWaitState> deviceWaitState;
         {
             std::lock_guard<std::mutex> lock(mMutex);
             // Look up FenceInfo and mark the wait active in a single mMutex critical section so
@@ -13077,6 +13291,9 @@ class VkDecoderGlobalState::Impl {
                     device = fenceInfo->device;
                     vk = fenceInfo->vk;
                     waitState = fenceInfo->waitState;
+                    if (auto* devInfo = gfxstream::base::find(mDeviceInfo, device)) {
+                        deviceWaitState = devInfo->asyncWaitState;
+                    }
                 }
             }
         }
@@ -13091,7 +13308,8 @@ class VkDecoderGlobalState::Impl {
             return VK_SUCCESS;
         }
 
-        VkResult result = waitForSyncFdFenceWithWaitState(device, vk, fence, *waitState, timeout);
+        VkResult result =
+            waitForSyncFdFenceWithWaitState(device, vk, fence, *waitState, deviceWaitState, timeout);
 
         {
             std::lock_guard<std::mutex> lock(mSyncFdFencesMutex);
@@ -13105,6 +13323,9 @@ class VkDecoderGlobalState::Impl {
                     mSyncFdFencesCv.notify_all();
                 }
             }
+        }
+        if (result == VK_ERROR_DEVICE_LOST) {
+            markDeviceLost(device);
         }
         return result;
     }
@@ -13143,12 +13364,21 @@ class VkDecoderGlobalState::Impl {
         }
 
         constexpr uint64_t kSyncThreadStepSliceNs = 100ULL * 1000ULL * 1000ULL;
-        VkResult res = waitWithProcessDeathCheck(
-            timeout,
-            [&](uint64_t stepTimeoutNs) {
-                return vk->vkWaitForFences(device, 1, &underlyingFence, true, stepTimeoutNs);
-            },
-            [&]() { return asyncOp.isClosing(); }, kSyncThreadStepSliceNs);
+        VkResult res = asyncOp.isDeviceLost()
+                           ? VK_ERROR_DEVICE_LOST
+                           : waitWithProcessDeathCheck(
+                                 timeout,
+                                 [&](uint64_t stepTimeoutNs) {
+                                     return vk->vkWaitForFences(device, 1, &underlyingFence, true,
+                                                                stepTimeoutNs);
+                                 },
+                                 [&]() { return asyncOp.isClosing() || asyncOp.isDeviceLost(); },
+                                 kSyncThreadStepSliceNs);
+        if (res == VK_ERROR_DEVICE_LOST) {
+            markDeviceLost(device);
+        } else if (asyncOp.isDeviceLost()) {
+            res = VK_ERROR_DEVICE_LOST;
+        }
 
         fenceLifetime.reset();
 
@@ -14529,6 +14759,9 @@ class VkDecoderGlobalState::Impl {
 
             destroyDeviceWithExclusiveInfo(device, deviceInfo, deviceObjects.fences,
                                            deviceObjects.queues);
+            if (res == VK_ERROR_DEVICE_LOST || isWaitStateDeviceLost(deviceInfo.asyncWaitState)) {
+                mDeviceLostLogged.store(false, std::memory_order_release);
+            }
     }
 
     void destroyInstanceObjects(InstanceObjects& objects) {
@@ -14752,6 +14985,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     std::atomic<uint64_t> mNextHostBlobId{1};
+    std::atomic<bool> mDeviceLostLogged{false};
 
     // Info tracking for vulkan objects
     std::unordered_map<VkInstance, InstanceInfo> mInstanceInfo GUARDED_BY(mMutex);
@@ -16393,6 +16627,7 @@ void VkDecoderGlobalState::on_vkResetFencesAsyncGOOGLE(gfxstream::base::BumpPool
         GFXSTREAM_ERROR("vkResetFencesAsyncGOOGLE failed: %s (%d), device=%p, fenceCount=%u",
                         string_VkResult(result), result, device, fenceCount);
         if (result == VK_ERROR_DEVICE_LOST) {
+            mImpl->markDeviceLost(unbox_VkDevice(Boxed<VkDevice>(device)));
             mImpl->on_DeviceLost();
         }
     }
@@ -16410,6 +16645,7 @@ void VkDecoderGlobalState::on_vkResetCommandPoolAsyncGOOGLE(gfxstream::base::Bum
             "vkResetCommandPoolAsyncGOOGLE failed: %s (%d), device=%p, commandPool=%p, flags=0x%x",
             string_VkResult(result), result, device, commandPool, flags);
         if (result == VK_ERROR_DEVICE_LOST) {
+            mImpl->markDeviceLost(unbox_VkDevice(Boxed<VkDevice>(device)));
             mImpl->on_DeviceLost();
         }
     }
@@ -16426,6 +16662,7 @@ void VkDecoderGlobalState::on_vkResetDescriptorPoolAsyncGOOGLE(
             "flags=0x%x",
             string_VkResult(result), result, device, descriptorPool, flags);
         if (result == VK_ERROR_DEVICE_LOST) {
+            mImpl->markDeviceLost(unbox_VkDevice(Boxed<VkDevice>(device)));
             mImpl->on_DeviceLost();
         }
     }
@@ -16439,6 +16676,7 @@ void VkDecoderGlobalState::on_vkResetEventAsyncGOOGLE(gfxstream::base::BumpPool*
         GFXSTREAM_ERROR("vkResetEventAsyncGOOGLE failed: %s (%d), device=%p, event=%p",
                         string_VkResult(result), result, device, event);
         if (result == VK_ERROR_DEVICE_LOST) {
+            mImpl->markDeviceLost(unbox_VkDevice(Boxed<VkDevice>(device)));
             mImpl->on_DeviceLost();
         }
     }
@@ -16455,6 +16693,9 @@ void VkDecoderGlobalState::on_vkQueueBindSparseAsyncGOOGLE(gfxstream::base::Bump
         // Report an error here as we don't use the result after this call
         GFXSTREAM_ERROR("vkQueueBindSparse failed with: %s [%d], bindInfoCount=%d, fence=%p",
                         string_VkResult(res), res, bindInfoCount, fence);
+        if (res == VK_ERROR_DEVICE_LOST) {
+            mImpl->markQueueDeviceLost(unbox_VkQueue(Boxed<VkQueue>(queue)));
+        }
     }
 }
 
