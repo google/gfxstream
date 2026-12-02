@@ -1250,6 +1250,206 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, DeviceCleanupDeletesAllExtrac
     EXPECT_EQ(baselineBeforeDevice, sBoxedHandleManager.getHandlesCount());
 }
 
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, InstanceCleanupDestroysLostDeviceBeforeInstance) {
+    const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+    createInstanceAndDevice();
+
+    const VkCommandPoolCreateInfo cmdPoolCi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = 0,
+    };
+    VkCommandPool boxedCmdPool = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateCommandPool(&mPool, kInvalidSnapshotApiCallHandle,
+                                                         mBoxedDevice, &cmdPoolCi, nullptr,
+                                                         &boxedCmdPool));
+    const VkCommandBufferAllocateInfo cmdAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = unbox_VkCommandPool(Boxed<VkCommandPool>(boxedCmdPool)),
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkCommandBuffer boxedCmdBuf = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              mState->on_vkAllocateCommandBuffers(&mPool, kInvalidSnapshotApiCallHandle,
+                                                  mBoxedDevice, &cmdAllocInfo, &boxedCmdBuf));
+    ASSERT_NE(nullptr, sBoxedHandleManager.getOrCreateReadStream(
+                           Boxed<VkCommandBuffer>(boxedCmdBuf), gfxstream::host::FeatureSet{}));
+    std::shared_ptr<OrderMaintenanceInfo> cmdBufOrder =
+        ordmaint_VkCommandBuffer(Boxed<VkCommandBuffer>(boxedCmdBuf));
+    ASSERT_NE(nullptr, cmdBufOrder);
+
+    const VkBufferCreateInfo bufCi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 256,
+        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer boxedBuffer = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateBuffer(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    mBoxedDevice, &bufCi, nullptr, &boxedBuffer));
+
+    const VkMemoryAllocateInfo memAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = 256,
+        .memoryTypeIndex = 0,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      mBoxedDevice, &memAllocInfo, nullptr,
+                                                      &boxedMem));
+
+    struct LostCleanupState {
+        PFN_vkDeviceWaitIdle realWaitIdle = nullptr;
+        PFN_vkFreeMemory realFreeMemory = nullptr;
+        PFN_vkDestroyDevice realDestroyDevice = nullptr;
+        PFN_vkDestroyInstance realDestroyInstance = nullptr;
+        int nextOrder = 1;
+        int freeMemoryOrder = 0;
+        int destroyDeviceOrder = 0;
+        int destroyInstanceOrder = 0;
+    };
+    static LostCleanupState* sState = nullptr;
+    LostCleanupState state;
+    sState = &state;
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    VulkanDispatch* instanceVk = dispatch_VkInstance(Boxed<VkInstance>(mBoxedInstance));
+    ASSERT_NE(deviceVk, nullptr);
+    ASSERT_NE(instanceVk, nullptr);
+    state.realWaitIdle = deviceVk->vkDeviceWaitIdle;
+    state.realFreeMemory = deviceVk->vkFreeMemory;
+    state.realDestroyDevice =
+        deviceVk->vkDestroyDevice ? deviceVk->vkDestroyDevice : mVk->vkDestroyDevice;
+    state.realDestroyInstance =
+        instanceVk->vkDestroyInstance ? instanceVk->vkDestroyInstance : mVk->vkDestroyInstance;
+
+    deviceVk->vkDeviceWaitIdle = [](VkDevice dev) -> VkResult {
+        if (sState->realWaitIdle) {
+            (void)sState->realWaitIdle(dev);
+        }
+        return VK_ERROR_DEVICE_LOST;
+    };
+    deviceVk->vkFreeMemory = [](VkDevice dev, VkDeviceMemory mem,
+                                const VkAllocationCallbacks* alloc) {
+        sState->freeMemoryOrder = sState->nextOrder++;
+        if (sState->realFreeMemory) {
+            sState->realFreeMemory(dev, mem, alloc);
+        }
+    };
+    deviceVk->vkDestroyDevice = [](VkDevice dev, const VkAllocationCallbacks* alloc) {
+        sState->destroyDeviceOrder = sState->nextOrder++;
+        if (sState->realDestroyDevice) {
+            sState->realDestroyDevice(dev, alloc);
+        }
+    };
+    instanceVk->vkDestroyInstance = [](VkInstance inst, const VkAllocationCallbacks* alloc) {
+        sState->destroyInstanceOrder = sState->nextOrder++;
+        if (sState->realDestroyInstance) {
+            sState->realDestroyInstance(inst, alloc);
+        }
+    };
+
+    VkDevice destroyedBoxedDevice = mBoxedDevice;
+    VkInstance destroyedBoxedInstance = mBoxedInstance;
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance, nullptr);
+    mBoxedDevice = VK_NULL_HANDLE;
+    mBoxedInstance = VK_NULL_HANDLE;
+    sState = nullptr;
+
+    EXPECT_GT(state.freeMemoryOrder, 0);
+    EXPECT_GT(state.destroyDeviceOrder, state.freeMemoryOrder);
+    EXPECT_GT(state.destroyInstanceOrder, state.destroyDeviceOrder);
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkInstance>(destroyedBoxedInstance)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDevice>(destroyedBoxedDevice)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkCommandPool>(boxedCmdPool)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkCommandBuffer>(boxedCmdBuf)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkBuffer>(boxedBuffer)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDeviceMemory>(boxedMem)));
+    EXPECT_EQ(1, cmdBufOrder.use_count());
+    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
+       DeviceCleanupSkipsDestructionOnNonDeviceLostWaitIdleError) {
+    createInstanceAndDevice();
+    const uint64_t baselineBeforeDevice = sBoxedHandleManager.getHandlesCount() - 2;
+
+    const VkBufferCreateInfo bufCi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 256,
+        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer boxedBuffer = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateBuffer(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    mBoxedDevice, &bufCi, nullptr, &boxedBuffer));
+
+    const VkMemoryAllocateInfo memAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = 256,
+        .memoryTypeIndex = 0,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      mBoxedDevice, &memAllocInfo, nullptr,
+                                                      &boxedMem));
+
+    VkDevice unboxedDevice = unbox_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    VkBuffer unboxedBuffer = unbox_VkBuffer(Boxed<VkBuffer>(boxedBuffer));
+    VkDeviceMemory unboxedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(deviceVk, nullptr);
+    PFN_vkDeviceWaitIdle realWaitIdle = deviceVk->vkDeviceWaitIdle;
+    PFN_vkDestroyBuffer realDestroyBuffer = deviceVk->vkDestroyBuffer;
+    PFN_vkFreeMemory realFreeMemory = deviceVk->vkFreeMemory;
+    PFN_vkDestroyDevice realDestroyDevice =
+        deviceVk->vkDestroyDevice ? deviceVk->vkDestroyDevice : mVk->vkDestroyDevice;
+
+    static int sDestroyCalls = 0;
+    sDestroyCalls = 0;
+    deviceVk->vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_ERROR_OUT_OF_HOST_MEMORY; };
+    deviceVk->vkDestroyBuffer = [](VkDevice, VkBuffer, const VkAllocationCallbacks*) {
+        ++sDestroyCalls;
+    };
+    deviceVk->vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
+        ++sDestroyCalls;
+    };
+    deviceVk->vkDestroyDevice = [](VkDevice, const VkAllocationCallbacks*) { ++sDestroyCalls; };
+
+    VkDevice skippedBoxedDevice = mBoxedDevice;
+    VkQueue skippedBoxedQueue = mBoxedQueue;
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+    mBoxedDevice = VK_NULL_HANDLE;
+    mBoxedQueue = VK_NULL_HANDLE;
+
+    EXPECT_EQ(0, sDestroyCalls);
+    EXPECT_TRUE(sBoxedHandleManager.isLive(Boxed<VkDevice>(skippedBoxedDevice)));
+    EXPECT_TRUE(sBoxedHandleManager.isLive(Boxed<VkBuffer>(boxedBuffer)));
+    EXPECT_TRUE(sBoxedHandleManager.isLive(Boxed<VkDeviceMemory>(boxedMem)));
+
+    // Release the real Vulkan objects and boxed handles skipped above so Lavapipe and
+    // sBoxedHandleManager remain leak-free.
+    if (realWaitIdle) {
+        (void)realWaitIdle(unboxedDevice);
+    }
+    if (realDestroyBuffer) {
+        realDestroyBuffer(unboxedDevice, unboxedBuffer, nullptr);
+    }
+    if (realFreeMemory) {
+        realFreeMemory(unboxedDevice, unboxedMem, nullptr);
+    }
+    if (realDestroyDevice) {
+        realDestroyDevice(unboxedDevice, nullptr);
+    }
+    delete_VkBuffer(Boxed<VkBuffer>(boxedBuffer));
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    delete_VkQueue(Boxed<VkQueue>(skippedBoxedQueue));
+    delete_VkDevice(Boxed<VkDevice>(skippedBoxedDevice));
+    EXPECT_EQ(baselineBeforeDevice, sBoxedHandleManager.getHandlesCount());
+}
+
 TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
        EnumeratePhysicalDevicesReturnsInstanceOwnedHandlesUntilInstanceDestroyed) {
     const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
