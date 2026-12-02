@@ -14367,7 +14367,7 @@ class VkDecoderGlobalState::Impl {
                     waitLock, [&] { return deviceInfo.asyncWaitState->activeOps == 0; });
             }
 
-            if (res != VK_SUCCESS) {
+            if (res != VK_SUCCESS && res != VK_ERROR_DEVICE_LOST) {
                 // Something went wrong.. Skip destroying the vulkan objects of the device
                 // to avoid further issues.
                 GFXSTREAM_ERROR(
@@ -14375,6 +14375,15 @@ class VkDecoderGlobalState::Impl {
                     "vkDeviceWaitIdle failed with %s [%d].",
                     string_VkResult(res), res);
                 return;
+            }
+            if (res == VK_ERROR_DEVICE_LOST) {
+                // Per the Vulkan spec ("Loss of a Device"), all commands submitted to a lost
+                // device are considered complete, so child objects and the VkDevice itself must
+                // still be destroyed to release host and GPU memory.
+                GFXSTREAM_WARNING(
+                    "vkDeviceWaitIdle returned VK_ERROR_DEVICE_LOST; continuing cleanup of "
+                    "VkDevice:%p and its objects.",
+                    device);
             }
 
             LOG_CALLS_VERBOSE("%s: %zu semaphores.", __func__, deviceObjects.semaphores.size());
