@@ -22,6 +22,7 @@
 
 #include <stdlib.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -89,10 +90,12 @@ class ExternalFencePool {
         }
     }
 
-    // Returns a reusable fence from the pool matching `pCreateInfo`, skipping fences for which
-    // `canReuse` returns false.
-    VkFence pop(const VkFenceCreateInfo* pCreateInfo,
-                const std::function<bool(VkFence)>& canReuse = nullptr) {
+    // Returns a reusable fence from the pool matching `pCreateInfo` via `outFence`, skipping fences
+    // for which `canReuse` returns false. Propagates driver errors (such as VK_ERROR_DEVICE_LOST)
+    // instead of aborting.
+    VkResult pop(const VkFenceCreateInfo* pCreateInfo, VkFence* outFence,
+                 const std::function<bool(VkFence)>& canReuse = nullptr) {
+        *outFence = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         bool needsReset = false;
         const bool wantSignaled = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
@@ -105,6 +108,7 @@ class ExternalFencePool {
                            (!canReuse || canReuse(entry.fence));
                 });
             }
+            VkResult error = VK_SUCCESS;
             if (it == mPool.end()) {
                 it = std::find_if(mPool.begin(), mPool.end(), [&](const PooledFence& entry) {
                     if (entry.state != PooledFenceState::kPendingOrSignaled) {
@@ -116,7 +120,8 @@ class ExternalFencePool {
                     VkResult status = m_vk->vkGetFenceStatus(mDevice, entry.fence);
                     if (status != VK_SUCCESS) {
                         if (status != VK_NOT_READY) {
-                            VK_CHECK(status);
+                            error = status;
+                            return true;
                         }
 
                         // Status is valid, but fence is not yet signaled
@@ -126,8 +131,11 @@ class ExternalFencePool {
                 });
                 needsReset = !wantSignaled;
             }
+            if (error != VK_SUCCESS) {
+                return error;
+            }
             if (it == mPool.end()) {
-                return VK_NULL_HANDLE;
+                return VK_SUCCESS;
             }
 
             fence = it->fence;
@@ -135,10 +143,15 @@ class ExternalFencePool {
         }
 
         if (needsReset) {
-            VK_CHECK(m_vk->vkResetFences(mDevice, 1, &fence));
+            VkResult res = m_vk->vkResetFences(mDevice, 1, &fence);
+            if (res != VK_SUCCESS) {
+                add(fence, PooledFenceState::kPendingOrSignaled);
+                return res;
+            }
         }
 
-        return fence;
+        *outFence = fence;
+        return VK_SUCCESS;
     }
 
     bool remove(VkFence fence) {
@@ -276,6 +289,7 @@ struct AsyncDeviceWaitState {
     std::condition_variable cv;
     uint32_t activeOps = 0;
     bool closing = false;
+    std::atomic<bool> deviceLost{false};
 };
 
 struct DeviceInfo {
@@ -554,6 +568,7 @@ struct FenceInfo {
         kWaitable,      // A submission is made, or created as signaled
         kWaiting,       // Fence waitable status is acknowledged
         kDestroyed,     // Owning device is being destroyed
+        kDeviceLost,    // Owning device was lost
     };
 
     // Shared with waiters, so that they can wait for the fence to become waitable without
@@ -566,6 +581,11 @@ struct FenceInfo {
         bool isDestroyed() const {
             std::lock_guard<std::mutex> lock(mutex);
             return state == State::kDestroyed;
+        }
+
+        bool isDeviceLost() const {
+            std::lock_guard<std::mutex> lock(mutex);
+            return state == State::kDeviceLost;
         }
 
         // Blocks until `state` leaves `kNotWaitable` (or `startTime + timeoutNs` elapses).
@@ -583,8 +603,8 @@ struct FenceInfo {
                                       isReady)) {
                 return State::kNotWaitable;
             }
-            if (state == State::kDestroyed) {
-                return State::kDestroyed;
+            if (state == State::kDestroyed || state == State::kDeviceLost) {
+                return state;
             }
             state = State::kWaiting;
             return State::kWaiting;
@@ -601,6 +621,9 @@ struct FenceInfo {
         {
             std::lock_guard<std::mutex> lock(waitState->mutex);
             if (waitState->state == State::kDestroyed) {
+                return;
+            }
+            if (waitState->state == State::kDeviceLost && state != State::kDestroyed) {
                 return;
             }
             waitState->state = state;
