@@ -4010,6 +4010,12 @@ class VkDecoderGlobalState::Impl {
         // FenceInfo is kept while pooled) before destroying any fence, VkDevice, or dispatch.
         cancelAndDrainSyncFdFences(device, fenceInfos);
 
+        // Pending ops hold raw VkFence handles: wait for the device to idle and drop them
+        // before destroying any fence (live or pooled).
+        if (deviceInfo.deviceOpTracker) {
+            deviceInfo.deviceOpTracker->OnDestroyDevice();
+        }
+
         for (auto fenceInfoIt = fenceInfos.begin(); fenceInfoIt != fenceInfos.end();) {
             auto fence = fenceInfoIt->first;
             auto& fenceInfo = fenceInfoIt->second;
@@ -4024,8 +4030,6 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
-        // Should happen before destroying fences
-        deviceInfo.deviceOpTracker->OnDestroyDevice();
         deviceInfo.deviceOpTracker.reset();
 
         // Destroy pooled external fences
@@ -5465,7 +5469,10 @@ class VkDecoderGlobalState::Impl {
             VkFence reused = VK_NULL_HANDLE;
             VkResult popRes = deviceInfo->externalFencePool->pop(
                 &localCreateInfo, &reused,
-                [this](VkFence pooled) { return canRecycleExternalFence(pooled); });
+                [this](VkFence pooled) { return canRecycleExternalFence(pooled); },
+                [deviceInfo](VkFence pooled) {
+                    completePendingOpsForRecycledFence(*deviceInfo, pooled);
+                });
             if (popRes != VK_SUCCESS) {
                 if (popRes == VK_ERROR_DEVICE_LOST) {
                     markDeviceLostLocked(device);
@@ -5691,7 +5698,10 @@ class VkDecoderGlobalState::Impl {
             VkFence replacement = VK_NULL_HANDLE;
             VkResult popRes = deviceInfo->externalFencePool->pop(
                 &createInfo, &replacement,
-                [this](VkFence pooled) { return canRecycleExternalFence(pooled); });
+                [this](VkFence pooled) { return canRecycleExternalFence(pooled); },
+                [deviceInfo](VkFence pooled) {
+                    completePendingOpsForRecycledFence(*deviceInfo, pooled);
+                });
             if (popRes != VK_SUCCESS) {
                 if (popRes == VK_ERROR_DEVICE_LOST) {
                     markDeviceLostLocked(device);
@@ -6392,8 +6402,19 @@ class VkDecoderGlobalState::Impl {
             GFXSTREAM_ERROR("%s called after device destroy", __func__);
         }
 
-        if (deviceInfo.deviceOpTracker && fenceInfo.latestUse && !IsDone(*fenceInfo.latestUse)) {
-            deviceInfo.deviceOpTracker->AddPendingGarbage(*fenceInfo.latestUse, fence);
+        std::optional<DeviceOpWaitable> pendingUse;
+        if (fenceInfo.latestUse && !IsDone(*fenceInfo.latestUse)) {
+            pendingUse = *fenceInfo.latestUse;
+        } else if (deviceInfo.deviceOpTracker) {
+            pendingUse = deviceInfo.deviceOpTracker->GetPendingOpWaitableForFence(fence);
+        }
+
+        // Do not re-check !IsDone(*pendingUse) outside DeviceOpTracker::mPollFunctionsMutex: a
+        // concurrent unlocked PollAndProcessGarbage() can complete the newer waitable while an
+        // older PollFunction for `fence` remains queued. Deferring any non-empty `pendingUse`
+        // routes destruction through PollAndProcessGarbage() under mPollFunctionsMutex.
+        if (deviceInfo.deviceOpTracker && pendingUse) {
+            deviceInfo.deviceOpTracker->AddPendingGarbage(*pendingUse, fence);
             deviceInfo.deviceOpTracker->PollAndProcessGarbage();
         } else {
             deviceDispatch->vkDestroyFence(device, fence, nullptr);
@@ -13254,6 +13275,16 @@ class VkDecoderGlobalState::Impl {
         return fenceInfo.isNotWaitable()
                    ? ExternalFencePool<VulkanDispatch>::PooledFenceState::kIdleUnsignaled
                    : ExternalFencePool<VulkanDispatch>::PooledFenceState::kPendingOrSignaled;
+    }
+
+    // The pool only returns a fence that has already signaled or was never submitted, so any
+    // pending DeviceOpTracker ops polling it are complete. Completing them before vkResetFences()
+    // prevents both a concurrent vkGetFenceStatus()/vkResetFences() race and stale polling of the
+    // fence after reuse or destruction.
+    static void completePendingOpsForRecycledFence(DeviceInfo& deviceInfo, VkFence fence) {
+        if (fence != VK_NULL_HANDLE && deviceInfo.deviceOpTracker) {
+            deviceInfo.deviceOpTracker->CompletePendingOpsForFence(fence);
+        }
     }
 
     // Whether a pooled external fence can be bound to a new guest fence.

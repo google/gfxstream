@@ -2914,11 +2914,15 @@ class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {
         {
             std::lock_guard<std::mutex> lock(sFakeMutex);
             sNextFence = 0xf100'0000ULL;
+            sNextSemaphore = 0xf200'0000ULL;
             sSignaledFences.clear();
             sWaitedFences.clear();
             sDestroyedFences.clear();
+            sStatusQueriesOnDestroyedFences.clear();
+            sDestroyedSemaphores.clear();
             sDestroyedDevices.clear();
             sFakeWaitHook = nullptr;
+            sFakeGetFenceStatusHook = nullptr;
             sRealDestroyDevice =
                 deviceVk->vkDestroyDevice ? deviceVk->vkDestroyDevice : mVk->vkDestroyDevice;
         }
@@ -2929,6 +2933,8 @@ class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {
         deviceVk->vkResetFences = &fakeResetFences;
         deviceVk->vkGetFenceStatus = &fakeGetFenceStatus;
         deviceVk->vkWaitForFences = &fakeWaitForFences;
+        deviceVk->vkCreateSemaphore = &fakeCreateSemaphore;
+        deviceVk->vkDestroySemaphore = &fakeDestroySemaphore;
         deviceVk->vkQueueSubmit = &fakeQueueSubmit;
     }
 
@@ -2977,6 +2983,32 @@ class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {
         mBoxedDevice = VK_NULL_HANDLE;
     }
 
+    void destroyInstance() {
+        mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance,
+                                     nullptr);
+        mBoxedDevice = VK_NULL_HANDLE;
+        mBoxedInstance = VK_NULL_HANDLE;
+    }
+
+    Boxed<VkSemaphore> createSemaphore() {
+        VkSemaphoreCreateInfo createInfo = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+        };
+        VkSemaphore boxedSemaphore = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS,
+                  mState->on_vkCreateSemaphore(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                               &createInfo, nullptr, &boxedSemaphore));
+        return Boxed<VkSemaphore>(boxedSemaphore);
+    }
+
+    void destroySemaphore(Boxed<VkSemaphore> boxedSemaphore) {
+        mState->on_vkDestroySemaphore(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                      unbox_VkSemaphore(boxedSemaphore), nullptr);
+        delete_VkSemaphore(boxedSemaphore);
+    }
+
     VkResult resetFence(Boxed<VkFence> boxedFence) {
         VkFence fence = unbox_VkFence(boxedFence);
         return mState->on_vkResetFences(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 1,
@@ -3020,6 +3052,11 @@ class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {
         sFakeWaitHook = std::move(hook);
     }
 
+    static void setFakeGetFenceStatusHook(std::function<VkResult(VkFence)> hook) {
+        std::lock_guard<std::mutex> lock(sFakeMutex);
+        sFakeGetFenceStatusHook = std::move(hook);
+    }
+
     static std::vector<VkFence> waitedFences() {
         std::lock_guard<std::mutex> lock(sFakeMutex);
         return sWaitedFences;
@@ -3028,6 +3065,16 @@ class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {
     static std::vector<VkFence> destroyedFences() {
         std::lock_guard<std::mutex> lock(sFakeMutex);
         return sDestroyedFences;
+    }
+
+    static std::vector<VkFence> statusQueriesOnDestroyedFences() {
+        std::lock_guard<std::mutex> lock(sFakeMutex);
+        return sStatusQueriesOnDestroyedFences;
+    }
+
+    static std::vector<VkSemaphore> destroyedSemaphores() {
+        std::lock_guard<std::mutex> lock(sFakeMutex);
+        return sDestroyedSemaphores;
     }
 
     static std::vector<VkDevice> destroyedDevices() {
@@ -3072,8 +3119,32 @@ class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {
     }
 
     static VkResult fakeGetFenceStatus(VkDevice, VkFence fence) {
+        std::function<VkResult(VkFence)> statusHook;
+        {
+            std::lock_guard<std::mutex> lock(sFakeMutex);
+            if (std::find(sDestroyedFences.begin(), sDestroyedFences.end(), fence) !=
+                sDestroyedFences.end()) {
+                sStatusQueriesOnDestroyedFences.push_back(fence);
+            }
+            statusHook = sFakeGetFenceStatusHook;
+            if (!statusHook) {
+                return sSignaledFences.count(fence) ? VK_SUCCESS : VK_NOT_READY;
+            }
+        }
+        return statusHook(fence);
+    }
+
+    static VkResult fakeCreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*,
+                                        const VkAllocationCallbacks*, VkSemaphore* pSemaphore) {
         std::lock_guard<std::mutex> lock(sFakeMutex);
-        return sSignaledFences.count(fence) ? VK_SUCCESS : VK_NOT_READY;
+        *pSemaphore = reinterpret_cast<VkSemaphore>(sNextSemaphore++);
+        return VK_SUCCESS;
+    }
+
+    static void fakeDestroySemaphore(VkDevice, VkSemaphore semaphore,
+                                     const VkAllocationCallbacks*) {
+        std::lock_guard<std::mutex> lock(sFakeMutex);
+        sDestroyedSemaphores.push_back(semaphore);
     }
 
     static VkResult fakeWaitForFences(VkDevice, uint32_t fenceCount, const VkFence* pFences,
@@ -3101,11 +3172,15 @@ class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {
 
     static inline std::mutex sFakeMutex;
     static inline uint64_t sNextFence = 0xf100'0000ULL;
+    static inline uint64_t sNextSemaphore = 0xf200'0000ULL;
     static inline std::unordered_set<VkFence> sSignaledFences;
     static inline std::vector<VkFence> sWaitedFences;
     static inline std::vector<VkFence> sDestroyedFences;
+    static inline std::vector<VkFence> sStatusQueriesOnDestroyedFences;
+    static inline std::vector<VkSemaphore> sDestroyedSemaphores;
     static inline std::vector<VkDevice> sDestroyedDevices;
     static inline std::function<VkResult(VkFence)> sFakeWaitHook;
+    static inline std::function<VkResult(VkFence)> sFakeGetFenceStatusHook;
     static inline PFN_vkDestroyDevice sRealDestroyDevice = nullptr;
 };
 
@@ -3720,6 +3795,250 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, WaitForFencesDeviceLostWakesConcurre
     EXPECT_EQ(VK_ERROR_DEVICE_LOST, semWaitFuture.get());
 
     destroyFence(boxedFence);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, RecycledFenceViaCreateIsNotPolledAfterDeviceDestroy) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence recycledFence = unbox_VkFence(boxedFence);
+
+    // The submission completes after the initial poll in on_vkQueueSubmit, and the guest destroys
+    // the fence, pooling it while its DeviceOpTracker poll op is still queued.
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, recycledFence));
+    signalFence(recycledFence);
+    destroyFence(boxedFence);
+
+    // Creating a new exportable fence pops and resets the signaled fence, binding it to a new
+    // guest fence that is never submitted before teardown.
+    Boxed<VkFence> boxedFence2 = createFence(/*exportable=*/true, /*signaled=*/false);
+    ASSERT_EQ(recycledFence, unbox_VkFence(boxedFence2));
+
+    destroyDevice();
+
+    EXPECT_THAT(destroyedFences(), ::testing::Contains(recycledFence));
+    EXPECT_THAT(statusQueriesOnDestroyedFences(), ::testing::IsEmpty());
+    EXPECT_THAT(destroyedDevices(), ::testing::ElementsAre(mUnboxedDev));
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, RecycledFenceViaResetIsNotPolledAfterInstanceDestroy) {
+    Boxed<VkFence> boxedFence1 = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence recycledFence = unbox_VkFence(boxedFence1);
+    Boxed<VkFence> boxedFence2 = createFence(/*exportable=*/true, /*signaled=*/false);
+    ASSERT_NE(recycledFence, unbox_VkFence(boxedFence2));
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, recycledFence));
+    signalFence(recycledFence);
+    destroyFence(boxedFence1);
+
+    // Resetting another exportable fence swaps out its host fence and pops `recycledFence` from
+    // ExternalFencePool as its replacement (resetting it to unsignaled).
+    ASSERT_EQ(VK_SUCCESS, resetFence(boxedFence2));
+    ASSERT_EQ(recycledFence, unbox_VkFence(boxedFence2));
+
+    // Matches cleanupGuestProcess -> vkDestroyInstanceImpl -> destroyDeviceWithExclusiveInfo.
+    destroyInstance();
+
+    EXPECT_THAT(destroyedFences(), ::testing::Contains(recycledFence));
+    EXPECT_THAT(statusQueriesOnDestroyedFences(), ::testing::IsEmpty());
+    EXPECT_THAT(destroyedDevices(), ::testing::ElementsAre(mUnboxedDev));
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest,
+       RecycledFenceCompletesPendingDependentSemaphoreGarbage) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence recycledFence = unbox_VkFence(boxedFence);
+    Boxed<VkSemaphore> boxedSemaphore = createSemaphore();
+    const VkSemaphore unboxedSemaphore = unbox_VkSemaphore(boxedSemaphore);
+
+    VkSubmitInfo submitInfo = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = nullptr,
+        .waitSemaphoreCount = 0,
+        .pWaitSemaphores = nullptr,
+        .pWaitDstStageMask = nullptr,
+        .commandBufferCount = 0,
+        .pCommandBuffers = nullptr,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &unboxedSemaphore,
+    };
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 1, &submitInfo, recycledFence));
+    // Destroy semaphore while submission is still pending: deferred to DeviceOpTracker garbage.
+    destroySemaphore(boxedSemaphore);
+    EXPECT_THAT(destroyedSemaphores(), ::testing::Not(::testing::Contains(unboxedSemaphore)));
+
+    // Submission finishes and fence is destroyed (pooled) then recycled and reset to unsignaled.
+    signalFence(recycledFence);
+    destroyFence(boxedFence);
+    Boxed<VkFence> boxedFence2 = createFence(/*exportable=*/true, /*signaled=*/false);
+    ASSERT_EQ(recycledFence, unbox_VkFence(boxedFence2));
+
+    // Trigger PollAndProcessGarbage (e.g. via another submission or teardown): the pending
+    // semaphore garbage must be destroyed rather than stuck waiting on the reset fence.
+    destroyDevice();
+
+    EXPECT_THAT(destroyedSemaphores(), ::testing::Contains(unboxedSemaphore));
+    EXPECT_THAT(statusQueriesOnDestroyedFences(), ::testing::IsEmpty());
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DoubleSubmittedFenceIsNotDestroyedWhileOlderOpPending) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/false, /*signaled=*/false);
+    const VkFence fence = unbox_VkFence(boxedFence);
+
+    // Submit the same non-external fence twice without waiting/resetting so mPollFunctions holds
+    // two pending poll ops for `fence`.
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, fence));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, fence));
+
+    // During destroyFence()'s PollAndProcessGarbage(), simulate the fence signaling between
+    // polling the older op (VK_NOT_READY) and the newer op (VK_SUCCESS).
+    int statusCalls = 0;
+    setFakeGetFenceStatusHook([&](VkFence) {
+        ++statusCalls;
+        return statusCalls == 1 ? VK_NOT_READY : VK_SUCCESS;
+    });
+    destroyFence(boxedFence);
+    EXPECT_THAT(destroyedFences(), ::testing::Not(::testing::Contains(fence)));
+
+    // Trigger another poll (via device teardown) so the older op finishes and destroys `fence`
+    // without ever polling a destroyed fence handle.
+    destroyDevice();
+
+    EXPECT_THAT(destroyedFences(), ::testing::Contains(fence));
+    EXPECT_THAT(statusQueriesOnDestroyedFences(), ::testing::IsEmpty());
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest,
+       DestroyFenceDefersWhenLatestUseDoneButOlderOpRemainsQueued) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/false, /*signaled=*/false);
+    const VkFence fence = unbox_VkFence(boxedFence);
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, fence));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, fence));
+
+    // Poll via an unrelated submit where op1 returns VK_NOT_READY and op2 (fenceInfo.latestUse)
+    // completes, leaving only op1 in mPollFunctions while IsDone(*fenceInfo.latestUse) is true.
+    std::atomic<int> fenceStatusCalls{0};
+    std::atomic<bool> allowOp1Done{false};
+    struct HookReset {
+        ~HookReset() { setFakeGetFenceStatusHook({}); }
+    } hookReset;
+    setFakeGetFenceStatusHook([&](VkFence queried) {
+        if (queried != fence) {
+            return VK_SUCCESS;
+        }
+        const int call = ++fenceStatusCalls;
+        if (call == 2) {
+            return VK_SUCCESS;
+        }
+        return allowOp1Done.load(std::memory_order_acquire) ? VK_SUCCESS : VK_NOT_READY;
+    });
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, VK_NULL_HANDLE));
+
+    // destroyFence() must fall back to GetPendingOpWaitableForFence() and keep `fence` alive while
+    // op1 remains pending.
+    destroyFence(boxedFence);
+    EXPECT_THAT(destroyedFences(), ::testing::Not(::testing::Contains(fence)));
+    EXPECT_THAT(statusQueriesOnDestroyedFences(), ::testing::IsEmpty());
+
+    // Once op1 finishes, `fence` is destroyed cleanly without ever polling a destroyed handle.
+    allowOp1Done.store(true, std::memory_order_release);
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, VK_NULL_HANDLE));
+    EXPECT_THAT(destroyedFences(), ::testing::Contains(fence));
+    EXPECT_THAT(statusQueriesOnDestroyedFences(), ::testing::IsEmpty());
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest,
+       ConcurrentPollAndDestroyDoubleSubmittedFenceNeverPollsDestroyedFence) {
+    // Race unlocked PollAndProcessGarbage() (in on_vkQueueSubmit) completing the newer op2 while
+    // older op1 remains pending against on_vkDestroyFence() resolving `pendingUse`.
+    constexpr int kIterations = 256;
+    for (int iter = 0; iter < kIterations; ++iter) {
+        Boxed<VkFence> boxedFence = createFence(/*exportable=*/false, /*signaled=*/false);
+        const VkFence fence = unbox_VkFence(boxedFence);
+
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedQueue, 0, nullptr, fence));
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedQueue, 0, nullptr, fence));
+
+        std::atomic<int> fenceStatusCalls{0};
+        std::atomic<bool> startDestroy{false};
+        std::atomic<bool> allowOp1Done{false};
+        struct HookReset {
+            ~HookReset() { setFakeGetFenceStatusHook({}); }
+        } hookReset;
+        setFakeGetFenceStatusHook([&](VkFence queried) {
+            if (queried != fence) {
+                return VK_SUCCESS;
+            }
+            const int call = ++fenceStatusCalls;
+            if (call == 1) {
+                // Leave op1 pending in mPollFunctions and release destroyFence so it races op2's
+                // completion across the two IsDone() checks in destroyFenceWithExclusiveInfo().
+                startDestroy.store(true, std::memory_order_release);
+                return VK_NOT_READY;
+            }
+            if (call == 2) {
+                for (volatile int spin = 0; spin < (iter % 64) * 32; ++spin) {
+                }
+                return VK_SUCCESS;
+            }
+            return allowOp1Done.load(std::memory_order_acquire) ? VK_SUCCESS : VK_NOT_READY;
+        });
+
+        std::thread submitter([&] {
+            gfxstream::base::BumpPool threadPool;
+            EXPECT_EQ(VK_SUCCESS,
+                      mState->on_vkQueueSubmit(&threadPool, kInvalidSnapshotApiCallHandle,
+                                               mBoxedQueue, 0, nullptr, VK_NULL_HANDLE));
+        });
+        std::thread destroyer([&] {
+            while (!startDestroy.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            gfxstream::base::BumpPool threadPool;
+            mState->on_vkDestroyFence(&threadPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                      fence, nullptr);
+            delete_VkFence(boxedFence);
+        });
+
+        submitter.join();
+        destroyer.join();
+
+        ASSERT_THAT(statusQueriesOnDestroyedFences(), ::testing::IsEmpty()) << "iter=" << iter;
+
+        allowOp1Done.store(true, std::memory_order_release);
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedQueue, 0, nullptr, VK_NULL_HANDLE));
+
+        ASSERT_THAT(destroyedFences(), ::testing::Contains(fence)) << "iter=" << iter;
+        ASSERT_THAT(statusQueriesOnDestroyedFences(), ::testing::IsEmpty()) << "iter=" << iter;
+    }
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest,
+       LiveSubmittedUnsignaledFenceIsDestroyedCleanlyOnDeviceTeardown) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/false, /*signaled=*/false);
+    const VkFence fence = unbox_VkFence(boxedFence);
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, fence));
+
+    // Device teardown must run OnDestroyDevice() before destroying fences so the pending op is
+    // dropped first and `fence` is destroyed directly rather than deferred and leaked.
+    destroyDevice();
+
+    EXPECT_THAT(destroyedFences(), ::testing::Contains(fence));
+    EXPECT_THAT(statusQueriesOnDestroyedFences(), ::testing::IsEmpty());
+    EXPECT_THAT(destroyedDevices(), ::testing::ElementsAre(mUnboxedDev));
 }
 
 std::vector<uint8_t> makeBindImageMemoryPacket(bool withSeqno, uint64_t boxedDevice,

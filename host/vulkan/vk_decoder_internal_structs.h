@@ -91,10 +91,12 @@ class ExternalFencePool {
     }
 
     // Returns a reusable fence from the pool matching `pCreateInfo` via `outFence`, skipping fences
-    // for which `canReuse` returns false. Propagates driver errors (such as VK_ERROR_DEVICE_LOST)
-    // instead of aborting.
+    // for which `canReuse` returns false. If `onBeforeReuse` is provided, it is invoked after
+    // removing the fence from the pool and before resetting it. Propagates driver errors (such as
+    // VK_ERROR_DEVICE_LOST) instead of aborting.
     VkResult pop(const VkFenceCreateInfo* pCreateInfo, VkFence* outFence,
-                 const std::function<bool(VkFence)>& canReuse = nullptr) {
+                 const std::function<bool(VkFence)>& canReuse = nullptr,
+                 const std::function<void(VkFence)>& onBeforeReuse = nullptr) {
         *outFence = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         bool needsReset = false;
@@ -140,6 +142,10 @@ class ExternalFencePool {
 
             fence = it->fence;
             mPool.erase(it);
+        }
+
+        if (onBeforeReuse) {
+            onBeforeReuse(fence);
         }
 
         if (needsReset) {
