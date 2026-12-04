@@ -4643,7 +4643,7 @@ void FrameBuffer::Impl::registerVulkanInstance(uint64_t id, std::string_view app
         if (position != std::string::npos) {
             process_name = process_name.substr(0, position);
         }
-    } else if(appName) {
+    } else if(appName.size()) {
         process_name = std::string(appName);
     }
     get_gfxstream_vm_operations().register_vulkan_instance(id, process_name.c_str());
@@ -5417,7 +5417,7 @@ void FrameBuffer::setDisplayLayout(int screenWidth, int screenHeight, const Rect
 
 #ifdef CONFIG_AEMU
 void FrameBuffer::registerVulkanInstance(uint64_t id, const char* appName) const {
-    mImpl->registerVulkanInstance(id, appName);
+    mImpl->registerVulkanInstance(id, appName ? appName : "");
 }
 
 void FrameBuffer::unregisterVulkanInstance(uint64_t id) const {

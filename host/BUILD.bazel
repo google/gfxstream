@@ -69,7 +69,6 @@ cc_library(
         "buffer.cpp",
         "buffer.h",
         "channel_stream.cpp",
-        "channel_stream.h",
         "color_buffer.cpp",
         "color_buffer.h",
         "frame_buffer.cpp",
@@ -92,6 +91,7 @@ cc_library(
         "vsync_thread.cpp",
     ],
     hdrs = [
+        "channel_stream.h",
         "color_buffer.h",
         "frame_buffer.h",
         "read_buffer.h",

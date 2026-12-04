@@ -3459,7 +3459,7 @@ class FrameBufferGuestVulkanOnlyTest : public ::testing::Test {
         }
     }
 
-    bool initFrameBuffer(int width, int height, bool vulkanNativeSwapchain = true) {
+    bool initFrameBuffer(int width, int height, bool vulkanNativeSwapchain = false) {
         FeatureSet features = {};
         features.Vulkan.setEnabled(true);
         features.GuestVulkanOnly.setEnabled(true);

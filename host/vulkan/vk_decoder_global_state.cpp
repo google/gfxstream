@@ -440,7 +440,11 @@ class VkDecoderGlobalState::Impl {
     bool vkCleanupEnabled() const { return mVkCleanupEnabled; }
 
     const gfxstream::host::FeatureSet& getFeatures() const {
+#ifdef CONFIG_AEMU
         return m_vkEmulation ? m_vkEmulation->getFeatures() : mTestFeatures;
+#else
+        return m_vkEmulation->getFeatures();
+#endif
     }
 
     void loadEvents(gfxstream::Stream* stream) REQUIRES(mMutex) {
@@ -2817,6 +2821,7 @@ class VkDecoderGlobalState::Impl {
                                }),
                 properties.end());
         }
+
         // Add in emulated extensions:
 
 #if defined(_WIN32)
@@ -14337,6 +14342,8 @@ class VkDecoderGlobalState::Impl {
             // it's important to idle the device before destroying it!
             VkResult res = deviceDispatch->vkDeviceWaitIdle(device);
 
+            // cancelSyncFdFences() above marked this device's fences kDestroyed, which wakes
+            // every waiter on their FenceInfo::WaitState. Wait for the async device waits.
             if (deviceInfo.asyncWaitState) {
                 std::unique_lock<std::mutex> waitLock(deviceInfo.asyncWaitState->mutex);
                 deviceInfo.asyncWaitState->cv.wait(
@@ -14597,7 +14604,6 @@ class VkDecoderGlobalState::Impl {
 
     VulkanDispatch* m_vk;
     VkEmulation* m_vkEmulation;
-    gfxstream::host::FeatureSet mTestFeatures{};
     VkMemoryAllocationHelper mMemoryAllocationHelper;
     gfxstream::host::RenderDocWithMultipleVkInstances* mRenderDocWithMultipleVkInstances = nullptr;
     bool mSnapshotsEnabled = false;
@@ -14867,14 +14873,22 @@ class VkDecoderGlobalState::Impl {
     std::unordered_map<LinearImageCreateInfo, LinearImageProperties, LinearImageCreateInfo::Hash>
         mLinearImageProperties GUARDED_BY(mMutex);
 
+#ifdef CONFIG_AEMU
+    // Temporary hook for studio-only vk_decoder_global_state_internal_unittest.cpp.
+    struct InternalTestTag {};
+    explicit Impl(InternalTestTag) : m_vk(vkDispatch()), m_vkEmulation(nullptr) {}
+    friend struct VkDecoderGlobalStateInternalTestPeer;
+
     gfxstream::host::FeatureSet mTestFeatures;
+#endif
 };
 
-VkDecoderGlobalState::VkDecoderGlobalState() : mImpl(new VkDecoderGlobalState::Impl()) {}
-
 VkDecoderGlobalState::VkDecoderGlobalState(VkEmulation* emulation)
-    : mImpl(emulation ? new VkDecoderGlobalState::Impl(emulation)
-                      : new VkDecoderGlobalState::Impl()) {}
+    : mImpl(new VkDecoderGlobalState::Impl(emulation)) {}
+
+#ifdef CONFIG_AEMU
+VkDecoderGlobalState::VkDecoderGlobalState(std::unique_ptr<Impl> impl) : mImpl(std::move(impl)) {}
+#endif
 
 VkDecoderGlobalState::~VkDecoderGlobalState() = default;
 
@@ -16656,6 +16670,8 @@ VkResult VkDecoderGlobalState::waitForSyncFdFence(const SyncFdFence& fence, uint
 
 VkResult VkDecoderGlobalState::waitForExportedSemaphoreSync(Boxed<VkDevice> boxed_device,
                                                             uint64_t syncId, uint64_t timeout) {
+    // A boxed VkFence is never a sync id: on_vkGetSemaphoreGOOGLE() rejects those, and
+    // VkFence exports are waited on with acquireSyncFdFence() / waitForSyncFdFence().
     if (syncId == 0 || BoxedHandleManager::Store::EM::getHandleType(syncId) == Tag_VkFence) {
         return VK_SUCCESS;
     }

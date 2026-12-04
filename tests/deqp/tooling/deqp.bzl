@@ -31,12 +31,12 @@ def gfxstream_deqp_vk_test(
 
     host_driver_args = select({
         "//common/testenv:graphics_test_environment_gles_angle_vulkan_lavapipe": [
-            "--host_drivers_dir=$(location //common/testenv:graphics_test_environment_drivers)",
-            "--host_vulkan_driver_manifest=$(location //common/testenv:graphics_test_environment_drivers)/vk_lavapipe_icd.json",
+            "--host_drivers_dir=$(rootpath //common/testenv:graphics_test_environment_drivers)",
+            "--host_vulkan_driver_manifest=$(rootpath //common/testenv:graphics_test_environment_drivers)/vk_lavapipe_icd.json",
         ],
         "//common/testenv:graphics_test_environment_gles_angle_vulkan_swiftshader": [
-            "--host_drivers_dir=$(location //common/testenv:graphics_test_environment_drivers)",
-            "--host_vulkan_driver_manifest=$(location //common/testenv:graphics_test_environment_drivers)/vk_swiftshader_icd.json",
+            "--host_drivers_dir=$(rootpath //common/testenv:graphics_test_environment_drivers)",
+            "--host_vulkan_driver_manifest=$(rootpath //common/testenv:graphics_test_environment_drivers)/vk_swiftshader_icd.json",
         ],
         "//conditions:default": [],
     })
@@ -55,11 +55,11 @@ def gfxstream_deqp_vk_test(
         name = name,
         srcs = ["//tests/deqp/tooling:deqp_wrapper.sh"],
         args = [
-            "--deqp_binary=$(location @deqp//:deqp-vk)",
-            "--deqp_caselist_file=$(location " + caselist_file + ")",
-            "--deqp_qpa_to_test_xml=$(location //tests/deqp/tooling:deqp_qpa_to_test_xml_main)",
-            "--kumquat_binary=$(location @rutabaga//:rutabaga_gfx_kumquat_server)",
-            "--vulkan_driver=$(location " + vulkan_driver + ")",
+            "--deqp_binary=$(rootpath @deqp//:deqp-vk)",
+            "--deqp_caselist_file=$(rootpath " + caselist_file + ")",
+            "--deqp_qpa_to_test_xml=$(rootpath //tests/deqp/tooling:deqp_qpa_to_test_xml_main)",
+            "--kumquat_binary=$(rootpath @rutabaga//:rutabaga_gfx_kumquat_server)",
+            "--vulkan_driver=$(rootpath " + vulkan_driver + ")",
         ] + host_driver_args,
         data = [
             caselist_file,
