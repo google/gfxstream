@@ -15,7 +15,7 @@
 #include "virtio_gpu_resource.h"
 
 #if defined(__ANDROID__)
-#include <vndk/hardware_buffer.h>
+#include <android/hardware_buffer.h>
 #endif
 #include <drm/drm_fourcc.h>
 
@@ -156,7 +156,7 @@ std::optional<AhbDrmFormatInfo> GetAhbDrmFormatInfo(uint32_t ahbFormat) {
             return AhbDrmFormatInfo{DRM_FORMAT_BGR888, 3};
         case AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM:
             return AhbDrmFormatInfo{DRM_FORMAT_RGB565, 2};
-        case AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM:
+        case 5:  // AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM (VNDK / HAL_PIXEL_FORMAT_BGRA_8888)
             return AhbDrmFormatInfo{DRM_FORMAT_ARGB8888, 4};
         case AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT:
             return AhbDrmFormatInfo{DRM_FORMAT_ABGR16161616F, 8};

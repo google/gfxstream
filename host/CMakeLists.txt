@@ -367,6 +367,49 @@ endfunction()
             Vulkan_unittests
             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
+    if (CONFIG_AEMU)
+        # Temporary studio-only internal-state tests for VkDecoderGlobalState::Impl.
+        # Built as a separate executable so including vk_decoder_global_state.cpp
+        # does not collide with vk_decoder_global_state_unittest.cpp or
+        # gfxstream-vulkan-server symbols.
+        add_executable(
+            VkDecoderGlobalStateInternal_unittests
+            vulkan/vk_decoder_global_state_internal_unittest.cpp
+        )
+        target_link_libraries(
+            VkDecoderGlobalStateInternal_unittests
+            PRIVATE
+            gfxstream_backend_static
+            gfxstream_common_base
+            gfxstream_common_testenv
+            gfxstream_host_testing_oswindow_support
+            gfxstream_host_testing_support
+            gfxstream-vulkan-server
+            gtest
+            gtest_main
+            gmock)
+        if (APPLE)
+            target_compile_definitions(
+                VkDecoderGlobalStateInternal_unittests
+                PRIVATE
+                -DVK_USE_PLATFORM_METAL_EXT)
+            target_link_libraries(
+                VkDecoderGlobalStateInternal_unittests
+                PUBLIC
+                "-framework AppKit"
+                "-framework OpenGL")
+        elseif (QNX)
+            target_compile_definitions(
+                VkDecoderGlobalStateInternal_unittests PRIVATE -DVK_USE_PLATFORM_SCREEN_QNX)
+        elseif (UNIX)
+            target_compile_definitions(
+                VkDecoderGlobalStateInternal_unittests PRIVATE -DVK_USE_PLATFORM_XCB_KHR)
+        endif()
+        discover_tests(
+                VkDecoderGlobalStateInternal_unittests
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    endif()
+
 
     file(GLOB Vulkan_unittests_datafiles "vulkan/testdata/*.png")
     add_custom_command(TARGET Vulkan_unittests POST_BUILD

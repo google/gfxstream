@@ -87,18 +87,6 @@ constexpr size_t kPageSize = 1u << kPageBits;
 
 static std::optional<std::string> sMemoryLogPath = std::nullopt;
 
-const char* string_AstcEmulationMode(AstcEmulationMode mode) {
-    switch (mode) {
-        case AstcEmulationMode::Disabled:
-            return "Disabled";
-        case AstcEmulationMode::Cpu:
-            return "Cpu";
-        case AstcEmulationMode::Gpu:
-            return "Gpu";
-    }
-    return "Unknown";
-}
-
 static bool readbackFromR8G8B8A8WithFormatChange(const uint8_t* srcRgba, GfxstreamFormat dstFormat, int width,
                                  int height, void* outPixels) {
     if (dstFormat == GfxstreamFormat::R8G8B8_UNORM) {
