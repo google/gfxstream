@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -34,6 +35,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
+#include <vector>
 
 #include "vk_vvl_configuration.h"
 
@@ -236,6 +238,9 @@ struct MemoryInfo {
     // ColorBuffer, provided via vkAllocateMemory().
     std::optional<HandleType> boundColorBuffer;
     std::unordered_map<VkImage, BoundMemoryRange> optimalImageMemoryRanges;
+    // Waitables for in-flight submissions using a ShadowedImageMemory's linearImage backed by
+    // this VkDeviceMemory, so vkFreeMemory is deferred until those submissions complete.
+    std::vector<DeviceOpWaitable> pendingUses;
 };
 
 // to track VkEvent states
@@ -303,6 +308,22 @@ struct AsyncDeviceWaitState {
     std::atomic<bool> deviceLost{false};
 };
 
+// Per-queue-family pool of one-time command buffers used to prepend/append ShadowedImageMemory
+// acquire/release copies (linearImage <-> optimalImage) in on_vkQueueSubmit() when a consumer
+// reads or writes a shadowed image without an inline pipeline barrier.
+struct ShadowSyncCommandPool {
+    struct InFlightCommandBuffer {
+        VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
+        DeviceOpWaitable completion;
+    };
+
+    std::mutex mutex;
+    bool destroyed = false;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    std::deque<InFlightCommandBuffer> inFlight;
+    std::vector<VkCommandBuffer> freeList;
+};
+
 struct DeviceInfo {
     std::unordered_map<uint32_t, std::vector<VkQueue>> queues;
     std::vector<std::string> enabledExtensionNames;
@@ -319,6 +340,8 @@ struct DeviceInfo {
     std::unique_ptr<GpuDecompressionPipelineManager> decompPipelines = nullptr;
     DeviceOpTrackerPtr deviceOpTracker = nullptr;
     std::shared_ptr<AsyncDeviceWaitState> asyncWaitState = std::make_shared<AsyncDeviceWaitState>();
+    // Keyed by queueFamilyIndex; lazily created on demand when shadowed images are synced.
+    std::unordered_map<uint32_t, std::shared_ptr<ShadowSyncCommandPool>> shadowSyncPools;
     std::optional<uint32_t> virtioGpuContextId;
     uint32_t maxImageDimension2D = 0;  // Physical device limit cached for efficient validation
     // Host-mapped allocations tracked for emulated-coherent cache maintenance.
@@ -342,6 +365,16 @@ struct PhysicalQueuePendingOps {
         std::vector<VkSubmitInfo> mSubmitInfos;
         std::vector<VkSubmitInfo2> mSubmitInfo2s;
         VkFence mFence;
+        DeviceOpWaitable mCompletion;
+        // Invoked if this deferred call is discarded/aborted before reaching host vkQueueSubmit,
+        // so its DeviceOpWaitable completes and any tracker-owned fence is destroyed.
+        std::function<void()> mOnAborted;
+
+        ~DeferredSubmitCall() {
+            if (mOnAborted) {
+                mOnAborted();
+            }
+        }
 
         bool addSubmitInfo(const VkSubmitInfo& submit) {
             VkSubmitInfo submitInfoCopied;
@@ -504,6 +537,10 @@ struct ImageInfo {
         // The Gfxstream-created VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT memory bound to
         // `optimalImage` used for rendering-to and sampling-from.
         VkDeviceMemory optimalImageMemory = VK_NULL_HANDLE;
+
+        // Waitables for all in-flight host queue submissions (or deferred virtual-queue submits)
+        // that referenced `linearImage` or `optimalImage` in a shadow sync or guest command buffer.
+        std::vector<DeviceOpWaitable> pendingUses;
     };
     struct NormalImageMemory {
         VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -735,6 +772,8 @@ struct DescriptorSetLayoutInfo {
     VkDescriptorSetLayoutCreateInfo createInfo;
     std::vector<VkDescriptorSetLayoutBinding> bindings;
     std::vector<VkDescriptorBindingFlags> bindingFlags;
+    bool hasUpdateAfterBind = false;
+    bool hasUpdateAfterBindStorageImage = false;
 };
 
 struct DescriptorUpdateTemplateInfo {
@@ -826,13 +865,24 @@ struct DescriptorSetInfo {
         std::optional<HandleType> boundColorBuffer;
     };
 
+    struct ShadowedImageBinding {
+        VkImage image = VK_NULL_HANDLE;
+        VkDescriptorType descriptorType = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+        std::weak_ptr<bool> imageViewAlive;
+    };
+
     VkDevice device;
     VkDescriptorPool pool;
     VkDescriptorSetLayout unboxedLayout = 0;
+    bool hasUpdateAfterBind = false;
+    bool hasUpdateAfterBindStorageImage = false;
     std::vector<std::unordered_map<uint32_t, DescriptorWrite>> allWrites;
     std::vector<uint32_t> bindingDescriptorCounts;
     std::vector<VkDescriptorType> bindingDescriptorTypes;
     std::vector<VkDescriptorSetLayoutBinding> bindings;
+    // Keyed by ((uint64_t)bindingIndex << 32) | arrayElementIndex; only populated for
+    // ShadowedImageMemory targets so vkQueueSubmit does not scan bindless descriptor arrays.
+    std::unordered_map<uint64_t, ShadowedImageBinding> shadowedImageWrites;
 };
 
 struct ShaderModuleInfo {
@@ -875,12 +925,85 @@ struct FramebufferInfo {
 
 typedef std::function<void()> PreprocessFunc;
 struct CommandBufferInfo {
+    struct ShadowSyncEvent {
+        enum class Type : uint8_t {
+            kAcquireBarrier,
+            kReleaseFlush,
+            kReadImage,
+            kBindDescriptorSet,
+            kExecuteSecondary,
+            kOptimalLayout,
+            kLinearLayout,
+            kRearmStorageImage,
+        };
+        Type type = Type::kAcquireBarrier;
+        union {
+            VkImage image;
+            VkDescriptorSet descriptorSet;
+            VkCommandBuffer subCmd;
+        };
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        static ShadowSyncEvent AcquireBarrier(VkImage img) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kAcquireBarrier;
+            ev.image = img;
+            return ev;
+        }
+        static ShadowSyncEvent ReleaseFlush(VkImage img) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kReleaseFlush;
+            ev.image = img;
+            return ev;
+        }
+        static ShadowSyncEvent ReadImage(VkImage img) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kReadImage;
+            ev.image = img;
+            return ev;
+        }
+        static ShadowSyncEvent BindDescriptorSet(VkDescriptorSet ds) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kBindDescriptorSet;
+            ev.descriptorSet = ds;
+            return ev;
+        }
+        static ShadowSyncEvent ExecuteSecondary(VkCommandBuffer cb) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kExecuteSecondary;
+            ev.subCmd = cb;
+            return ev;
+        }
+        static ShadowSyncEvent OptimalLayout(VkImage img, VkImageLayout newLayout) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kOptimalLayout;
+            ev.image = img;
+            ev.layout = newLayout;
+            return ev;
+        }
+        static ShadowSyncEvent LinearLayout(VkImage img, VkImageLayout newLayout) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kLinearLayout;
+            ev.image = img;
+            ev.layout = newLayout;
+            return ev;
+        }
+        static ShadowSyncEvent RearmStorageImage(VkImage img) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kRearmStorageImage;
+            ev.image = img;
+            return ev;
+        }
+    };
+
     std::vector<PreprocessFunc> preprocessFuncs = {};
     std::vector<VkCommandBuffer> subCmds = {};
     VkDevice device = VK_NULL_HANDLE;
     VkCommandPool cmdPool = VK_NULL_HANDLE;
     Boxed<VkCommandBuffer> boxed;
     DebugUtilsHelper debugUtilsHelper = DebugUtilsHelper::withUtilsDisabled();
+    bool inRenderPassContinue = false;
+    bool hasBoundUpdateAfterBindStorageImage = false;
 
     // Most recently bound compute pipeline and descriptor sets. We save it here so that we can
     // restore it after doing emulated texture decompression.
@@ -892,7 +1015,17 @@ struct CommandBufferInfo {
     std::vector<uint32_t> dynamicOffsets;
     std::unordered_set<HandleType> acquiredColorBuffers;
     std::unordered_set<HandleType> releasedColorBuffers;
+    // Shadowed images rendered as color attachments in a render pass / dynamic rendering.
     std::unordered_set<VkImage> renderedShadowImages;
+    // Shadowed images written by transfer copy ops.
+    std::unordered_set<VkImage> writtenShadowImages;
+    // Shadowed images bound via VK_DESCRIPTOR_TYPE_STORAGE_IMAGE descriptors.
+    std::unordered_set<VkImage> storageBoundShadowImages;
+    // Shadowed images already flushed (optimalImage -> linearImage) in this command buffer.
+    std::unordered_set<VkImage> flushedShadowImages;
+    std::unordered_set<VkImage> acquiredShadowImages;
+    std::unordered_set<VkImage> readShadowImages;
+    std::vector<ShadowSyncEvent> shadowSyncEvents;
     std::unordered_map<HandleType, VkImageLayout> cbLayouts;
     std::unordered_map<VkImage, VkImageLayout> imageLayouts;
     std::unordered_map<VkImage, VkImageLayout> shadowLinearImageLayouts;
@@ -902,6 +1035,8 @@ struct CommandBufferInfo {
 
     void reset() {
         subCmds.clear();
+        inRenderPassContinue = false;
+        hasBoundUpdateAfterBindStorageImage = false;
         computePipeline = VK_NULL_HANDLE;
         firstSet = 0;
         descriptorLayout = VK_NULL_HANDLE;
@@ -911,6 +1046,12 @@ struct CommandBufferInfo {
         acquiredColorBuffers.clear();
         releasedColorBuffers.clear();
         renderedShadowImages.clear();
+        writtenShadowImages.clear();
+        storageBoundShadowImages.clear();
+        flushedShadowImages.clear();
+        acquiredShadowImages.clear();
+        readShadowImages.clear();
+        shadowSyncEvents.clear();
         cbLayouts.clear();
         imageLayouts.clear();
         shadowLinearImageLayouts.clear();

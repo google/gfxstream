@@ -45,6 +45,12 @@ protected:
         MOCK_METHOD(void, vkDestroySemaphore,
                     (VkDevice device, VkSemaphore semaphore,
                      const VkAllocationCallbacks* pAllocator));
+        MOCK_METHOD(void, vkDestroyImage,
+                    (VkDevice device, VkImage image,
+                     const VkAllocationCallbacks* pAllocator));
+        MOCK_METHOD(void, vkFreeMemory,
+                    (VkDevice device, VkDeviceMemory memory,
+                     const VkAllocationCallbacks* pAllocator));
         MOCK_METHOD(VkResult, vkGetFenceStatus,
                     (VkDevice device, VkFence fence));
         MOCK_METHOD(VkResult, vkDeviceWaitIdle, (VkDevice device));
@@ -71,6 +77,18 @@ protected:
                                           const VkAllocationCallbacks* pAllocator) {
             if (sMockDispatch) {
                 sMockDispatch->vkDestroySemaphore(device, semaphore, pAllocator);
+            }
+        };
+        mDispatch.vkDestroyImage = [](VkDevice device, VkImage image,
+                                      const VkAllocationCallbacks* pAllocator) {
+            if (sMockDispatch) {
+                sMockDispatch->vkDestroyImage(device, image, pAllocator);
+            }
+        };
+        mDispatch.vkFreeMemory = [](VkDevice device, VkDeviceMemory memory,
+                                    const VkAllocationCallbacks* pAllocator) {
+            if (sMockDispatch) {
+                sMockDispatch->vkFreeMemory(device, memory, pAllocator);
             }
         };
         mDispatch.vkGetFenceStatus = [](VkDevice device, VkFence fence) -> VkResult {
@@ -357,6 +375,190 @@ TEST_F(DeviceOpTrackerTest, PendingFenceGarbagePastTimeoutNotDestroyedWhileOpSti
 
     EXPECT_CALL(mMockDispatch, vkGetFenceStatus(mDevice, guestFence)).WillOnce(Return(VK_SUCCESS));
     tracker.OnDestroyDevice();
+}
+
+TEST_F(DeviceOpTrackerTest, AddPendingGarbageDestroysImagesAndFreesMemoryWhenDone) {
+    VkFence createdFence = reinterpret_cast<VkFence>(0x1234'0000);
+    VkImage linearImg = reinterpret_cast<VkImage>(0x3333'0000);
+    VkImage optimalImg = reinterpret_cast<VkImage>(0x4444'0000);
+    VkDeviceMemory optimalMem = reinterpret_cast<VkDeviceMemory>(0x5555'0000);
+
+    DeviceOpTracker tracker(mDevice, &mDispatch);
+    DeviceOpWaitable waitable;
+    {
+        DeviceOpBuilder builder(tracker);
+        VkFence usedFence = builder.CreateFenceForOp();
+        waitable = builder.OnQueueSubmittedWithFence(usedFence);
+    }
+
+    tracker.AddPendingGarbage(waitable, linearImg);
+    tracker.AddPendingGarbage(waitable, optimalImg);
+    tracker.AddPendingGarbage(waitable, optimalMem);
+
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(mDevice, createdFence))
+        .WillOnce(Return(VK_NOT_READY));
+    EXPECT_CALL(mMockDispatch, vkDestroyImage(_, _, _)).Times(0);
+    EXPECT_CALL(mMockDispatch, vkFreeMemory(_, _, _)).Times(0);
+    tracker.PollAndProcessGarbage();
+
+    {
+        ::testing::InSequence seq;
+        EXPECT_CALL(mMockDispatch, vkGetFenceStatus(mDevice, createdFence))
+            .WillOnce(Return(VK_SUCCESS));
+        EXPECT_CALL(mMockDispatch, vkDestroyFence(mDevice, createdFence, nullptr)).Times(1);
+        EXPECT_CALL(mMockDispatch, vkDestroyImage(mDevice, linearImg, nullptr)).Times(1);
+        EXPECT_CALL(mMockDispatch, vkDestroyImage(mDevice, optimalImg, nullptr)).Times(1);
+        EXPECT_CALL(mMockDispatch, vkFreeMemory(mDevice, optimalMem, nullptr)).Times(1);
+    }
+    tracker.PollAndProcessGarbage();
+    EXPECT_TRUE(IsDone(waitable));
+}
+
+TEST_F(DeviceOpTrackerTest, AddPendingGarbageWaitsForAllWaitablesBeforeDestroyingImageAndMemory) {
+    VkImage img = reinterpret_cast<VkImage>(0x3333'0001);
+    VkDeviceMemory mem = reinterpret_cast<VkDeviceMemory>(0x5555'0001);
+
+    std::promise<void> slowQueuePromise;
+    std::promise<void> fastQueuePromise;
+    DeviceOpWaitable slowWaitable = slowQueuePromise.get_future().share();
+    DeviceOpWaitable fastWaitable = fastQueuePromise.get_future().share();
+
+    DeviceOpTracker tracker(mDevice, &mDispatch);
+    tracker.AddPendingGarbage({slowWaitable, fastWaitable}, img);
+    tracker.AddPendingGarbage({slowWaitable, fastWaitable}, mem);
+
+    // Complete the newer/faster queue first: image and memory must remain alive while slowWaitable
+    // is still pending.
+    fastQueuePromise.set_value();
+    EXPECT_CALL(mMockDispatch, vkDestroyImage(_, _, _)).Times(0);
+    EXPECT_CALL(mMockDispatch, vkFreeMemory(_, _, _)).Times(0);
+    tracker.PollAndProcessGarbage();
+
+    // Once all waitables complete, both image and memory are destroyed.
+    slowQueuePromise.set_value();
+    EXPECT_CALL(mMockDispatch, vkDestroyImage(mDevice, img, nullptr)).Times(1);
+    EXPECT_CALL(mMockDispatch, vkFreeMemory(mDevice, mem, nullptr)).Times(1);
+    tracker.PollAndProcessGarbage();
+}
+
+TEST_F(DeviceOpTrackerTest, OnQueueDeferredWithFenceAbortCallbackRetiresWaitableAndDestroysFence) {
+    VkFence createdFence = reinterpret_cast<VkFence>(0x1234'0000);
+    VkImage img = reinterpret_cast<VkImage>(0x3333'0002);
+    EXPECT_CALL(mMockDispatch, vkCreateFence(mDevice, _, _, _)).Times(1);
+
+    DeviceOpTracker tracker(mDevice, &mDispatch);
+    DeviceOpWaitable waitable;
+    std::function<void()> abortFn;
+    {
+        DeviceOpBuilder builder(tracker);
+        VkFence usedFence = builder.CreateFenceForOp();
+        ASSERT_EQ(usedFence, createdFence);
+        waitable = builder.OnQueueDeferredWithFence(usedFence, &abortFn);
+    }
+    tracker.AddPendingGarbage(waitable, img);
+    EXPECT_FALSE(IsDone(waitable));
+
+    // Abort deferred dispatch before it reaches host vkQueueSubmit: synthetic fence must be
+    // destroyed immediately, waitable must become ready, and subsequent PollAndProcessGarbage must
+    // destroy dependent garbage without polling vkGetFenceStatus.
+    EXPECT_CALL(mMockDispatch, vkDestroyFence(mDevice, createdFence, nullptr)).Times(1);
+    ASSERT_TRUE(static_cast<bool>(abortFn));
+    abortFn();
+    EXPECT_TRUE(IsDone(waitable));
+
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, _)).Times(0);
+    EXPECT_CALL(mMockDispatch, vkDestroyImage(mDevice, img, nullptr)).Times(1);
+    tracker.PollAndProcessGarbage();
+}
+
+TEST_F(DeviceOpTrackerTest, OnQueueDeferredWithFencePollHoldsFenceAliveAcrossConcurrentAbort) {
+    VkFence createdFence = reinterpret_cast<VkFence>(0x1234'0000);
+    EXPECT_CALL(mMockDispatch, vkCreateFence(mDevice, _, _, _)).Times(1);
+
+    DeviceOpTracker tracker(mDevice, &mDispatch);
+    DeviceOpWaitable waitable;
+    std::function<void()> abortFn;
+    {
+        DeviceOpBuilder builder(tracker);
+        VkFence usedFence = builder.CreateFenceForOp();
+        ASSERT_EQ(usedFence, createdFence);
+        waitable = builder.OnQueueDeferredWithFence(usedFence, &abortFn);
+    }
+
+    bool fenceDestroyed = false;
+    bool destroyedDuringGetFenceStatus = false;
+    EXPECT_CALL(mMockDispatch, vkDestroyFence(mDevice, createdFence, nullptr))
+        .WillOnce([&](VkDevice, VkFence, const VkAllocationCallbacks*) { fenceDestroyed = true; });
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(mDevice, createdFence))
+        .WillOnce([&](VkDevice, VkFence) {
+            abortFn();
+            destroyedDuringGetFenceStatus = fenceDestroyed;
+            return VK_NOT_READY;
+        });
+
+    tracker.PollAndProcessGarbage();
+    EXPECT_FALSE(destroyedDuringGetFenceStatus);
+    EXPECT_TRUE(fenceDestroyed);
+    EXPECT_TRUE(IsDone(waitable));
+}
+
+TEST_F(DeviceOpTrackerTest, OnQueueDeferredWithFenceNullFenceRemainsPendingUntilAborted) {
+    VkImage img = reinterpret_cast<VkImage>(0x3333'0003);
+    VkDeviceMemory mem = reinterpret_cast<VkDeviceMemory>(0x5555'0003);
+
+    DeviceOpTracker tracker(mDevice, &mDispatch);
+    DeviceOpWaitable waitable;
+    std::function<void()> abortFn;
+    {
+        DeviceOpBuilder builder(tracker);
+        waitable = builder.OnQueueDeferredWithFence(VK_NULL_HANDLE, &abortFn);
+    }
+    tracker.AddPendingGarbage(waitable, img);
+    tracker.AddPendingGarbage(waitable, mem);
+
+    // Polling before abort must keep the deferred op pending and must not destroy dependent
+    // image/memory handles while the submission is still deferred.
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, _)).Times(0);
+    EXPECT_CALL(mMockDispatch, vkDestroyImage(_, _, _)).Times(0);
+    EXPECT_CALL(mMockDispatch, vkFreeMemory(_, _, _)).Times(0);
+    tracker.PollAndProcessGarbage();
+    EXPECT_FALSE(IsDone(waitable));
+
+    // Once aborted, the waitable completes and dependent garbage is cleaned up.
+    ASSERT_TRUE(static_cast<bool>(abortFn));
+    abortFn();
+    EXPECT_TRUE(IsDone(waitable));
+
+    EXPECT_CALL(mMockDispatch, vkDestroyImage(mDevice, img, nullptr)).Times(1);
+    EXPECT_CALL(mMockDispatch, vkFreeMemory(mDevice, mem, nullptr)).Times(1);
+    tracker.PollAndProcessGarbage();
+}
+
+TEST_F(DeviceOpTrackerTest, CompletePendingOpsForFenceSafeWithDeferredAbortCallback) {
+    VkFence guestFence = reinterpret_cast<VkFence>(0x5678'0001);
+
+    DeviceOpTracker tracker(mDevice, &mDispatch);
+    DeviceOpWaitable waitable;
+    std::function<void()> abortFn;
+    {
+        DeviceOpBuilder builder(tracker);
+        waitable = builder.OnQueueDeferredWithFence(guestFence, &abortFn);
+    }
+
+    auto pendingWaitable = tracker.GetPendingOpWaitableForFence(guestFence);
+    ASSERT_TRUE(pendingWaitable.has_value());
+    EXPECT_FALSE(IsDone(waitable));
+
+    // Completing pending ops for a recycled caller fence must satisfy the deferred waitable
+    // cleanly, and invoking abortFn() afterward must be a safe no-op (no double promise set).
+    tracker.CompletePendingOpsForFence(guestFence);
+    EXPECT_TRUE(IsDone(waitable));
+    EXPECT_FALSE(tracker.GetPendingOpWaitableForFence(guestFence).has_value());
+    ASSERT_TRUE(static_cast<bool>(abortFn));
+    abortFn();
+
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, _)).Times(0);
+    tracker.PollAndProcessGarbage();
 }
 
 TEST_F(DeviceOpTrackerDeathTest, OnQueueSubmissionAbortedMismatchedFence) {
