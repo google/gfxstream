@@ -1859,6 +1859,272 @@ TEST(FindValidMemoryTypeIndexTest, SelectsExactMatchFallbackAndNullopt) {
         0u);
 }
 
+TEST_F(VkMemoryAllocationHelperTest,
+       ImportColorBufferStripsDedicatedImageWhenLinearColorBufferTargetsOptimalImage) {
+    mHelper.externalMemoryMode = ExternalMemory::Mode::OpaqueFd;
+    mHelper.supportsExternalMemoryImport = true;
+
+    const VkImage fakeOptimalImage = reinterpret_cast<VkImage>(0x12340000ULL);
+    VkMemoryDedicatedAllocateInfo dedicatedInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .image = fakeOptimalImage,
+        .buffer = VK_NULL_HANDLE,
+    };
+    VkImportColorBufferGOOGLE importCbInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_COLOR_BUFFER_GOOGLE,
+        .pNext = &dedicatedInfo,
+        .colorBuffer = 75,
+    };
+    const VkMemoryAllocateInfo cbAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &importCbInfo,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 1,
+    };
+    mAllocInputs.dedicatedImageEligibleForShadowBind = true;
+    mAllocInputs.dedicatedImageTiling = VK_IMAGE_TILING_OPTIMAL;
+    mAllocInputs.dedicatedImageMemoryTypeBits = 0x3u;
+    mAllocInputs.importedColorBufferInfo = ImportedColorBufferAllocationInfo{
+        .allocationSize = 65536,
+        .hostMemoryTypeIndex = 1,
+        .dedicatedAllocation = true,
+        .isLinearOrHostVisible = true,
+        .mappedPtr = nullptr,
+    };
+
+    VkMemoryAllocationPlan plan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &plan), Eq(VK_SUCCESS));
+    EXPECT_THAT(plan.kind(), Eq(MemoryAllocationKind::kImportColorBuffer));
+    EXPECT_THAT(plan.dedicatedAllocInfo, Eq(std::nullopt));
+    plan.WithVkMemoryAllocateInfo([](const VkMemoryAllocateInfo& hostAllocInfo) {
+        EXPECT_THAT(vk_find_struct<VkMemoryDedicatedAllocateInfo>(&hostAllocInfo), IsNull());
+    });
+}
+
+TEST_F(VkMemoryAllocationHelperTest,
+       ImportColorBufferStripsDedicatedImageWhenMemoryTypeIncompatible) {
+    mHelper.externalMemoryMode = ExternalMemory::Mode::OpaqueFd;
+    mHelper.supportsExternalMemoryImport = true;
+
+    const VkImage fakeOptimalImage = reinterpret_cast<VkImage>(0x12350000ULL);
+    VkMemoryDedicatedAllocateInfo dedicatedInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .image = fakeOptimalImage,
+        .buffer = VK_NULL_HANDLE,
+    };
+    VkImportColorBufferGOOGLE importCbInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_COLOR_BUFFER_GOOGLE,
+        .pNext = &dedicatedInfo,
+        .colorBuffer = 76,
+    };
+    const VkMemoryAllocateInfo cbAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &importCbInfo,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 1,
+    };
+    mAllocInputs.dedicatedImageEligibleForShadowBind = true;
+    mAllocInputs.dedicatedImageTiling = VK_IMAGE_TILING_OPTIMAL;
+    mAllocInputs.dedicatedImageMemoryTypeBits = 0x1u;  // Does not include hostMemoryTypeIndex=1
+    mAllocInputs.importedColorBufferInfo = ImportedColorBufferAllocationInfo{
+        .allocationSize = 65536,
+        .hostMemoryTypeIndex = 1,
+        .dedicatedAllocation = true,
+        .isLinearOrHostVisible = false,
+        .mappedPtr = nullptr,
+    };
+
+    VkMemoryAllocationPlan plan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &plan), Eq(VK_SUCCESS));
+    EXPECT_THAT(plan.dedicatedAllocInfo, Eq(std::nullopt));
+}
+
+TEST_F(VkMemoryAllocationHelperTest,
+       ImportColorBufferPreservesDedicatedImageWhenDirectBindIsCompatible) {
+    mHelper.externalMemoryMode = ExternalMemory::Mode::OpaqueFd;
+    mHelper.supportsExternalMemoryImport = true;
+
+    const VkImage fakeImage = reinterpret_cast<VkImage>(0x12360000ULL);
+    VkMemoryDedicatedAllocateInfo dedicatedInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .image = fakeImage,
+        .buffer = VK_NULL_HANDLE,
+    };
+    VkImportColorBufferGOOGLE importCbInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_COLOR_BUFFER_GOOGLE,
+        .pNext = &dedicatedInfo,
+        .colorBuffer = 77,
+    };
+    const VkMemoryAllocateInfo cbAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &importCbInfo,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 0,
+    };
+
+    // 1. Optimal ColorBuffer -> optimal image with compatible memoryTypeBits preserves dedicated.
+    mAllocInputs.dedicatedImageEligibleForShadowBind = true;
+    mAllocInputs.dedicatedImageTiling = VK_IMAGE_TILING_OPTIMAL;
+    mAllocInputs.dedicatedImageMemoryTypeBits = 0x1u;
+    mAllocInputs.importedColorBufferInfo = ImportedColorBufferAllocationInfo{
+        .allocationSize = 65536,
+        .hostMemoryTypeIndex = 0,
+        .dedicatedAllocation = true,
+        .isLinearOrHostVisible = false,
+        .mappedPtr = nullptr,
+    };
+    VkMemoryAllocationPlan optimalPlan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &optimalPlan), Eq(VK_SUCCESS));
+    ASSERT_THAT(optimalPlan.dedicatedAllocInfo, Ne(std::nullopt));
+    EXPECT_THAT(optimalPlan.dedicatedAllocInfo->image, Eq(fakeImage));
+
+    // 2. Linear ColorBuffer -> linear image with compatible memoryTypeBits preserves dedicated.
+    mAllocInputs.dedicatedImageTiling = VK_IMAGE_TILING_LINEAR;
+    mAllocInputs.dedicatedImageMemoryTypeBits = 0x2u;
+    mAllocInputs.importedColorBufferInfo->hostMemoryTypeIndex = 1;
+    mAllocInputs.importedColorBufferInfo->isLinearOrHostVisible = true;
+    VkMemoryAllocationPlan linearPlan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &linearPlan), Eq(VK_SUCCESS));
+    ASSERT_THAT(linearPlan.dedicatedAllocInfo, Ne(std::nullopt));
+    EXPECT_THAT(linearPlan.dedicatedAllocInfo->image, Eq(fakeImage));
+
+    // 3. Shadow-ineligible image (e.g. compressed/ANB) preserves dedicated allocation info.
+    mAllocInputs.dedicatedImageEligibleForShadowBind = false;
+    mAllocInputs.dedicatedImageTiling = VK_IMAGE_TILING_OPTIMAL;
+    VkMemoryAllocationPlan ineligiblePlan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &ineligiblePlan), Eq(VK_SUCCESS));
+    ASSERT_THAT(ineligiblePlan.dedicatedAllocInfo, Ne(std::nullopt));
+    EXPECT_THAT(ineligiblePlan.dedicatedAllocInfo->image, Eq(fakeImage));
+}
+
+TEST_F(VkMemoryAllocationHelperTest,
+       ImportColorBufferDedicatedImageAlignsWithDrmFormatModifierShadowBind) {
+    mHelper.externalMemoryMode = ExternalMemory::Mode::OpaqueFd;
+    mHelper.supportsExternalMemoryImport = true;
+
+    const VkImage fakeImage = reinterpret_cast<VkImage>(0x12370000ULL);
+    VkMemoryDedicatedAllocateInfo dedicatedInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .image = fakeImage,
+        .buffer = VK_NULL_HANDLE,
+    };
+    VkImportColorBufferGOOGLE importCbInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_COLOR_BUFFER_GOOGLE,
+        .pNext = &dedicatedInfo,
+        .colorBuffer = 78,
+    };
+    const VkMemoryAllocateInfo cbAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &importCbInfo,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 0,
+    };
+    mAllocInputs.dedicatedImageEligibleForShadowBind = true;
+    mAllocInputs.dedicatedImageMemoryTypeBits = 0x3u;
+
+    // 1. Non-HOST_VISIBLE DRM_FORMAT_MODIFIER_EXT ColorBuffer + OPTIMAL image -> shadow-bound ->
+    // must strip VkMemoryDedicatedAllocateInfo.
+    mAllocInputs.dedicatedImageTiling = VK_IMAGE_TILING_OPTIMAL;
+    mAllocInputs.importedColorBufferInfo = ImportedColorBufferAllocationInfo{
+        .allocationSize = 65536,
+        .hostMemoryTypeIndex = 0,
+        .dedicatedAllocation = true,
+        .isLinearOrHostVisible = false,
+        .usesDrmFormatModifier = true,
+        .mappedPtr = nullptr,
+    };
+    VkMemoryAllocationPlan drmToOptimalPlan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &drmToOptimalPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(drmToOptimalPlan.dedicatedAllocInfo, Eq(std::nullopt));
+
+    // 2. HOST_VISIBLE DRM_FORMAT_MODIFIER_EXT ColorBuffer + matching DRM_FORMAT_MODIFIER_EXT image
+    // -> directly bound -> must preserve VkMemoryDedicatedAllocateInfo.
+    mAllocInputs.dedicatedImageTiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    mAllocInputs.importedColorBufferInfo->hostMemoryTypeIndex = 1;
+    mAllocInputs.importedColorBufferInfo->isLinearOrHostVisible = true;
+    mAllocInputs.importedColorBufferInfo->usesDrmFormatModifier = true;
+    VkMemoryAllocationPlan drmToDrmPlan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &drmToDrmPlan), Eq(VK_SUCCESS));
+    ASSERT_THAT(drmToDrmPlan.dedicatedAllocInfo, Ne(std::nullopt));
+    EXPECT_THAT(drmToDrmPlan.dedicatedAllocInfo->image, Eq(fakeImage));
+
+    // 3. DRM_FORMAT_MODIFIER_EXT ColorBuffer + LINEAR guest image -> tiling mismatch -> must strip.
+    mAllocInputs.dedicatedImageTiling = VK_IMAGE_TILING_LINEAR;
+    VkMemoryAllocationPlan drmToLinearPlan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &drmToLinearPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(drmToLinearPlan.dedicatedAllocInfo, Eq(std::nullopt));
+
+    // 4. Non-DRM linear/HOST_VISIBLE ColorBuffer + DRM_FORMAT_MODIFIER_EXT guest image -> mismatch
+    // -> must strip.
+    mAllocInputs.dedicatedImageTiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    mAllocInputs.importedColorBufferInfo->usesDrmFormatModifier = false;
+    VkMemoryAllocationPlan linearToDrmPlan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &linearToDrmPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(linearToDrmPlan.dedicatedAllocInfo, Eq(std::nullopt));
+}
+
+TEST_F(VkMemoryAllocationHelperTest,
+       ImportColorBufferPreservesDedicatedImageForAndroidHardwareBuffer) {
+    mHelper.externalMemoryMode = ExternalMemory::Mode::AndroidAHB;
+    mHelper.supportsExternalMemoryImport = true;
+
+    const VkImage fakeOptimalImage = reinterpret_cast<VkImage>(0x12380000ULL);
+    VkMemoryDedicatedAllocateInfo dedicatedInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .image = fakeOptimalImage,
+        .buffer = VK_NULL_HANDLE,
+    };
+    VkImportColorBufferGOOGLE importCbInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_COLOR_BUFFER_GOOGLE,
+        .pNext = &dedicatedInfo,
+        .colorBuffer = 79,
+    };
+    const VkMemoryAllocateInfo cbAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &importCbInfo,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 1,
+    };
+    mAllocInputs.dedicatedImageEligibleForShadowBind = true;
+    mAllocInputs.dedicatedImageTiling = VK_IMAGE_TILING_OPTIMAL;
+
+    // 1. HOST_VISIBLE / linear AHB targeting an OPTIMAL image must still preserve
+    // VkMemoryDedicatedAllocateInfo (VUID-VkMemoryAllocateInfo-pNext-02390).
+    mAllocInputs.dedicatedImageMemoryTypeBits = 0x3u;
+    mAllocInputs.importedColorBufferInfo = ImportedColorBufferAllocationInfo{
+        .allocationSize = 65536,
+        .hostMemoryTypeIndex = 1,
+        .dedicatedAllocation = true,
+        .isLinearOrHostVisible = true,
+        .usesDrmFormatModifier = false,
+        .isAndroidHardwareBuffer = true,
+        .mappedPtr = nullptr,
+    };
+    VkMemoryAllocationPlan ahbHostVisiblePlan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &ahbHostVisiblePlan), Eq(VK_SUCCESS));
+    ASSERT_THAT(ahbHostVisiblePlan.dedicatedAllocInfo, Ne(std::nullopt));
+    EXPECT_THAT(ahbHostVisiblePlan.dedicatedAllocInfo->image, Eq(fakeOptimalImage));
+
+    // 2. Memory-type-incompatible AHB import must also preserve VkMemoryDedicatedAllocateInfo.
+    mAllocInputs.dedicatedImageMemoryTypeBits = 0x1u;  // Excludes hostMemoryTypeIndex=1.
+    mAllocInputs.importedColorBufferInfo->isLinearOrHostVisible = false;
+    VkMemoryAllocationPlan ahbMismatchPlan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &ahbMismatchPlan), Eq(VK_SUCCESS));
+    ASSERT_THAT(ahbMismatchPlan.dedicatedAllocInfo, Ne(std::nullopt));
+    EXPECT_THAT(ahbMismatchPlan.dedicatedAllocInfo->image, Eq(fakeOptimalImage));
+
+    // 3. Non-dedicated AHB allocation still resets dedicatedAllocInfo as expected.
+    mAllocInputs.importedColorBufferInfo->dedicatedAllocation = false;
+    VkMemoryAllocationPlan ahbNonDedicatedPlan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &ahbNonDedicatedPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(ahbNonDedicatedPlan.dedicatedAllocInfo, Eq(std::nullopt));
+}
+
 }  // namespace
 }  // namespace vk
 }  // namespace host

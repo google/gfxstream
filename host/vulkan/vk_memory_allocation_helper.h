@@ -154,6 +154,9 @@ struct ImportedColorBufferAllocationInfo {
     VkDeviceSize allocationSize = 0;
     uint32_t hostMemoryTypeIndex = 0;
     bool dedicatedAllocation = false;
+    bool isLinearOrHostVisible = false;
+    bool usesDrmFormatModifier = false;
+    bool isAndroidHardwareBuffer = false;
     void* mappedPtr = nullptr;
 };
 
@@ -172,6 +175,11 @@ struct VkMemoryAllocationInputs {
     bool deviceHasDmaBufExt = false;
     bool deviceUsesAstcCpuDecompression = false;
     bool isSnapshotLoading = false;
+    // Set when pAllocateInfo chains VkMemoryDedicatedAllocateInfo with a non-null image
+    // that is eligible for ShadowedImageMemory / linear replacement in vkBindImageMemory().
+    bool dedicatedImageEligibleForShadowBind = false;
+    VkImageTiling dedicatedImageTiling = VK_IMAGE_TILING_OPTIMAL;
+    uint32_t dedicatedImageMemoryTypeBits = 0;
     std::optional<ImportedColorBufferAllocationInfo> importedColorBufferInfo;
     std::optional<ImportedBufferAllocationInfo> importedBufferInfo;
 };

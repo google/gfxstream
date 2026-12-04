@@ -395,6 +395,8 @@ class VkDecoderGlobalState::Impl {
         mPhysdevInfo.clear();
         mDeviceInfo.clear();
         mImageInfo.clear();
+        mShadowedImageCount.store(0, std::memory_order_release);
+        mHasUpdateAfterBind.store(false, std::memory_order_release);
         mImageViewInfo.clear();
         mBufferViewInfo.clear();
         mEventInfo.clear();
@@ -4048,6 +4050,16 @@ class VkDecoderGlobalState::Impl {
         auto eraseIt = queueInfos.begin();
         for (; eraseIt != queueInfos.end();) {
             if (eraseIt->second.device == device) {
+                if (eraseIt->second.pendingOps) {
+                    std::vector<std::unique_ptr<PhysicalQueuePendingOps::DeferredSubmitCall>>
+                        abortedCalls;
+                    if (eraseIt->second.queueMutex) {
+                        std::lock_guard<std::mutex> queueLock(*eraseIt->second.queueMutex);
+                        abortedCalls.swap(eraseIt->second.pendingOps->mSubmitCalls);
+                    } else {
+                        abortedCalls.swap(eraseIt->second.pendingOps->mSubmitCalls);
+                    }
+                }
                 eraseIt->second.queueMutex.reset();
                 delete_VkQueue(eraseIt->second.boxed);
                 eraseIt = queueInfos.erase(eraseIt);
@@ -4535,18 +4547,47 @@ class VkDecoderGlobalState::Impl {
     }
 
     void destroyImageWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
-                                       VkImage image, ImageInfo& imageInfo) {
+                                       VkImage image, ImageInfo& imageInfo,
+                                       DeviceOpTracker* deviceOpTracker) {
+        bool optimalImageHandled = false;
         if (auto* shadowed = std::get_if<ImageInfo::ShadowedImageMemory>(&imageInfo.memoryState)) {
-            if (shadowed->linearImage != VK_NULL_HANDLE) {
-                deviceDispatch->vkDestroyImage(device, shadowed->linearImage, nullptr);
-            }
-            if (shadowed->optimalImageMemory != VK_NULL_HANDLE) {
-                deviceDispatch->vkFreeMemory(device, shadowed->optimalImageMemory, nullptr);
+            const bool destroyOptimalImage =
+                !imageInfo.anbInfo &&
+                (!imageInfo.compressInfo || image != imageInfo.compressInfo->outputImage());
+            prunePendingUses(shadowed->pendingUses);
+            const bool deferDestroy = deviceOpTracker && !shadowed->pendingUses.empty();
+            if (deferDestroy) {
+                if (shadowed->linearImage != VK_NULL_HANDLE) {
+                    deviceOpTracker->AddPendingGarbage(shadowed->pendingUses,
+                                                       shadowed->linearImage);
+                }
+                if (destroyOptimalImage) {
+                    deviceOpTracker->AddPendingGarbage(shadowed->pendingUses, image);
+                    optimalImageHandled = true;
+                }
+                if (shadowed->optimalImageMemory != VK_NULL_HANDLE) {
+                    deviceOpTracker->AddPendingGarbage(shadowed->pendingUses,
+                                                       shadowed->optimalImageMemory);
+                }
+                deviceOpTracker->PollAndProcessGarbage();
+            } else {
+                if (shadowed->linearImage != VK_NULL_HANDLE) {
+                    deviceDispatch->vkDestroyImage(device, shadowed->linearImage, nullptr);
+                }
+                if (destroyOptimalImage) {
+                    deviceDispatch->vkDestroyImage(device, image, nullptr);
+                    optimalImageHandled = true;
+                }
+                if (shadowed->optimalImageMemory != VK_NULL_HANDLE) {
+                    deviceDispatch->vkFreeMemory(device, shadowed->optimalImageMemory, nullptr);
+                }
             }
             imageInfo.memoryState = std::monostate{};
+            decrementShadowedImageCount();
         }
         if (!imageInfo.anbInfo) {
-            if (!imageInfo.compressInfo || image != imageInfo.compressInfo->outputImage()) {
+            if (!optimalImageHandled &&
+                (!imageInfo.compressInfo || image != imageInfo.compressInfo->outputImage())) {
                 deviceDispatch->vkDestroyImage(device, image, nullptr);
             }
             if (imageInfo.compressInfo) {
@@ -4596,8 +4637,12 @@ class VkDecoderGlobalState::Impl {
         if (imageInfoIt == mImageInfo.end()) return;
         auto& imageInfo = imageInfoIt->second;
 
+        auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+        DeviceOpTracker* deviceOpTracker =
+            (deviceInfo && deviceInfo->deviceOpTracker) ? deviceInfo->deviceOpTracker.get()
+                                                        : nullptr;
         VkDeviceMemory boundMemory = imageInfo.getBoundMemory();
-        destroyImageWithExclusiveInfo(device, deviceDispatch, image, imageInfo);
+        destroyImageWithExclusiveInfo(device, deviceDispatch, image, imageInfo, deviceOpTracker);
         if (boundMemory != VK_NULL_HANDLE) {
             auto* memoryInfo = gfxstream::base::find(mMemoryInfo, boundMemory);
             if (memoryInfo) {
@@ -4682,6 +4727,16 @@ class VkDecoderGlobalState::Impl {
             return false;
         }
         auto& colorBufferInfo = *colorBufferInfoOpt;
+
+        // Android AHardwareBuffer image imports (STREAM_HANDLE_TYPE_PLATFORM_AHB) require
+        // VkMemoryDedicatedAllocateInfo bound to the original guest image
+        // (VUID-VkMemoryAllocateInfo-pNext-02390 / VUID-vkBindImageMemory-memory-01509), so do
+        // not redirect or shadow-bind them with guest-imported memory.
+        if (colorBufferInfo.memory.handleInfo.has_value() &&
+            colorBufferInfo.memory.handleInfo->streamHandleType ==
+                STREAM_HANDLE_TYPE_PLATFORM_AHB) {
+            return false;
+        }
 
         const bool colorBufferIsLinearlyTiled =
             (colorBufferInfo.memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 ||
@@ -4839,13 +4894,34 @@ class VkDecoderGlobalState::Impl {
         if (physicalDeviceInfo && physicalDeviceInfo->memoryPropertiesHelper) {
             const auto& hostMemProps =
                 physicalDeviceInfo->memoryPropertiesHelper->getHostMemoryProperties();
+            std::optional<uint32_t> deviceLocalNonCoherent;
+            std::optional<uint32_t> deviceLocalAny;
             for (uint32_t i = 0; i < hostMemProps.memoryTypeCount; ++i) {
-                if ((imageMemoryRequirements.memoryTypeBits & (1u << i)) != 0 &&
-                    (hostMemProps.memoryTypes[i].propertyFlags &
-                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                if ((imageMemoryRequirements.memoryTypeBits & (1u << i)) == 0) {
+                    continue;
+                }
+                const VkMemoryPropertyFlags flags = hostMemProps.memoryTypes[i].propertyFlags;
+                if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) {
+                    continue;
+                }
+                // Prefer pure DEVICE_LOCAL (matching VkEmulation::getValidMemoryTypeIndex):
+                // drivers such as MoltenVK reject dedicated allocations of HOST_COHERENT memory
+                // for VK_IMAGE_TILING_OPTIMAL images.
+                if (flags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
                     optimalMemTypeIdx = i;
                     break;
                 }
+                if (!deviceLocalNonCoherent.has_value() &&
+                    (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+                    deviceLocalNonCoherent = i;
+                }
+                if (!deviceLocalAny.has_value()) {
+                    deviceLocalAny = i;
+                }
+            }
+            if (!optimalMemTypeIdx.has_value()) {
+                optimalMemTypeIdx =
+                    deviceLocalNonCoherent.has_value() ? deviceLocalNonCoherent : deviceLocalAny;
             }
         }
         if (!optimalMemTypeIdx.has_value()) {
@@ -4969,6 +5045,7 @@ class VkDecoderGlobalState::Impl {
         }
 
         (*imageInfo)->memoryState = shadowed;
+        mShadowedImageCount.fetch_add(1, std::memory_order_release);
         return true;
     }
 
@@ -6238,7 +6315,7 @@ class VkDecoderGlobalState::Impl {
         // values and dispatches any pending submissions automatically
         std::vector<std::pair<VkSemaphore, uint64_t>> signalSemaphores;
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::unique_lock<std::mutex> lock(mMutex);
             auto semaphoreInfo = gfxstream::base::find(mSemaphoreInfo, semaphore);
             if (!semaphoreInfo) {
                 GFXSTREAM_VERBOSE("%s: could not find semaphore info for %p", __func__, semaphore);
@@ -6300,76 +6377,93 @@ class VkDecoderGlobalState::Impl {
                         }
 
                         // It's now safe to submit this dispatch call
+                        const VkFence deferredFence = pendingSubmitCall->mFence;
                         LOG_CALLS_VERBOSE("%s: executing deferred queue submission for fence %p",
-                                          __func__, pendingSubmitCall->mFence);
+                                          __func__, deferredFence);
 
-                        // We're not using dispatchVkQueueSubmit and calling
-                        // onSemaphoreSignalledOnSharedQueue in the end to avoid messing up with the
-                        // iteration.
-                        std::lock_guard<std::mutex> queueLock(*queueInfo->queueMutex);
+                        // We're not calling onSemaphoreSignalledOnSharedQueue until after the lock
+                        // to avoid messing up the iteration.
+                        std::function<void()> deferredAbortOnFailure;
                         VkResult res = VK_SUCCESS;
-                        if (pendingSubmitCall->mSubmitInfo2s.size()) {
-                            // Deferred vkQueueSubmit2 call
-                            if (deviceDispatch->vkQueueSubmit2) {
-                                res = deviceDispatch->vkQueueSubmit2(
-                                    unboxed_queue, pendingSubmitCall->mSubmitInfo2s.size(),
-                                    pendingSubmitCall->mSubmitInfo2s.data(),
-                                    pendingSubmitCall->mFence);
-                            } else if (deviceDispatch->vkQueueSubmit2KHR) {
-                                res = deviceDispatch->vkQueueSubmit2KHR(
-                                    unboxed_queue, pendingSubmitCall->mSubmitInfo2s.size(),
-                                    pendingSubmitCall->mSubmitInfo2s.data(),
-                                    pendingSubmitCall->mFence);
+                        {
+                            std::lock_guard<std::mutex> queueLock(*queueInfo->queueMutex);
+                            DispatchedShadowSubmitState shadowState;
+                            if (!pendingSubmitCall->mSubmitInfo2s.empty()) {
+                                // Deferred vkQueueSubmit2 call
+                                const uint32_t count =
+                                    static_cast<uint32_t>(pendingSubmitCall->mSubmitInfo2s.size());
+                                res = prepareAndDispatchShadowSubmitsLocked(
+                                    deviceDispatch, semaphoreInfo->device, unboxed_queue,
+                                    queueInfo->queueFamilyIndex, *deviceInfo, count,
+                                    pendingSubmitCall->mSubmitInfo2s.data(), deferredFence,
+                                    &shadowState);
+
+                                if (res == VK_SUCCESS) {
+                                    pendingSubmitCall->mOnAborted = nullptr;
+                                    finalizeDispatchedShadowSubmitLocked(
+                                        shadowState, count, pendingSubmitCall->mSubmitInfo2s.data(),
+                                        pendingSubmitCall->mCompletion);
+                                    // We'll signal semaphores after the submission
+                                    for (const auto& submit : pendingSubmitCall->mSubmitInfo2s) {
+                                        const uint32_t signalSemaphoreInfoCount =
+                                            getSignalSemaphoreCount(submit);
+                                        for (uint32_t j = 0; j < signalSemaphoreInfoCount; j++) {
+                                            VkSemaphore signalSem = getSignalSemaphore(submit, j);
+                                            uint64_t signalSemValue =
+                                                getSignalSemaphoreValue(submit, j);
+                                            signalSemaphores.push_back(
+                                                std::make_pair(signalSem, signalSemValue));
+                                        }
+                                    }
+                                }
                             } else {
-                                GFXSTREAM_FATAL("%s: function implementation cannot be found!",
-                                                __func__);
-                            }
+                                // Deferred vkQueueSubmit call
+                                const uint32_t count =
+                                    static_cast<uint32_t>(pendingSubmitCall->mSubmitInfos.size());
+                                res = prepareAndDispatchShadowSubmitsLocked(
+                                    deviceDispatch, semaphoreInfo->device, unboxed_queue,
+                                    queueInfo->queueFamilyIndex, *deviceInfo, count,
+                                    pendingSubmitCall->mSubmitInfos.data(), deferredFence,
+                                    &shadowState);
 
-                            if (res == VK_SUCCESS) {
-                                // We'll signal semaphores after the submission
-                                for (const auto& submit : pendingSubmitCall->mSubmitInfo2s) {
-                                    const uint32_t signalSemaphoreInfoCount =
-                                        getSignalSemaphoreCount(submit);
-                                    for (uint32_t j = 0; j < signalSemaphoreInfoCount; j++) {
-                                        VkSemaphore signalSem = getSignalSemaphore(submit, j);
-                                        uint64_t signalSemValue =
-                                            getSignalSemaphoreValue(submit, j);
-                                        signalSemaphores.push_back(
-                                            std::make_pair(signalSem, signalSemValue));
+                                if (res == VK_SUCCESS) {
+                                    pendingSubmitCall->mOnAborted = nullptr;
+                                    finalizeDispatchedShadowSubmitLocked(
+                                        shadowState, count, pendingSubmitCall->mSubmitInfos.data(),
+                                        pendingSubmitCall->mCompletion);
+                                    // We'll signal semaphores after the submission
+                                    for (const auto& submit : pendingSubmitCall->mSubmitInfos) {
+                                        const uint32_t signalSemaphoreInfoCount =
+                                            getSignalSemaphoreCount(submit);
+                                        for (uint32_t j = 0; j < signalSemaphoreInfoCount; j++) {
+                                            VkSemaphore signalSem = getSignalSemaphore(submit, j);
+                                            uint64_t signalSemValue =
+                                                getSignalSemaphoreValue(submit, j);
+                                            signalSemaphores.push_back(
+                                                std::make_pair(signalSem, signalSemValue));
+                                        }
                                     }
                                 }
                             }
-                        } else {
-                            // Deferred vkQueueSubmit call
-                            res = deviceDispatch->vkQueueSubmit(
-                                unboxed_queue, pendingSubmitCall->mSubmitInfos.size(),
-                                pendingSubmitCall->mSubmitInfos.data(), pendingSubmitCall->mFence);
 
-                            if (res == VK_SUCCESS) {
-                                // We'll signal semaphores after the submission
-                                for (const auto& submit : pendingSubmitCall->mSubmitInfos) {
-                                    const uint32_t signalSemaphoreInfoCount =
-                                        getSignalSemaphoreCount(submit);
-                                    for (uint32_t j = 0; j < signalSemaphoreInfoCount; j++) {
-                                        VkSemaphore signalSem = getSignalSemaphore(submit, j);
-                                        uint64_t signalSemValue =
-                                            getSignalSemaphoreValue(submit, j);
-                                        signalSemaphores.push_back(
-                                            std::make_pair(signalSem, signalSemValue));
-                                    }
-                                }
+                            if (res != VK_SUCCESS) {
+                                deferredAbortOnFailure = std::move(pendingSubmitCall->mOnAborted);
                             }
+
+                            // Remove 'call_iter' from the pending list
+                            call_iter = pendingCalls.erase(call_iter);
                         }
-
-                        // Remove 'call_iter' from the pending list
-                        call_iter = pendingCalls.erase(call_iter);
 
                         if (res != VK_SUCCESS) {
                             GFXSTREAM_VERBOSE(
                                 "%s failed to execute pending submissions, fence: %p.", __func__,
-                                pendingSubmitCall->mFence);
+                                deferredFence);
                             if (res == VK_ERROR_DEVICE_LOST) {
                                 markDeviceLostLocked(semaphoreInfo->device);
+                            }
+                            lock.unlock();
+                            if (deferredAbortOnFailure) {
+                                deferredAbortOnFailure();
                             }
                             return res;
                         }
@@ -6554,6 +6648,10 @@ class VkDecoderGlobalState::Impl {
             info.createInfo = *pCreateInfo;
             const auto* bindingFlagsCi =
                 vk_find_struct<VkDescriptorSetLayoutBindingFlagsCreateInfo>(pCreateInfo);
+            bool hasUpdateAfterBind =
+                (pCreateInfo->flags &
+                 VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) != 0;
+            bool hasStorageImageBinding = false;
             for (uint32_t i = 0; i < pCreateInfo->bindingCount; ++i) {
                 info.bindings.push_back(pCreateInfo->pBindings[i]);
                 VkDescriptorBindingFlags flags =
@@ -6561,7 +6659,18 @@ class VkDecoderGlobalState::Impl {
                      bindingFlagsCi->pBindingFlags)
                         ? bindingFlagsCi->pBindingFlags[i]
                         : 0;
+                if ((flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) != 0) {
+                    hasUpdateAfterBind = true;
+                }
+                if (pCreateInfo->pBindings[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+                    hasStorageImageBinding = true;
+                }
                 info.bindingFlags.push_back(flags);
+            }
+            info.hasUpdateAfterBind = hasUpdateAfterBind;
+            info.hasUpdateAfterBindStorageImage = hasUpdateAfterBind && hasStorageImageBinding;
+            if (hasUpdateAfterBind) {
+                mHasUpdateAfterBind.store(true, std::memory_order_release);
             }
         }
 
@@ -6777,6 +6886,8 @@ class VkDecoderGlobalState::Impl {
         setInfo.device = device;
         setInfo.pool = pool;
         setInfo.unboxedLayout = setLayout;
+        setInfo.hasUpdateAfterBind = setLayoutInfo->hasUpdateAfterBind;
+        setInfo.hasUpdateAfterBindStorageImage = setLayoutInfo->hasUpdateAfterBindStorageImage;
         setInfo.bindings = getEffectiveLayoutBindings(*setLayoutInfo, variableDescriptorCount);
         for (size_t i = 0; i < setInfo.bindings.size(); i++) {
             VkDescriptorSetLayoutBinding dslBinding = setInfo.bindings[i];
@@ -6939,6 +7050,38 @@ class VkDecoderGlobalState::Impl {
         return (it != bindingTable.end()) ? &it->second : nullptr;
     }
 
+    static uint64_t packDescriptorSlotKey(uint32_t bindingIndex, uint32_t arrayElementIndex) {
+        return (static_cast<uint64_t>(bindingIndex) << 32) |
+               static_cast<uint64_t>(arrayElementIndex);
+    }
+
+    void updateDescriptorShadowedImageBindingLocked(DescriptorSetInfo& descriptorSetInfo,
+                                                    uint32_t bindingIndex,
+                                                    uint32_t arrayElementIndex,
+                                                    VkDescriptorType descType,
+                                                    const ImageViewInfo* imageViewInfo)
+        REQUIRES(mMutex) {
+        const uint64_t slotKey = packDescriptorSlotKey(bindingIndex, arrayElementIndex);
+        if (mShadowedImageCount.load(std::memory_order_acquire) == 0 &&
+            descriptorSetInfo.shadowedImageWrites.empty()) {
+            return;
+        }
+        if (imageViewInfo != nullptr && descriptorTypeContainsImage(descType)) {
+            const auto* imageInfo = gfxstream::base::find(mImageInfo, imageViewInfo->image);
+            if (imageInfo &&
+                std::holds_alternative<ImageInfo::ShadowedImageMemory>(imageInfo->memoryState)) {
+                descriptorSetInfo.shadowedImageWrites[slotKey] =
+                    DescriptorSetInfo::ShadowedImageBinding{
+                        .image = imageViewInfo->image,
+                        .descriptorType = descType,
+                        .imageViewAlive = imageViewInfo->alive,
+                    };
+                return;
+            }
+        }
+        descriptorSetInfo.shadowedImageWrites.erase(slotKey);
+    }
+
     void on_vkUpdateDescriptorSetsImpl(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                                        VulkanDispatch* vk, VkDevice device,
                                        uint32_t descriptorWriteCount,
@@ -6968,14 +7111,17 @@ class VkDecoderGlobalState::Impl {
                     entry->descriptorType = descType;
                     entry->alives.clear();
                     entry->boundColorBuffer.reset();
+                    const ImageViewInfo* imageViewInfo = nullptr;
                     if (descriptorTypeContainsImage(descType)) {
-                        auto* imageViewInfo =
+                        imageViewInfo =
                             gfxstream::base::find(mImageViewInfo, entry->imageInfo.imageView);
                         if (imageViewInfo) {
                             entry->alives.push_back(imageViewInfo->alive);
                             entry->boundColorBuffer = imageViewInfo->boundColorBuffer;
                         }
                     }
+                    updateDescriptorShadowedImageBindingLocked(
+                        descriptorSetInfo, dstBinding, dstArrayElement, descType, imageViewInfo);
                     if (descriptorTypeContainsSampler(descType)) {
                         auto* samplerInfo =
                             gfxstream::base::find(mSamplerInfo, entry->imageInfo.sampler);
@@ -7134,6 +7280,17 @@ class VkDecoderGlobalState::Impl {
                     !ResolveDescriptorSetElementIndexWrapping(dstDescriptorSetInfo, dstBinding,
                                                               dstArrayElement)) {
                     break;
+                }
+
+                const uint64_t srcSlotKey = packDescriptorSlotKey(srcBinding, srcArrayElement);
+                const uint64_t dstSlotKey = packDescriptorSlotKey(dstBinding, dstArrayElement);
+                if (auto srcShadowIt = srcDescriptorSetInfo.shadowedImageWrites.find(srcSlotKey);
+                    srcShadowIt != srcDescriptorSetInfo.shadowedImageWrites.end()) {
+                    const DescriptorSetInfo::ShadowedImageBinding srcShadowCopy =
+                        srcShadowIt->second;
+                    dstDescriptorSetInfo.shadowedImageWrites[dstSlotKey] = srcShadowCopy;
+                } else {
+                    dstDescriptorSetInfo.shadowedImageWrites.erase(dstSlotKey);
                 }
 
                 const auto& srcBindingTable = srcDescriptorSetInfo.allWrites[srcBinding];
@@ -7503,6 +7660,44 @@ class VkDecoderGlobalState::Impl {
         destroyPipelineLocked(device, deviceDispatch, pipeline);
     }
 
+    void trackShadowImageTransferLocked(VkCommandBuffer commandBuffer, VkImage srcImage,
+                                        const ImageInfo* srcImgInfo, VkImage dstImage,
+                                        const ImageInfo* dstImgInfo, VkImageLayout dstImageLayout)
+        REQUIRES(mMutex) {
+        if (mShadowedImageCount.load(std::memory_order_acquire) == 0) {
+            return;
+        }
+        auto* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
+        if (!cmdBufferInfo) {
+            return;
+        }
+        if (srcImage != VK_NULL_HANDLE && srcImgInfo &&
+            std::holds_alternative<ImageInfo::ShadowedImageMemory>(srcImgInfo->memoryState) &&
+            cmdBufferInfo->acquiredShadowImages.find(srcImage) ==
+                cmdBufferInfo->acquiredShadowImages.end() &&
+            cmdBufferInfo->renderedShadowImages.find(srcImage) ==
+                cmdBufferInfo->renderedShadowImages.end() &&
+            cmdBufferInfo->writtenShadowImages.find(srcImage) ==
+                cmdBufferInfo->writtenShadowImages.end()) {
+            cmdBufferInfo->readShadowImages.insert(srcImage);
+            cmdBufferInfo->shadowSyncEvents.push_back(
+                CommandBufferInfo::ShadowSyncEvent::ReadImage(srcImage));
+        }
+        if (dstImage != VK_NULL_HANDLE && dstImgInfo &&
+            std::holds_alternative<ImageInfo::ShadowedImageMemory>(dstImgInfo->memoryState)) {
+            cmdBufferInfo->writtenShadowImages.insert(dstImage);
+            cmdBufferInfo->flushedShadowImages.erase(dstImage);
+            if (dstImageLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                const VkImageLayout adjustedLayout =
+                    m_vkEmulation ? m_vkEmulation->adjustImageLayout(dstImageLayout)
+                                  : dstImageLayout;
+                cmdBufferInfo->imageLayouts[dstImage] = adjustedLayout;
+                cmdBufferInfo->shadowSyncEvents.push_back(
+                    CommandBufferInfo::ShadowSyncEvent::OptimalLayout(dstImage, adjustedLayout));
+            }
+        }
+    }
+
     void on_vkCmdCopyImage(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                            Boxed<VkCommandBuffer> boxed_commandBuffer, VkImage srcImage,
                            VkImageLayout srcImageLayout, VkImage dstImage,
@@ -7521,6 +7716,8 @@ class VkDecoderGlobalState::Impl {
         if (!deviceInfo) return;
 
         if (!srcImg->compressInfo && !dstImg->compressInfo) {
+            trackShadowImageTransferLocked(commandBuffer, srcImage, srcImg, dstImage, dstImg,
+                                           dstImageLayout);
             vk->vkCmdCopyImage(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout,
                                regionCount, pRegions);
             return;
@@ -7557,6 +7754,8 @@ class VkDecoderGlobalState::Impl {
         auto* bufferInfo = gfxstream::base::find(mBufferInfo, dstBuffer);
         if (!imageInfo || !bufferInfo) return;
         if (!imageInfo->compressInfo) {
+            trackShadowImageTransferLocked(commandBuffer, srcImage, imageInfo, VK_NULL_HANDLE,
+                                           nullptr, VK_IMAGE_LAYOUT_UNDEFINED);
             vk->vkCmdCopyImageToBuffer(commandBuffer, srcImage, srcImageLayout, dstBuffer,
                                        regionCount, pRegions);
             return;
@@ -7589,6 +7788,9 @@ class VkDecoderGlobalState::Impl {
         if (!deviceInfo) return;
 
         if (!srcImg->compressInfo && !dstImg->compressInfo) {
+            trackShadowImageTransferLocked(commandBuffer, pCopyImageInfo->srcImage, srcImg,
+                                           pCopyImageInfo->dstImage, dstImg,
+                                           pCopyImageInfo->dstImageLayout);
             vk->vkCmdCopyImage2(commandBuffer, pCopyImageInfo);
             return;
         }
@@ -7630,6 +7832,9 @@ class VkDecoderGlobalState::Impl {
         auto* bufferInfo = gfxstream::base::find(mBufferInfo, pCopyImageToBufferInfo->dstBuffer);
         if (!imageInfo || !bufferInfo) return;
         if (!imageInfo->compressInfo) {
+            trackShadowImageTransferLocked(commandBuffer, pCopyImageToBufferInfo->srcImage,
+                                           imageInfo, VK_NULL_HANDLE, nullptr,
+                                           VK_IMAGE_LAYOUT_UNDEFINED);
             vk->vkCmdCopyImageToBuffer2(commandBuffer, pCopyImageToBufferInfo);
             return;
         }
@@ -7665,6 +7870,9 @@ class VkDecoderGlobalState::Impl {
         if (!deviceInfo) return;
 
         if (!srcImg->compressInfo && !dstImg->compressInfo) {
+            trackShadowImageTransferLocked(commandBuffer, pCopyImageInfo->srcImage, srcImg,
+                                           pCopyImageInfo->dstImage, dstImg,
+                                           pCopyImageInfo->dstImageLayout);
             vk->vkCmdCopyImage2KHR(commandBuffer, pCopyImageInfo);
             return;
         }
@@ -7706,6 +7914,9 @@ class VkDecoderGlobalState::Impl {
         auto* bufferInfo = gfxstream::base::find(mBufferInfo, pCopyImageToBufferInfo->dstBuffer);
         if (!imageInfo || !bufferInfo) return;
         if (!imageInfo->compressInfo) {
+            trackShadowImageTransferLocked(commandBuffer, pCopyImageToBufferInfo->srcImage,
+                                           imageInfo, VK_NULL_HANDLE, nullptr,
+                                           VK_IMAGE_LAYOUT_UNDEFINED);
             vk->vkCmdCopyImageToBuffer2KHR(commandBuffer, pCopyImageToBufferInfo);
             return;
         }
@@ -8387,6 +8598,8 @@ class VkDecoderGlobalState::Impl {
             return;
         }
         if (!imageInfo->compressInfo) {
+            trackShadowImageTransferLocked(commandBuffer, VK_NULL_HANDLE, nullptr, dstImage,
+                                           imageInfo, dstImageLayout);
             vk->vkCmdCopyBufferToImage(commandBuffer, srcBuffer, dstImage, dstImageLayout,
                                        regionCount, pRegions);
             return;
@@ -8454,6 +8667,9 @@ class VkDecoderGlobalState::Impl {
             return;
         }
         if (!imageInfo->compressInfo) {
+            trackShadowImageTransferLocked(commandBuffer, VK_NULL_HANDLE, nullptr,
+                                           pCopyBufferToImageInfo->dstImage, imageInfo,
+                                           pCopyBufferToImageInfo->dstImageLayout);
             vk->vkCmdCopyBufferToImage2(commandBuffer, pCopyBufferToImageInfo);
             return;
         }
@@ -8512,6 +8728,9 @@ class VkDecoderGlobalState::Impl {
             return;
         }
         if (!imageInfo->compressInfo) {
+            trackShadowImageTransferLocked(commandBuffer, VK_NULL_HANDLE, nullptr,
+                                           pCopyBufferToImageInfo->dstImage, imageInfo,
+                                           pCopyBufferToImageInfo->dstImageLayout);
             vk->vkCmdCopyBufferToImage2KHR(commandBuffer, pCopyBufferToImageInfo);
             return;
         }
@@ -8640,8 +8859,11 @@ class VkDecoderGlobalState::Impl {
         // same-layout barrier such as an in-renderpass subpass self-dependency, which would
         // clobber the renderpass's attachmentFinalLayouts).
         if (isLayoutTransition ||
-            cmdBufferInfo->imageLayouts.find(img) == cmdBufferInfo->imageLayouts.end()) {
+            (!cmdBufferInfo->inRenderPassContinue &&
+             cmdBufferInfo->imageLayouts.find(img) == cmdBufferInfo->imageLayouts.end())) {
             cmdBufferInfo->imageLayouts[img] = newLayout;
+            cmdBufferInfo->shadowSyncEvents.push_back(
+                CommandBufferInfo::ShadowSyncEvent::OptimalLayout(img, newLayout));
         }
 
         if (!imageInfo->boundColorBuffer.has_value()) {
@@ -8683,13 +8905,23 @@ class VkDecoderGlobalState::Impl {
             getIMBDstQueueFamilyIndex(guestBarrier) == VK_QUEUE_FAMILY_EXTERNAL;
         const bool isExternalAcquire =
             getIMBSrcQueueFamilyIndex(guestBarrier) == VK_QUEUE_FAMILY_EXTERNAL;
-        const bool wasRenderedInCmdBuffer =
+        const bool wasRenderedOrTransferWritten =
             cmdBufferInfo &&
-            cmdBufferInfo->renderedShadowImages.find(img) !=
-                cmdBufferInfo->renderedShadowImages.end();
+            (cmdBufferInfo->renderedShadowImages.find(img) !=
+                 cmdBufferInfo->renderedShadowImages.end() ||
+             cmdBufferInfo->writtenShadowImages.find(img) !=
+                 cmdBufferInfo->writtenShadowImages.end());
+        // Storage images must be in VK_IMAGE_LAYOUT_GENERAL during shader writes; pre-dispatch
+        // barriers transitioning *into* GENERAL (e.g. UNDEFINED -> GENERAL or
+        // SHADER_READ_ONLY_OPTIMAL -> GENERAL) must never be misclassified as post-write releases.
+        const bool wasStorageWriteRelease =
+            cmdBufferInfo &&
+            cmdBufferInfo->storageBoundShadowImages.find(img) !=
+                cmdBufferInfo->storageBoundShadowImages.end() &&
+            guestOldLayout == VK_IMAGE_LAYOUT_GENERAL;
         return isExternalRelease ||
                (!isExternalAcquire && isLayoutTransition &&
-                (wasRenderedInCmdBuffer ||
+                (wasRenderedOrTransferWritten || wasStorageWriteRelease ||
                  guestOldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
                  guestOldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ||
                  guestNewLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
@@ -8705,6 +8937,10 @@ class VkDecoderGlobalState::Impl {
                 layout = layoutIt->second;
             }
         }
+        // Only coerce UNDEFINED/PREINITIALIZED to COLOR_ATTACHMENT_OPTIMAL for images actually
+        // rendered as color attachments (`renderedShadowImages`), NOT for storage images or
+        // transfers (`writtenShadowImages`), so uninitialized storage images are never given an
+        // invalid COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_SRC_OPTIMAL transition.
         if ((layout == VK_IMAGE_LAYOUT_UNDEFINED || layout == VK_IMAGE_LAYOUT_PREINITIALIZED) &&
             cmdBufferInfo &&
             cmdBufferInfo->renderedShadowImages.find(img) !=
@@ -8768,26 +9004,20 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
-    // See `ImageInfo::ShadowedImageMemory`.
-    void recordShadowImageCopyLocked(VulkanDispatch* vk, VkCommandBuffer commandBuffer,
-                                     CommandBufferInfo* cmdBufferInfo, VkImage img,
-                                     const ImageInfo* imageInfo,
-                                     ImageInfo::ShadowedImageMemory* shadowed, bool isRelease,
-                                     VkImageLayout currentLayout) REQUIRES(mMutex) {
-        VkImageLayout linearOldLayout = shadowed->linearImageLayout;
-        if (cmdBufferInfo) {
-            auto it = cmdBufferInfo->shadowLinearImageLayouts.find(img);
-            if (it != cmdBufferInfo->shadowLinearImageLayouts.end()) {
-                linearOldLayout = it->second;
-            }
-        }
+    // Records barrier -> vkCmdCopyImage -> barrier between `linearImage` and `optimalImage`
+    // without requiring `mMutex`. Safe to call both inline during guest command recording and
+    // when recording pre-submit shadow acquire command buffers in `on_vkQueueSubmit()`.
+    static void recordShadowImageCopyCommands(VulkanDispatch* vk, VkCommandBuffer commandBuffer,
+                                              VkImage linearImage, VkImage optimalImage,
+                                              VkImageLayout linearOldLayout,
+                                              VkImageLayout currentLayout, VkFormat imageFormat,
+                                              VkExtent3D extent, bool isRelease) {
         const VkImageLayout optimalTransferLayout =
             isRelease ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
                       : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         const VkImageLayout linearTransferLayout =
             isRelease ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
                       : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        const VkFormat imageFormat = imageInfo->imageCreateInfoShallow.format;
         const VkImageAspectFlags aspectMask = getFormatAspects(imageFormat);
         VkImageMemoryBarrier toTransfer[2] = {
             {
@@ -8802,13 +9032,15 @@ class VkDecoderGlobalState::Impl {
                 .newLayout = optimalTransferLayout,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = shadowed->optimalImage,
+                .image = optimalImage,
                 .subresourceRange = {aspectMask, 0, 1, 0, 1},
             },
             {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .pNext = nullptr,
-                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT |
+                                 (isRelease ? static_cast<VkAccessFlags>(0)
+                                            : static_cast<VkAccessFlags>(VK_ACCESS_HOST_WRITE_BIT)),
                 .dstAccessMask =
                     isRelease ? static_cast<VkAccessFlags>(VK_ACCESS_TRANSFER_WRITE_BIT)
                               : static_cast<VkAccessFlags>(VK_ACCESS_TRANSFER_READ_BIT),
@@ -8816,15 +9048,18 @@ class VkDecoderGlobalState::Impl {
                 .newLayout = linearTransferLayout,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = shadowed->linearImage,
+                .image = linearImage,
                 .subresourceRange = {aspectMask, 0, 1, 0, 1},
             },
         };
-        vk->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2,
-                                 toTransfer);
+        const VkPipelineStageFlags toTransferSrcStage =
+            isRelease ? static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
+                      : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT |
+                                                          VK_PIPELINE_STAGE_HOST_BIT);
+        vk->vkCmdPipelineBarrier(commandBuffer, toTransferSrcStage, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 2, toTransfer);
 
-        auto blitInfoOpt = getBlitInfo(imageFormat, imageInfo->imageCreateInfoShallow.extent);
+        auto blitInfoOpt = getBlitInfo(imageFormat, extent);
         if (!blitInfoOpt || blitInfoOpt->imageCopies.empty()) {
             blitInfoOpt = BlitInfo{
                 .imageCopies =
@@ -8834,19 +9069,19 @@ class VkDecoderGlobalState::Impl {
                             .srcOffset = {0, 0, 0},
                             .dstSubresource = {aspectMask, 0, 0, 1},
                             .dstOffset = {0, 0, 0},
-                            .extent = imageInfo->imageCreateInfoShallow.extent,
+                            .extent = extent,
                         },
                     },
             };
         }
         if (isRelease) {
-            vk->vkCmdCopyImage(commandBuffer, shadowed->optimalImage, optimalTransferLayout,
-                               shadowed->linearImage, linearTransferLayout,
+            vk->vkCmdCopyImage(commandBuffer, optimalImage, optimalTransferLayout, linearImage,
+                               linearTransferLayout,
                                static_cast<uint32_t>(blitInfoOpt->imageCopies.size()),
                                blitInfoOpt->imageCopies.data());
         } else {
-            vk->vkCmdCopyImage(commandBuffer, shadowed->linearImage, linearTransferLayout,
-                               shadowed->optimalImage, optimalTransferLayout,
+            vk->vkCmdCopyImage(commandBuffer, linearImage, linearTransferLayout, optimalImage,
+                               optimalTransferLayout,
                                static_cast<uint32_t>(blitInfoOpt->imageCopies.size()),
                                blitInfoOpt->imageCopies.data());
         }
@@ -8863,7 +9098,7 @@ class VkDecoderGlobalState::Impl {
                 .newLayout = currentLayout,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = shadowed->optimalImage,
+                .image = optimalImage,
                 .subresourceRange = {aspectMask, 0, 1, 0, 1},
             },
             {
@@ -8878,7 +9113,7 @@ class VkDecoderGlobalState::Impl {
                 .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = shadowed->linearImage,
+                .image = linearImage,
                 .subresourceRange = {aspectMask, 0, 1, 0, 1},
             },
         };
@@ -8886,8 +9121,29 @@ class VkDecoderGlobalState::Impl {
             commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 0,
             nullptr, 2, fromTransfer);
+    }
+
+    // See `ImageInfo::ShadowedImageMemory`.
+    void recordShadowImageCopyLocked(VulkanDispatch* vk, VkCommandBuffer commandBuffer,
+                                     CommandBufferInfo* cmdBufferInfo, VkImage img,
+                                     const ImageInfo* imageInfo,
+                                     ImageInfo::ShadowedImageMemory* shadowed, bool isRelease,
+                                     VkImageLayout currentLayout) REQUIRES(mMutex) {
+        VkImageLayout linearOldLayout = shadowed->linearImageLayout;
+        if (cmdBufferInfo) {
+            auto it = cmdBufferInfo->shadowLinearImageLayouts.find(img);
+            if (it != cmdBufferInfo->shadowLinearImageLayouts.end()) {
+                linearOldLayout = it->second;
+            }
+        }
+        recordShadowImageCopyCommands(vk, commandBuffer, shadowed->linearImage,
+                                      shadowed->optimalImage, linearOldLayout, currentLayout,
+                                      imageInfo->imageCreateInfoShallow.format,
+                                      imageInfo->imageCreateInfoShallow.extent, isRelease);
         if (cmdBufferInfo) {
             cmdBufferInfo->shadowLinearImageLayouts[img] = VK_IMAGE_LAYOUT_GENERAL;
+            cmdBufferInfo->shadowSyncEvents.push_back(
+                CommandBufferInfo::ShadowSyncEvent::LinearLayout(img, VK_IMAGE_LAYOUT_GENERAL));
         } else {
             shadowed->linearImageLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
@@ -8899,6 +9155,11 @@ class VkDecoderGlobalState::Impl {
         VulkanDispatch* vk, VkCommandBuffer commandBuffer, uint32_t imageMemoryBarrierCount,
         const VkImageMemoryBarrierType* pGuestImageMemoryBarriers) REQUIRES(mMutex) {
         CommandBufferInfo* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
+        if (cmdBufferInfo && cmdBufferInfo->inRenderPassContinue) {
+            // Never record vkCmdCopyImage inside a secondary command buffer executing within an
+            // inherited render pass (VUID-vkCmdCopyImage-renderpass).
+            return;
+        }
         for (uint32_t i = 0; i < imageMemoryBarrierCount; i++) {
             VkImage img = getIMBImage(pGuestImageMemoryBarriers[i]);
             auto* imageInfo = gfxstream::base::find(mImageInfo, img);
@@ -8917,29 +9178,81 @@ class VkDecoderGlobalState::Impl {
             }
             const bool isExternalAcquire =
                 getIMBSrcQueueFamilyIndex(pGuestImageMemoryBarriers[i]) == VK_QUEUE_FAMILY_EXTERNAL;
+            const bool isExternalRelease =
+                getIMBDstQueueFamilyIndex(pGuestImageMemoryBarriers[i]) == VK_QUEUE_FAMILY_EXTERNAL;
             const bool isRelease =
                 isShadowImageReleaseBarrier(cmdBufferInfo, img, pGuestImageMemoryBarriers[i]);
+            // Only emit an inline linearImage -> optimalImage acquire copy on explicit external
+            // queue-family acquires or transitions out of UNDEFINED/PREINITIALIZED (where
+            // pre-submit acquire cannot run). Non-external transitions out of already-initialized
+            // layouts (e.g. GENERAL -> SHADER_READ_ONLY_OPTIMAL in a later command buffer after an
+            // earlier CB wrote via an UPDATE_AFTER_BIND STORAGE_IMAGE) must not overwrite
+            // optimalImage with stale linearImage contents; pre-submit acquire already syncs
+            // external updates for initialized images before the submit executes.
+            const bool isFromUninitializedLayout =
+                guestOldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                guestOldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED;
             const bool isAcquire =
                 !isRelease &&
                 (isExternalAcquire ||
-                 (isLayoutTransition &&
+                 (isLayoutTransition && isFromUninitializedLayout &&
                   (guestNewLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
                    guestNewLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
-                   (guestOldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
-                    guestNewLayout == VK_IMAGE_LAYOUT_GENERAL))));
-            if (!isRelease && !isAcquire) {
-                continue;
+                   guestNewLayout == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL ||
+                   guestNewLayout == VK_IMAGE_LAYOUT_GENERAL)));
+            if (isRelease || isAcquire) {
+                if (isRelease && cmdBufferInfo) {
+                    cmdBufferInfo->renderedShadowImages.erase(img);
+                    cmdBufferInfo->writtenShadowImages.erase(img);
+                    cmdBufferInfo->storageBoundShadowImages.erase(img);
+                    cmdBufferInfo->flushedShadowImages.insert(img);
+                    cmdBufferInfo->shadowSyncEvents.push_back(
+                        CommandBufferInfo::ShadowSyncEvent::ReleaseFlush(img));
+                } else if (isAcquire && cmdBufferInfo) {
+                    cmdBufferInfo->acquiredShadowImages.insert(img);
+                    cmdBufferInfo->shadowSyncEvents.push_back(
+                        CommandBufferInfo::ShadowSyncEvent::AcquireBarrier(img));
+                }
+                VkImageLayout currentLayout = adjustedNewLayout;
+                if (currentLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                    currentLayout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+                    currentLayout = VK_IMAGE_LAYOUT_GENERAL;
+                }
+                recordShadowImageCopyLocked(vk, commandBuffer, cmdBufferInfo, img, imageInfo,
+                                            shadowed, isRelease, currentLayout);
             }
-            if (isRelease && cmdBufferInfo) {
-                cmdBufferInfo->renderedShadowImages.erase(img);
+            // Re-arm storage-image release tracking when a shadowed image transitions into
+            // VK_IMAGE_LAYOUT_GENERAL while a STORAGE_IMAGE descriptor set remains bound in this
+            // command buffer (Vulkan descriptor bindings persist across pipeline barriers).
+            if (cmdBufferInfo && !isExternalRelease && guestNewLayout == VK_IMAGE_LAYOUT_GENERAL) {
+                bool hasBoundStorageForImg = false;
+                for (VkDescriptorSet ds : cmdBufferInfo->allDescriptorSets) {
+                    const auto* dsInfo = gfxstream::base::find(mDescriptorSetInfo, ds);
+                    if (!dsInfo || dsInfo->shadowedImageWrites.empty()) {
+                        continue;
+                    }
+                    for (const auto& [slotKey, binding] : dsInfo->shadowedImageWrites) {
+                        if (binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                            !binding.imageViewAlive.expired() && binding.image == img) {
+                            hasBoundStorageForImg = true;
+                            break;
+                        }
+                    }
+                    if (hasBoundStorageForImg) {
+                        break;
+                    }
+                }
+                if (hasBoundStorageForImg) {
+                    cmdBufferInfo->storageBoundShadowImages.insert(img);
+                    cmdBufferInfo->flushedShadowImages.erase(img);
+                } else if (cmdBufferInfo->hasBoundUpdateAfterBindStorageImage) {
+                    cmdBufferInfo->flushedShadowImages.erase(img);
+                }
+                if (hasBoundStorageForImg || cmdBufferInfo->hasBoundUpdateAfterBindStorageImage) {
+                    cmdBufferInfo->shadowSyncEvents.push_back(
+                        CommandBufferInfo::ShadowSyncEvent::RearmStorageImage(img));
+                }
             }
-            VkImageLayout currentLayout = adjustedNewLayout;
-            if (currentLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
-                currentLayout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
-                currentLayout = VK_IMAGE_LAYOUT_GENERAL;
-            }
-            recordShadowImageCopyLocked(vk, commandBuffer, cmdBufferInfo, img, imageInfo, shadowed,
-                                        isRelease, currentLayout);
         }
     }
 
@@ -8947,22 +9260,66 @@ class VkDecoderGlobalState::Impl {
     void syncShadowImageForCommandBufferLocked(VulkanDispatch* vk, VkCommandBuffer commandBuffer,
                                                CommandBufferInfo* commandBufferInfo)
         REQUIRES(mMutex) {
-        for (VkImage img : commandBufferInfo->renderedShadowImages) {
-            auto* imageInfo = gfxstream::base::find(mImageInfo, img);
-            if (!imageInfo) {
-                continue;
+        if (commandBufferInfo->inRenderPassContinue) {
+            // Defer flushing to the executing primary command buffer (outside the render pass)
+            // so we never record vkCmdCopyImage inside a RENDER_PASS_CONTINUE secondary CB.
+            return;
+        }
+        // Also capture any STORAGE_IMAGE shadowed bindings updated between vkCmdBindDescriptorSets
+        // and vkEndCommandBuffer that were not already flushed by an explicit release barrier.
+        if (mShadowedImageCount.load(std::memory_order_acquire) > 0) {
+            for (VkDescriptorSet ds : commandBufferInfo->allDescriptorSets) {
+                const auto* dsInfo = gfxstream::base::find(mDescriptorSetInfo, ds);
+                if (!dsInfo || dsInfo->shadowedImageWrites.empty()) {
+                    continue;
+                }
+                for (const auto& [slotKey, binding] : dsInfo->shadowedImageWrites) {
+                    if (binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                        !binding.imageViewAlive.expired() &&
+                        commandBufferInfo->flushedShadowImages.find(binding.image) ==
+                            commandBufferInfo->flushedShadowImages.end()) {
+                        commandBufferInfo->storageBoundShadowImages.insert(binding.image);
+                    }
+                }
             }
+        }
+
+        std::unordered_set<VkImage> toFlush;
+        toFlush.insert(commandBufferInfo->renderedShadowImages.begin(),
+                       commandBufferInfo->renderedShadowImages.end());
+        toFlush.insert(commandBufferInfo->writtenShadowImages.begin(),
+                       commandBufferInfo->writtenShadowImages.end());
+        toFlush.insert(commandBufferInfo->storageBoundShadowImages.begin(),
+                       commandBufferInfo->storageBoundShadowImages.end());
+        for (VkImage img : toFlush) {
+            auto* imageInfo = gfxstream::base::find(mImageInfo, img);
             auto* shadowed =
-                std::get_if<ImageInfo::ShadowedImageMemory>(&imageInfo->memoryState);
+                imageInfo ? std::get_if<ImageInfo::ShadowedImageMemory>(&imageInfo->memoryState)
+                          : nullptr;
             if (!shadowed) {
+                commandBufferInfo->renderedShadowImages.erase(img);
+                commandBufferInfo->writtenShadowImages.erase(img);
+                commandBufferInfo->storageBoundShadowImages.erase(img);
                 continue;
             }
             const VkImageLayout currentLayout =
                 resolveShadowImagePreBarrierHostLayout(commandBufferInfo, img, *imageInfo);
+            if (currentLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                currentLayout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+                // Keep `img` tracked so if this is a secondary CB whose parent primary CB
+                // transitions `img` before vkCmdExecuteCommands, on_vkCmdExecuteCommands
+                // propagates the pending write to the primary CB.
+                continue;
+            }
             recordShadowImageCopyLocked(vk, commandBuffer, commandBufferInfo, img, imageInfo,
                                         shadowed, /*isRelease=*/true, currentLayout);
+            commandBufferInfo->flushedShadowImages.insert(img);
+            commandBufferInfo->shadowSyncEvents.push_back(
+                CommandBufferInfo::ShadowSyncEvent::ReleaseFlush(img));
+            commandBufferInfo->renderedShadowImages.erase(img);
+            commandBufferInfo->writtenShadowImages.erase(img);
+            commandBufferInfo->storageBoundShadowImages.erase(img);
         }
-        commandBufferInfo->renderedShadowImages.clear();
     }
 
     void on_vkCmdPipelineBarrier(
@@ -9568,6 +9925,10 @@ class VkDecoderGlobalState::Impl {
         VkMemoryAllocationInputs allocInputs = {
             .pAllocateInfo = pAllocateInfo,
         };
+        const auto* dedicatedAllocInfoPtr =
+            vk_find_struct<VkMemoryDedicatedAllocateInfo>(pAllocateInfo);
+        const auto* importCbInfoPtr =
+            vk_find_struct<VkImportColorBufferGOOGLE>(pAllocateInfo);
         {
             std::lock_guard<std::mutex> lock(mMutex);
 
@@ -9597,10 +9958,28 @@ class VkDecoderGlobalState::Impl {
             allocInputs.deviceUsesAstcCpuDecompression =
                 (deviceInfo->useAstcCpuDecompression && deviceInfo->emulateTextureAstc);
             allocInputs.isSnapshotLoading = (mSnapshotState == SnapshotState::Loading);
+
+            if (dedicatedAllocInfoPtr && dedicatedAllocInfoPtr->image != VK_NULL_HANDLE) {
+                if (const auto* imageInfo =
+                        gfxstream::base::find(mImageInfo, dedicatedAllocInfoPtr->image);
+                    imageInfo && imageInfo->device == device) {
+                    allocInputs.dedicatedImageEligibleForShadowBind =
+                        (imageInfo->compressInfo == nullptr && imageInfo->anbInfo == nullptr);
+                    allocInputs.dedicatedImageTiling = imageInfo->imageCreateInfoShallow.tiling;
+                    if (importCbInfoPtr && allocInputs.dedicatedImageEligibleForShadowBind &&
+                        (vk->vkGetImageMemoryRequirements || vk->vkGetImageMemoryRequirements2 ||
+                         vk->vkGetImageMemoryRequirements2KHR)) {
+                        VkMemoryRequirements dedicatedImgReqs{};
+                        getImageMemoryRequirements(vk, device, dedicatedAllocInfoPtr->image,
+                                                   imageInfo->imageCreateInfoShallow.tiling,
+                                                   &dedicatedImgReqs);
+                        allocInputs.dedicatedImageMemoryTypeBits = dedicatedImgReqs.memoryTypeBits;
+                    }
+                }
+            }
         }
 
-        if (const auto* importCbInfoPtr =
-                vk_find_struct<VkImportColorBufferGOOGLE>(pAllocateInfo)) {
+        if (importCbInfoPtr) {
             ImportedColorBufferAllocationInfo info;
             // In render server workers, the guest ASG shared-memory ring can deliver
             // vkAllocateMemory ahead of the async controlq CTX_ATTACH_RESOURCE IPC that imports
@@ -9619,6 +9998,19 @@ class VkDecoderGlobalState::Impl {
                           importCbInfoPtr->colorBuffer, &info.allocationSize,
                           &info.hostMemoryTypeIndex, &info.dedicatedAllocation, &info.mappedPtr);
             if (found) {
+                if (auto cbInfoOpt =
+                        m_vkEmulation->getColorBufferInfo(importCbInfoPtr->colorBuffer)) {
+                    info.usesDrmFormatModifier = cbInfoOpt->imageCreateInfoShallow.tiling ==
+                                                 VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+                    info.isLinearOrHostVisible =
+                        (cbInfoOpt->memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 ||
+                        cbInfoOpt->imageCreateInfoShallow.tiling == VK_IMAGE_TILING_LINEAR ||
+                        info.usesDrmFormatModifier;
+                    info.isAndroidHardwareBuffer =
+                        cbInfoOpt->memory.handleInfo.has_value() &&
+                        cbInfoOpt->memory.handleInfo->streamHandleType ==
+                            STREAM_HANDLE_TYPE_PLATFORM_AHB;
+                }
                 allocInputs.importedColorBufferInfo = info;
             }
         } else if (const auto* importBufInfoPtr =
@@ -9721,7 +10113,8 @@ class VkDecoderGlobalState::Impl {
     }
 
     void destroyMemoryWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
-                                        VkDeviceMemory memory, MemoryInfo& memoryInfo) {
+                                        VkDeviceMemory memory, MemoryInfo& memoryInfo,
+                                        DeviceOpTracker* deviceOpTracker) {
         if (memoryInfo.directMapped) {
             // if direct mapped, we leave it up to the guest address space driver
             // to control the unmapping of kvm slot on the host side
@@ -9739,6 +10132,13 @@ class VkDecoderGlobalState::Impl {
 
         if (memoryInfo.needUnmap && memoryInfo.ptr) {
             deviceDispatch->vkUnmapMemory(device, memory);
+        }
+
+        prunePendingUses(memoryInfo.pendingUses);
+        if (deviceOpTracker && !memoryInfo.pendingUses.empty()) {
+            deviceOpTracker->AddPendingGarbage(std::move(memoryInfo.pendingUses), memory);
+            deviceOpTracker->PollAndProcessGarbage();
+            return;
         }
 
         deviceDispatch->vkFreeMemory(device, memory, nullptr);
@@ -9775,11 +10175,13 @@ class VkDecoderGlobalState::Impl {
         if (memoryInfoIt == mMemoryInfo.end()) return;
         auto& memoryInfo = memoryInfoIt->second;
 
+        DeviceOpTracker* deviceOpTracker = nullptr;
         if (auto* deviceInfo = gfxstream::base::find(mDeviceInfo, memoryInfo.device)) {
             deviceInfo->emulatedCoherentMemories.erase(memory);
+            deviceOpTracker = deviceInfo->deviceOpTracker.get();
         }
 
-        destroyMemoryWithExclusiveInfo(device, deviceDispatch, memory, memoryInfo);
+        destroyMemoryWithExclusiveInfo(device, deviceDispatch, memory, memoryInfo, deviceOpTracker);
 
         mMemoryInfo.erase(memoryInfoIt);
     }
@@ -10491,12 +10893,57 @@ class VkDecoderGlobalState::Impl {
         CommandBufferInfo& cmdBuffer = mCommandBufferInfo[commandBuffer];
         cmdBuffer.subCmds.insert(cmdBuffer.subCmds.end(), pCommandBuffers,
                                  pCommandBuffers + commandBufferCount);
+        const bool hasShadowedImages =
+            mShadowedImageCount.load(std::memory_order_acquire) > 0;
+        for (uint32_t i = 0; i < commandBufferCount; ++i) {
+            const VkCommandBuffer subCmd = pCommandBuffers[i];
+            cmdBuffer.shadowSyncEvents.push_back(
+                CommandBufferInfo::ShadowSyncEvent::ExecuteSecondary(subCmd));
+            const auto* subInfo = gfxstream::base::find(mCommandBufferInfo, subCmd);
+            if (!subInfo) {
+                continue;
+            }
+            if (!hasShadowedImages) {
+                continue;
+            }
+            // Propagate any unflushed shadow writes from secondary command buffers (e.g.
+            // RENDER_PASS_CONTINUE secondary CBs whose copy cannot run inside a render pass, or
+            // compute secondary CBs whose target image was still UNDEFINED at secondary CB end)
+            // so the executing primary CB flushes them outside the render pass / after transitions.
+            for (VkImage img : subInfo->renderedShadowImages) {
+                cmdBuffer.renderedShadowImages.insert(img);
+                cmdBuffer.flushedShadowImages.erase(img);
+            }
+            for (VkImage img : subInfo->writtenShadowImages) {
+                cmdBuffer.writtenShadowImages.insert(img);
+                cmdBuffer.flushedShadowImages.erase(img);
+            }
+            for (VkImage img : subInfo->storageBoundShadowImages) {
+                cmdBuffer.storageBoundShadowImages.insert(img);
+                cmdBuffer.flushedShadowImages.erase(img);
+            }
+            for (VkDescriptorSet ds : subInfo->allDescriptorSets) {
+                const auto* dsInfo = gfxstream::base::find(mDescriptorSetInfo, ds);
+                if (!dsInfo || dsInfo->shadowedImageWrites.empty()) {
+                    continue;
+                }
+                for (const auto& [slotKey, binding] : dsInfo->shadowedImageWrites) {
+                    if (binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                        !binding.imageViewAlive.expired() &&
+                        subInfo->flushedShadowImages.find(binding.image) ==
+                            subInfo->flushedShadowImages.end()) {
+                        cmdBuffer.storageBoundShadowImages.insert(binding.image);
+                        cmdBuffer.flushedShadowImages.erase(binding.image);
+                    }
+                }
+            }
+        }
     }
 
-    // Check if all wait semaphores can be signalled
+    // Check if all wait semaphores can be signalled (caller holds `mMutex`).
     template <typename VkSubmitInfoType>
-    bool safeToSubmit(bool usingSharedPhysicalQueue, uint32_t submitCount,
-                      const VkSubmitInfoType* pSubmits) {
+    bool safeToSubmitLocked(bool usingSharedPhysicalQueue, uint32_t submitCount,
+                            const VkSubmitInfoType* pSubmits) REQUIRES(mMutex) {
         // TODO(b/379862480): also check if the timelinesemaphore feature is enabled on the device
         if (!usingSharedPhysicalQueue) {
             // When the physical queue is not shared, it's app's responsibility to ensure
@@ -10528,8 +10975,6 @@ class VkDecoderGlobalState::Impl {
             for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
                 VkSemaphore waitSemaphore = getWaitSemaphore(submit, i);
 
-                // TODO(b/379862480): inefficient mutex lock
-                std::lock_guard<std::mutex> lock(mMutex);
                 auto semaphoreInfo = gfxstream::base::find(mSemaphoreInfo, waitSemaphore);
                 if (semaphoreInfo == nullptr || !semaphoreInfo->isTimelineSemaphore) continue;
 
@@ -10549,7 +10994,6 @@ class VkDecoderGlobalState::Impl {
             for (uint32_t i = 0; i < signalSemaphoreCount; i++) {
                 VkSemaphore signalSemaphore = getSignalSemaphore(submit, i);
 
-                std::lock_guard<std::mutex> lock(mMutex);
                 auto semaphoreInfo = gfxstream::base::find(mSemaphoreInfo, signalSemaphore);
                 if (semaphoreInfo == nullptr || !semaphoreInfo->isTimelineSemaphore) continue;
 
@@ -10597,36 +11041,19 @@ class VkDecoderGlobalState::Impl {
         return true;
     }
 
-    VkResult dispatchVkQueueSubmit(VulkanDispatch* vk, VkQueue unboxed_queue, uint32_t submitCount,
-                                   const VkSubmitInfo* pSubmits, VkFence fence) {
+    VkResult dispatchHostVkQueueSubmit(VulkanDispatch* vk, VkQueue unboxed_queue,
+                                       uint32_t submitCount, const VkSubmitInfo* pSubmits,
+                                       VkFence fence) {
         VkResult res = vk->vkQueueSubmit(unboxed_queue, submitCount, pSubmits, fence);
         if (res != VK_SUCCESS) {
             GFXSTREAM_VERBOSE("vkQueueSubmit failed with %s [%d]", string_VkResult(res), res);
-            return res;
         }
-
-        // Update status for signal semaphores when virtual queue is enabled
-        // to be able to handle wait-before-signal conditions
-        if (getFeatures().VulkanVirtualQueue.enabled()) {
-            for (uint32_t submitIndex = 0; submitIndex < submitCount; submitIndex++) {
-                const auto& submit = pSubmits[submitIndex];
-                for (uint32_t semaphoreIndex = 0; semaphoreIndex < getSignalSemaphoreCount(submit);
-                     semaphoreIndex++) {
-                    VkSemaphore sem = getSignalSemaphore(submit, semaphoreIndex);
-                    res = onSemaphoreSignalledOnSharedQueue(
-                        vk, sem, getSignalSemaphoreValue(submit, semaphoreIndex));
-                    if (res != VK_SUCCESS) {
-                        return res;
-                    }
-                }
-            }
-        }
-
-        return VK_SUCCESS;
+        return res;
     }
 
-    VkResult dispatchVkQueueSubmit(VulkanDispatch* vk, VkQueue unboxed_queue, uint32_t submitCount,
-                                   const VkSubmitInfo2* pSubmits, VkFence fence) {
+    VkResult dispatchHostVkQueueSubmit(VulkanDispatch* vk, VkQueue unboxed_queue,
+                                       uint32_t submitCount, const VkSubmitInfo2* pSubmits,
+                                       VkFence fence) {
         VkResult res = VK_SUCCESS;
         if (vk->vkQueueSubmit2) {
             res = vk->vkQueueSubmit2(unboxed_queue, submitCount, pSubmits, fence);
@@ -10637,25 +11064,28 @@ class VkDecoderGlobalState::Impl {
         }
         if (res != VK_SUCCESS) {
             GFXSTREAM_VERBOSE("vkQueueSubmit2 failed with %s [%d]", string_VkResult(res), res);
-            return res;
         }
+        return res;
+    }
 
-        // Update status for signal semaphores when virtual queue is enabled
-        // to be able to handle wait-before-signal conditions
-        if (getFeatures().VulkanVirtualQueue.enabled()) {
-            for (uint32_t i = 0; i < submitCount; i++) {
-                const auto& s = pSubmits[i];
-                for (uint32_t j = 0; j < s.signalSemaphoreInfoCount; j++) {
-                    const VkSemaphoreSubmitInfo& signalSemaphoreInfo = s.pSignalSemaphoreInfos[j];
-                    res = onSemaphoreSignalledOnSharedQueue(vk, signalSemaphoreInfo.semaphore,
-                                                            signalSemaphoreInfo.value);
-                    if (res != VK_SUCCESS) {
-                        return res;
-                    }
+    template <typename VkSubmitInfoType>
+    VkResult notifyVirtualQueueSignalSemaphores(VulkanDispatch* vk, uint32_t submitCount,
+                                                const VkSubmitInfoType* pSubmits) EXCLUDES(mMutex) {
+        if (!getFeatures().VulkanVirtualQueue.enabled()) {
+            return VK_SUCCESS;
+        }
+        for (uint32_t submitIndex = 0; submitIndex < submitCount; submitIndex++) {
+            const auto& submit = pSubmits[submitIndex];
+            const uint32_t signalCount = getSignalSemaphoreCount(submit);
+            for (uint32_t semaphoreIndex = 0; semaphoreIndex < signalCount; semaphoreIndex++) {
+                VkSemaphore sem = getSignalSemaphore(submit, semaphoreIndex);
+                VkResult res = onSemaphoreSignalledOnSharedQueue(
+                    vk, sem, getSignalSemaphoreValue(submit, semaphoreIndex));
+                if (res != VK_SUCCESS) {
+                    return res;
                 }
             }
         }
-
         return VK_SUCCESS;
     }
 
@@ -10725,6 +11155,960 @@ class VkDecoderGlobalState::Impl {
         return pSubmit.pSignalSemaphoreInfos[i].value;
     }
 
+    struct PendingShadowSync {
+        VkImage img = VK_NULL_HANDLE;
+        VkImage linearImage = VK_NULL_HANDLE;
+        VkImage optimalImage = VK_NULL_HANDLE;
+        VkImageLayout linearOldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+        VkImageLayout optimalLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkExtent3D extent = {};
+        bool isRelease = false;
+    };
+
+    static bool isProtectedSubmit(const VkSubmitInfo& submit) {
+        for (const auto* next = reinterpret_cast<const VkBaseInStructure*>(submit.pNext);
+             next != nullptr; next = next->pNext) {
+            if (next->sType == VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO) {
+                return reinterpret_cast<const VkProtectedSubmitInfo*>(next)->protectedSubmit ==
+                       VK_TRUE;
+            }
+        }
+        return false;
+    }
+
+    static bool isProtectedSubmit(const VkSubmitInfo2& submit) {
+        return (submit.flags & VK_SUBMIT_PROTECTED_BIT) != 0;
+    }
+
+    static void prunePendingUses(std::vector<DeviceOpWaitable>& pendingUses) {
+        pendingUses.erase(
+            std::remove_if(pendingUses.begin(), pendingUses.end(),
+                           [](const DeviceOpWaitable& w) { return !w.valid() || IsDone(w); }),
+            pendingUses.end());
+    }
+
+    static void addPendingUse(std::vector<DeviceOpWaitable>& pendingUses,
+                              const DeviceOpWaitable& waitable) {
+        prunePendingUses(pendingUses);
+        if (waitable.valid() && !IsDone(waitable)) {
+            pendingUses.push_back(waitable);
+        }
+    }
+
+    void recordShadowedImageUseLocked(VkImage img, const DeviceOpWaitable& completion)
+        REQUIRES(mMutex) {
+        if (!completion.valid()) {
+            return;
+        }
+        auto imageIte = mImageInfo.find(img);
+        if (imageIte == mImageInfo.end()) {
+            return;
+        }
+        auto* shadowed = std::get_if<ImageInfo::ShadowedImageMemory>(&imageIte->second.memoryState);
+        if (!shadowed) {
+            return;
+        }
+        addPendingUse(shadowed->pendingUses, completion);
+        if (shadowed->linearImageMemory != VK_NULL_HANDLE) {
+            if (auto* memInfo = gfxstream::base::find(mMemoryInfo, shadowed->linearImageMemory)) {
+                addPendingUse(memInfo->pendingUses, completion);
+            }
+        }
+    }
+
+    // Iteratively traverses all primary and secondary command buffers in `submit` in recording /
+    // execution order using a heap-allocated stack and active-stack cycle tracking (allowing
+    // VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT re-executions while bounding cyclic/DAG
+    // guest input). Collects:
+    //  - `outAcquires`: pre-submit linearImage -> optimalImage copies for shadowed images read
+    //    before any acquire barrier in this submit;
+    //  - `outReleases`: post-submit optimalImage -> linearImage copies for shadowed storage images
+    //    not followed by a subsequent `kReleaseFlush` event in this submit whose post-submit
+    //    layout is valid;
+    //  - `runningOptimalLayouts`: updated to post-submit layouts across primary/secondary CBs;
+    //  - `runningInCbLinearLayouts`: updated ONLY for in-CB `kLinearLayout` events (not speculative
+    //    pre-/post-submit sync CBs, which are committed only after sync CB recording succeeds);
+    //  - `runningEffectiveLinearLayouts`: also tracks planned pre-/post-submit sync CB transitions
+    //    across a multi-submit batch.
+    template <typename VkSubmitInfoType>
+    void collectShadowedOpsForSubmitLocked(
+        const VkSubmitInfoType& submit,
+        std::unordered_map<VkImage, VkImageLayout>& runningOptimalLayouts,
+        std::unordered_map<VkImage, VkImageLayout>& runningInCbLinearLayouts,
+        std::unordered_map<VkImage, VkImageLayout>& runningEffectiveLinearLayouts,
+        std::vector<PendingShadowSync>& outAcquires, std::vector<PendingShadowSync>& outReleases,
+        std::unordered_set<VkImage>& outTouchedShadowImages) REQUIRES(mMutex) {
+        const int cmdCount = getCommandBufferCount(submit);
+        if (cmdCount <= 0) {
+            return;
+        }
+        const bool allowSyncCmdBuf = !isProtectedSubmit(submit);
+        std::unordered_map<VkImage, VkImageLayout> preSubmitOptimalLayouts = runningOptimalLayouts;
+        std::unordered_map<VkImage, VkImageLayout> preSubmitLinearLayouts =
+            runningEffectiveLinearLayouts;
+        std::unordered_set<VkCommandBuffer> activeCmdBufs;
+        std::unordered_set<VkImage> acquiredInSubmit;
+        std::unordered_set<VkImage> pendingStorageReleases;
+        std::vector<VkImage> storageCandidates;
+        std::unordered_set<VkImage> storageCandidatesSeen;
+
+        auto maybeAddAcquire = [&](VkImage img) {
+            if (!allowSyncCmdBuf || img == VK_NULL_HANDLE ||
+                acquiredInSubmit.find(img) != acquiredInSubmit.end()) {
+                return;
+            }
+            const auto* imageInfo = gfxstream::base::find(mImageInfo, img);
+            if (!imageInfo) {
+                return;
+            }
+            const auto* shadowed =
+                std::get_if<ImageInfo::ShadowedImageMemory>(&imageInfo->memoryState);
+            if (!shadowed) {
+                return;
+            }
+            VkImageLayout optimalLayout = imageInfo->layout;
+            if (auto it = preSubmitOptimalLayouts.find(img); it != preSubmitOptimalLayouts.end()) {
+                optimalLayout = it->second;
+            }
+            // If optimalImage is still UNDEFINED/PREINITIALIZED before this submit, it cannot
+            // legally be sampled prior to an in-command-buffer layout transition.
+            if (optimalLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                optimalLayout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+                return;
+            }
+            VkImageLayout linearLayout = shadowed->linearImageLayout;
+            if (auto it = preSubmitLinearLayouts.find(img); it != preSubmitLinearLayouts.end()) {
+                linearLayout = it->second;
+            }
+            outAcquires.push_back(PendingShadowSync{
+                .img = img,
+                .linearImage = shadowed->linearImage,
+                .optimalImage = shadowed->optimalImage,
+                .linearOldLayout = linearLayout,
+                .optimalLayout = optimalLayout,
+                .format = imageInfo->imageCreateInfoShallow.format,
+                .extent = imageInfo->imageCreateInfoShallow.extent,
+                .isRelease = false,
+            });
+            acquiredInSubmit.insert(img);
+            preSubmitLinearLayouts[img] = VK_IMAGE_LAYOUT_GENERAL;
+        };
+
+        struct TraversalFrame {
+            VkCommandBuffer cb;
+            const CommandBufferInfo* cmdInfo;
+            size_t nextEventIdx;
+            std::unordered_set<VkImage> boundStorageImages;
+        };
+        std::vector<TraversalFrame> stack;
+        constexpr size_t kMaxTraversalVisits = 65536;
+        size_t totalVisits = 0;
+
+        auto pushCmdBuffer = [&](VkCommandBuffer cb) {
+            if (totalVisits >= kMaxTraversalVisits || !activeCmdBufs.insert(cb).second) {
+                return;
+            }
+            const CommandBufferInfo* cmdInfo = gfxstream::base::find(mCommandBufferInfo, cb);
+            if (!cmdInfo) {
+                activeCmdBufs.erase(cb);
+                return;
+            }
+            ++totalVisits;
+            for (const auto& [img, layout] : cmdInfo->shadowLinearImageLayouts) {
+                outTouchedShadowImages.insert(img);
+            }
+            stack.push_back(TraversalFrame{.cb = cb, .cmdInfo = cmdInfo, .nextEventIdx = 0});
+        };
+
+        for (int j = 0; j < cmdCount; ++j) {
+            pushCmdBuffer(getCommandBuffer(submit, j));
+            while (!stack.empty()) {
+                TraversalFrame& frame = stack.back();
+                if (frame.nextEventIdx >= frame.cmdInfo->shadowSyncEvents.size()) {
+                    activeCmdBufs.erase(frame.cb);
+                    stack.pop_back();
+                    continue;
+                }
+                const CommandBufferInfo::ShadowSyncEvent ev =
+                    frame.cmdInfo->shadowSyncEvents[frame.nextEventIdx++];
+                switch (ev.type) {
+                    case CommandBufferInfo::ShadowSyncEvent::Type::kAcquireBarrier:
+                        acquiredInSubmit.insert(ev.image);
+                        break;
+                    case CommandBufferInfo::ShadowSyncEvent::Type::kReleaseFlush:
+                        pendingStorageReleases.erase(ev.image);
+                        break;
+                    case CommandBufferInfo::ShadowSyncEvent::Type::kReadImage:
+                        maybeAddAcquire(ev.image);
+                        break;
+                    case CommandBufferInfo::ShadowSyncEvent::Type::kBindDescriptorSet: {
+                        const auto* descriptorSetInfo =
+                            gfxstream::base::find(mDescriptorSetInfo, ev.descriptorSet);
+                        if (!descriptorSetInfo || descriptorSetInfo->shadowedImageWrites.empty()) {
+                            break;
+                        }
+                        for (const auto& [slotKey, binding] :
+                             descriptorSetInfo->shadowedImageWrites) {
+                            if (binding.imageViewAlive.expired()) {
+                                continue;
+                            }
+                            maybeAddAcquire(binding.image);
+                            if (allowSyncCmdBuf &&
+                                binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+                                frame.boundStorageImages.insert(binding.image);
+                                pendingStorageReleases.insert(binding.image);
+                                if (storageCandidatesSeen.insert(binding.image).second) {
+                                    storageCandidates.push_back(binding.image);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case CommandBufferInfo::ShadowSyncEvent::Type::kExecuteSecondary:
+                        pushCmdBuffer(ev.subCmd);
+                        break;
+                    case CommandBufferInfo::ShadowSyncEvent::Type::kOptimalLayout:
+                        runningOptimalLayouts[ev.image] = ev.layout;
+                        break;
+                    case CommandBufferInfo::ShadowSyncEvent::Type::kLinearLayout:
+                        runningInCbLinearLayouts[ev.image] = ev.layout;
+                        runningEffectiveLinearLayouts[ev.image] = ev.layout;
+                        outTouchedShadowImages.insert(ev.image);
+                        break;
+                    case CommandBufferInfo::ShadowSyncEvent::Type::kRearmStorageImage:
+                        if (allowSyncCmdBuf &&
+                            frame.boundStorageImages.find(ev.image) !=
+                                frame.boundStorageImages.end()) {
+                            pendingStorageReleases.insert(ev.image);
+                        }
+                        break;
+                }
+            }
+        }
+
+        // Reflect planned pre-submit acquires in `runningEffectiveLinearLayouts` for subsequent
+        // submits in this batch (without prematurely advancing `runningInCbLinearLayouts`).
+        for (const PendingShadowSync& acq : outAcquires) {
+            if (runningEffectiveLinearLayouts.find(acq.img) ==
+                runningEffectiveLinearLayouts.end()) {
+                runningEffectiveLinearLayouts[acq.img] = VK_IMAGE_LAYOUT_GENERAL;
+            }
+        }
+
+        // Emit post-submit release copies for storage images bound in this submit (including via
+        // UPDATE_AFTER_BIND) that were not followed by an inline `kReleaseFlush` and whose
+        // post-submit layout is initialized.
+        for (VkImage img : storageCandidates) {
+            if (pendingStorageReleases.find(img) == pendingStorageReleases.end()) {
+                continue;
+            }
+            const auto* imageInfo = gfxstream::base::find(mImageInfo, img);
+            if (!imageInfo) {
+                continue;
+            }
+            const auto* shadowed =
+                std::get_if<ImageInfo::ShadowedImageMemory>(&imageInfo->memoryState);
+            if (!shadowed) {
+                continue;
+            }
+            VkImageLayout postOptimalLayout = imageInfo->layout;
+            if (auto it = runningOptimalLayouts.find(img); it != runningOptimalLayouts.end()) {
+                postOptimalLayout = it->second;
+            }
+            if (postOptimalLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                postOptimalLayout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+                continue;
+            }
+            VkImageLayout postLinearLayout = shadowed->linearImageLayout;
+            if (auto it = runningEffectiveLinearLayouts.find(img);
+                it != runningEffectiveLinearLayouts.end()) {
+                postLinearLayout = it->second;
+            }
+            outReleases.push_back(PendingShadowSync{
+                .img = img,
+                .linearImage = shadowed->linearImage,
+                .optimalImage = shadowed->optimalImage,
+                .linearOldLayout = postLinearLayout,
+                .optimalLayout = postOptimalLayout,
+                .format = imageInfo->imageCreateInfoShallow.format,
+                .extent = imageInfo->imageCreateInfoShallow.extent,
+                .isRelease = true,
+            });
+            runningEffectiveLinearLayouts[img] = VK_IMAGE_LAYOUT_GENERAL;
+        }
+    }
+
+    template <typename VkSubmitInfoType>
+    void collectReferencedShadowedImagesLocked(
+        uint32_t submitCount, const VkSubmitInfoType* pSubmits,
+        std::unordered_set<VkImage>& outShadowImages) REQUIRES(mMutex) {
+        std::unordered_set<VkCommandBuffer> visited;
+        std::vector<VkCommandBuffer> worklist;
+        auto enqueue = [&](VkCommandBuffer cb) {
+            if (visited.insert(cb).second) {
+                worklist.push_back(cb);
+            }
+        };
+        for (uint32_t i = 0; i < submitCount; ++i) {
+            const int cmdCount = getCommandBufferCount(pSubmits[i]);
+            for (int j = 0; j < cmdCount; ++j) {
+                enqueue(getCommandBuffer(pSubmits[i], j));
+            }
+        }
+        while (!worklist.empty()) {
+            VkCommandBuffer cb = worklist.back();
+            worklist.pop_back();
+            const CommandBufferInfo* cmdInfo = gfxstream::base::find(mCommandBufferInfo, cb);
+            if (!cmdInfo) {
+                continue;
+            }
+            for (const auto& [img, layout] : cmdInfo->shadowLinearImageLayouts) {
+                outShadowImages.insert(img);
+            }
+            for (const auto& [img, layout] : cmdInfo->imageLayouts) {
+                if (const auto* imgInfo = gfxstream::base::find(mImageInfo, img);
+                    imgInfo && std::holds_alternative<ImageInfo::ShadowedImageMemory>(
+                                   imgInfo->memoryState)) {
+                    outShadowImages.insert(img);
+                }
+            }
+            for (VkImage img : cmdInfo->acquiredShadowImages) {
+                outShadowImages.insert(img);
+            }
+            for (VkImage img : cmdInfo->readShadowImages) {
+                outShadowImages.insert(img);
+            }
+            for (VkImage img : cmdInfo->renderedShadowImages) {
+                outShadowImages.insert(img);
+            }
+            for (VkImage img : cmdInfo->writtenShadowImages) {
+                outShadowImages.insert(img);
+            }
+            for (VkImage img : cmdInfo->storageBoundShadowImages) {
+                outShadowImages.insert(img);
+            }
+            for (VkImage img : cmdInfo->flushedShadowImages) {
+                outShadowImages.insert(img);
+            }
+            for (VkDescriptorSet ds : cmdInfo->allDescriptorSets) {
+                const auto* dsInfo = gfxstream::base::find(mDescriptorSetInfo, ds);
+                if (!dsInfo || dsInfo->shadowedImageWrites.empty()) {
+                    continue;
+                }
+                for (const auto& [slotKey, binding] : dsInfo->shadowedImageWrites) {
+                    if (!binding.imageViewAlive.expired() && binding.image != VK_NULL_HANDLE) {
+                        outShadowImages.insert(binding.image);
+                    }
+                }
+            }
+            for (VkCommandBuffer subCmd : cmdInfo->subCmds) {
+                enqueue(subCmd);
+            }
+        }
+    }
+
+    // Replays ordered layout events (`kOptimalLayout`, `kLinearLayout`, `kExecuteSecondary`)
+    // across all primary and secondary command buffers in exact execution order using an
+    // active-stack cycle guard so secondary CB transitions never clobber later primary CB
+    // transitions and VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT re-executions are preserved.
+    template <typename VkSubmitInfoType>
+    void commitCommandBufferLayoutsLocked(
+        uint32_t submitCount, const VkSubmitInfoType* pSubmits,
+        const std::unordered_map<VkImage, VkImageLayout>* shadowLinearLayouts) REQUIRES(mMutex) {
+        std::unordered_set<VkCommandBuffer> activeCmdBufs;
+        struct LayoutFrame {
+            VkCommandBuffer cb;
+            const CommandBufferInfo* cmdInfo;
+            size_t nextEventIdx;
+        };
+        std::vector<LayoutFrame> stack;
+        constexpr size_t kMaxTraversalVisits = 65536;
+        size_t totalVisits = 0;
+
+        auto pushCmd = [&](VkCommandBuffer cb) {
+            if (totalVisits >= kMaxTraversalVisits || !activeCmdBufs.insert(cb).second) {
+                return;
+            }
+            const CommandBufferInfo* cmdInfo = gfxstream::base::find(mCommandBufferInfo, cb);
+            if (!cmdInfo) {
+                activeCmdBufs.erase(cb);
+                return;
+            }
+            ++totalVisits;
+            stack.push_back(LayoutFrame{.cb = cb, .cmdInfo = cmdInfo, .nextEventIdx = 0});
+        };
+
+        for (uint32_t i = 0; i < submitCount; ++i) {
+            const int cmdCount = getCommandBufferCount(pSubmits[i]);
+            for (int j = 0; j < cmdCount; ++j) {
+                pushCmd(getCommandBuffer(pSubmits[i], j));
+                while (!stack.empty()) {
+                    LayoutFrame& frame = stack.back();
+                    if (frame.nextEventIdx >= frame.cmdInfo->shadowSyncEvents.size()) {
+                        activeCmdBufs.erase(frame.cb);
+                        stack.pop_back();
+                        continue;
+                    }
+                    const CommandBufferInfo::ShadowSyncEvent ev =
+                        frame.cmdInfo->shadowSyncEvents[frame.nextEventIdx++];
+                    switch (ev.type) {
+                        case CommandBufferInfo::ShadowSyncEvent::Type::kExecuteSecondary:
+                            pushCmd(ev.subCmd);
+                            break;
+                        case CommandBufferInfo::ShadowSyncEvent::Type::kOptimalLayout: {
+                            auto imageIte = mImageInfo.find(ev.image);
+                            if (imageIte != mImageInfo.end()) {
+                                imageIte->second.layout = ev.layout;
+                            }
+                            break;
+                        }
+                        case CommandBufferInfo::ShadowSyncEvent::Type::kLinearLayout: {
+                            auto imageIte = mImageInfo.find(ev.image);
+                            if (imageIte != mImageInfo.end()) {
+                                if (auto* shadowed = std::get_if<ImageInfo::ShadowedImageMemory>(
+                                        &imageIte->second.memoryState)) {
+                                    shadowed->linearImageLayout = ev.layout;
+                                }
+                            }
+                            break;
+                        }
+                        default:
+                            break;
+                    }
+                }
+            }
+        }
+
+        // Apply linear image layouts from actually-recorded pre-/post-submit shadow sync CBs.
+        if (shadowLinearLayouts) {
+            for (const auto& [img, layout] : *shadowLinearLayouts) {
+                auto imageIte = mImageInfo.find(img);
+                if (imageIte == mImageInfo.end()) {
+                    continue;
+                }
+                if (auto* shadowed = std::get_if<ImageInfo::ShadowedImageMemory>(
+                        &imageIte->second.memoryState)) {
+                    shadowed->linearImageLayout = layout;
+                }
+            }
+        }
+    }
+
+    static bool recordShadowSyncCommandBuffers(
+        VulkanDispatch* vk, VkDevice device, uint32_t queueFamilyIndex,
+        ShadowSyncCommandPool* syncPool,
+        const std::vector<std::vector<PendingShadowSync>>& opsBySubmit,
+        const char* syncKind, std::vector<VkCommandBuffer>* outSyncCmdBufs) {
+        if (!syncPool || !vk->vkCreateCommandPool || !vk->vkAllocateCommandBuffers ||
+            !vk->vkBeginCommandBuffer || !vk->vkEndCommandBuffer || !vk->vkCmdPipelineBarrier ||
+            !vk->vkCmdCopyImage) {
+            return false;
+        }
+        outSyncCmdBufs->assign(opsBySubmit.size(), VK_NULL_HANDLE);
+        std::lock_guard<std::mutex> poolLock(syncPool->mutex);
+        if (syncPool->destroyed) {
+            return false;
+        }
+
+        if (syncPool->pool == VK_NULL_HANDLE) {
+            const VkCommandPoolCreateInfo poolCi = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
+                         VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                .queueFamilyIndex = queueFamilyIndex,
+            };
+            VkResult res = vk->vkCreateCommandPool(device, &poolCi, nullptr, &syncPool->pool);
+            if (res != VK_SUCCESS) {
+                GFXSTREAM_WARNING(
+                    "ShadowSyncCommandPool: vkCreateCommandPool failed for VkDevice:%p "
+                    "queueFamilyIndex=%u: %s [%d]; skipping %s",
+                    device, queueFamilyIndex, string_VkResult(res), res, syncKind);
+                return false;
+            }
+        }
+
+        for (auto it = syncPool->inFlight.begin(); it != syncPool->inFlight.end();) {
+            if (IsDone(it->completion)) {
+                syncPool->freeList.push_back(it->cmdBuf);
+                it = syncPool->inFlight.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        auto rollbackAllocated = [&]() {
+            for (VkCommandBuffer cmdBuf : *outSyncCmdBufs) {
+                if (cmdBuf != VK_NULL_HANDLE) {
+                    syncPool->freeList.push_back(cmdBuf);
+                }
+            }
+            outSyncCmdBufs->clear();
+        };
+
+        bool anyRecorded = false;
+        for (size_t i = 0; i < opsBySubmit.size(); ++i) {
+            if (opsBySubmit[i].empty()) {
+                continue;
+            }
+            VkCommandBuffer syncCmdBuf = VK_NULL_HANDLE;
+            if (!syncPool->freeList.empty()) {
+                syncCmdBuf = syncPool->freeList.back();
+                syncPool->freeList.pop_back();
+            } else {
+                const VkCommandBufferAllocateInfo allocInfo = {
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    .pNext = nullptr,
+                    .commandPool = syncPool->pool,
+                    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                    .commandBufferCount = 1,
+                };
+                VkResult allocRes = vk->vkAllocateCommandBuffers(device, &allocInfo, &syncCmdBuf);
+                if (allocRes != VK_SUCCESS) {
+                    GFXSTREAM_WARNING(
+                        "ShadowSyncCommandPool: vkAllocateCommandBuffers failed for VkDevice:%p "
+                        "queueFamilyIndex=%u: %s [%d]; skipping %s",
+                        device, queueFamilyIndex, string_VkResult(allocRes), allocRes, syncKind);
+                    rollbackAllocated();
+                    return false;
+                }
+            }
+
+            const VkCommandBufferBeginInfo beginInfo = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .pNext = nullptr,
+                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                .pInheritanceInfo = nullptr,
+            };
+            VkResult beginRes = vk->vkBeginCommandBuffer(syncCmdBuf, &beginInfo);
+            if (beginRes != VK_SUCCESS) {
+                GFXSTREAM_WARNING(
+                    "ShadowSyncCommandPool: vkBeginCommandBuffer failed for VkDevice:%p "
+                    "queueFamilyIndex=%u: %s [%d]; skipping %s",
+                    device, queueFamilyIndex, string_VkResult(beginRes), beginRes, syncKind);
+                syncPool->freeList.push_back(syncCmdBuf);
+                rollbackAllocated();
+                return false;
+            }
+
+            for (const PendingShadowSync& op : opsBySubmit[i]) {
+                recordShadowImageCopyCommands(vk, syncCmdBuf, op.linearImage, op.optimalImage,
+                                              op.linearOldLayout, op.optimalLayout, op.format,
+                                              op.extent, op.isRelease);
+            }
+
+            VkResult endRes = vk->vkEndCommandBuffer(syncCmdBuf);
+            if (endRes != VK_SUCCESS) {
+                GFXSTREAM_WARNING(
+                    "ShadowSyncCommandPool: vkEndCommandBuffer failed for VkDevice:%p "
+                    "queueFamilyIndex=%u: %s [%d]; skipping %s",
+                    device, queueFamilyIndex, string_VkResult(endRes), endRes, syncKind);
+                syncPool->freeList.push_back(syncCmdBuf);
+                rollbackAllocated();
+                return false;
+            }
+
+            (*outSyncCmdBufs)[i] = syncCmdBuf;
+            anyRecorded = true;
+        }
+        return anyRecorded;
+    }
+
+    static void returnShadowSyncCmdBufsToFreeList(ShadowSyncCommandPool* syncPool,
+                                                  const std::vector<VkCommandBuffer>& cmdBufs) {
+        if (!syncPool || cmdBufs.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> poolLock(syncPool->mutex);
+        if (syncPool->destroyed) {
+            return;
+        }
+        for (VkCommandBuffer syncCmdBuf : cmdBufs) {
+            if (syncCmdBuf != VK_NULL_HANDLE) {
+                syncPool->freeList.push_back(syncCmdBuf);
+            }
+        }
+    }
+
+    template <typename VkSubmitInfoType>
+    struct ModifiedShadowSubmits {
+        std::vector<VkSubmitInfoType> submits;
+        std::vector<std::vector<VkCommandBuffer>> cmdBufs;
+        std::vector<std::vector<VkPipelineStageFlags>> waitStages;
+        std::vector<std::vector<uint32_t>> deviceMasks;
+        std::vector<std::vector<VkCommandBufferSubmitInfo>> cmdBufInfos;
+        std::vector<std::vector<VkSemaphoreSubmitInfo>> waitSemInfos;
+        gfxstream::base::BumpPool bumpPool;
+
+        void build(uint32_t submitCount, const VkSubmitInfoType* pSubmits,
+                   const std::vector<VkCommandBuffer>& acquireSyncCmdBufs,
+                   const std::vector<VkCommandBuffer>& releaseSyncCmdBufs) {
+            submits.resize(submitCount);
+            if constexpr (std::is_same_v<VkSubmitInfoType, VkSubmitInfo>) {
+                cmdBufs.resize(submitCount);
+                waitStages.resize(submitCount);
+                deviceMasks.resize(submitCount);
+                for (uint32_t i = 0; i < submitCount; ++i) {
+                    const VkCommandBuffer acquireCb =
+                        (i < acquireSyncCmdBufs.size()) ? acquireSyncCmdBufs[i] : VK_NULL_HANDLE;
+                    const VkCommandBuffer releaseCb =
+                        (i < releaseSyncCmdBufs.size()) ? releaseSyncCmdBufs[i] : VK_NULL_HANDLE;
+                    if (acquireCb == VK_NULL_HANDLE && releaseCb == VK_NULL_HANDLE) {
+                        submits[i] = pSubmits[i];
+                        continue;
+                    }
+                    auto findDeviceGroupSubmitInfo =
+                        [](const void* pNext) -> const VkDeviceGroupSubmitInfo* {
+                        for (const auto* next = reinterpret_cast<const VkBaseInStructure*>(pNext);
+                             next != nullptr; next = next->pNext) {
+                            if (next->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO) {
+                                return reinterpret_cast<const VkDeviceGroupSubmitInfo*>(next);
+                            }
+                        }
+                        return nullptr;
+                    };
+                    const auto* origDg = findDeviceGroupSubmitInfo(pSubmits[i].pNext);
+                    if (origDg && origDg->commandBufferCount > 0 &&
+                        origDg->pCommandBufferDeviceMasks) {
+                        deepcopy_VkSubmitInfo(&bumpPool, VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                                              &pSubmits[i], &submits[i]);
+                        auto* copiedDg = const_cast<VkDeviceGroupSubmitInfo*>(
+                            findDeviceGroupSubmitInfo(submits[i].pNext));
+                        if (copiedDg) {
+                            deviceMasks[i].reserve(origDg->commandBufferCount +
+                                                   (acquireCb != VK_NULL_HANDLE ? 1 : 0) +
+                                                   (releaseCb != VK_NULL_HANDLE ? 1 : 0));
+                            if (acquireCb != VK_NULL_HANDLE) {
+                                deviceMasks[i].push_back(origDg->pCommandBufferDeviceMasks[0]);
+                            }
+                            deviceMasks[i].insert(
+                                deviceMasks[i].end(), origDg->pCommandBufferDeviceMasks,
+                                origDg->pCommandBufferDeviceMasks + origDg->commandBufferCount);
+                            if (releaseCb != VK_NULL_HANDLE) {
+                                deviceMasks[i].push_back(
+                                    origDg->pCommandBufferDeviceMasks[origDg->commandBufferCount -
+                                                                      1]);
+                            }
+                            copiedDg->commandBufferCount =
+                                static_cast<uint32_t>(deviceMasks[i].size());
+                            copiedDg->pCommandBufferDeviceMasks = deviceMasks[i].data();
+                        }
+                    } else {
+                        submits[i] = pSubmits[i];
+                    }
+                    cmdBufs[i].reserve(pSubmits[i].commandBufferCount +
+                                       (acquireCb != VK_NULL_HANDLE ? 1 : 0) +
+                                       (releaseCb != VK_NULL_HANDLE ? 1 : 0));
+                    if (acquireCb != VK_NULL_HANDLE) {
+                        cmdBufs[i].push_back(acquireCb);
+                    }
+                    if (pSubmits[i].commandBufferCount > 0 && pSubmits[i].pCommandBuffers) {
+                        cmdBufs[i].insert(
+                            cmdBufs[i].end(), pSubmits[i].pCommandBuffers,
+                            pSubmits[i].pCommandBuffers + pSubmits[i].commandBufferCount);
+                    }
+                    if (releaseCb != VK_NULL_HANDLE) {
+                        cmdBufs[i].push_back(releaseCb);
+                    }
+                    submits[i].commandBufferCount = static_cast<uint32_t>(cmdBufs[i].size());
+                    submits[i].pCommandBuffers = cmdBufs[i].data();
+
+                    if (acquireCb != VK_NULL_HANDLE && pSubmits[i].waitSemaphoreCount > 0 &&
+                        pSubmits[i].pWaitDstStageMask) {
+                        waitStages[i].assign(
+                            pSubmits[i].pWaitDstStageMask,
+                            pSubmits[i].pWaitDstStageMask + pSubmits[i].waitSemaphoreCount);
+                        for (VkPipelineStageFlags& stage : waitStages[i]) {
+                            stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                        }
+                        submits[i].pWaitDstStageMask = waitStages[i].data();
+                    }
+                }
+            } else {
+                cmdBufInfos.resize(submitCount);
+                waitSemInfos.resize(submitCount);
+                for (uint32_t i = 0; i < submitCount; ++i) {
+                    submits[i] = pSubmits[i];
+                    const VkCommandBuffer acquireCb =
+                        (i < acquireSyncCmdBufs.size()) ? acquireSyncCmdBufs[i] : VK_NULL_HANDLE;
+                    const VkCommandBuffer releaseCb =
+                        (i < releaseSyncCmdBufs.size()) ? releaseSyncCmdBufs[i] : VK_NULL_HANDLE;
+                    if (acquireCb == VK_NULL_HANDLE && releaseCb == VK_NULL_HANDLE) {
+                        continue;
+                    }
+                    const uint32_t firstDeviceMask =
+                        (pSubmits[i].commandBufferInfoCount > 0 &&
+                         pSubmits[i].pCommandBufferInfos != nullptr)
+                            ? pSubmits[i].pCommandBufferInfos[0].deviceMask
+                            : 0;
+                    const uint32_t lastDeviceMask =
+                        (pSubmits[i].commandBufferInfoCount > 0 &&
+                         pSubmits[i].pCommandBufferInfos != nullptr)
+                            ? pSubmits[i]
+                                  .pCommandBufferInfos[pSubmits[i].commandBufferInfoCount - 1]
+                                  .deviceMask
+                            : 0;
+                    cmdBufInfos[i].reserve(pSubmits[i].commandBufferInfoCount +
+                                           (acquireCb != VK_NULL_HANDLE ? 1 : 0) +
+                                           (releaseCb != VK_NULL_HANDLE ? 1 : 0));
+                    if (acquireCb != VK_NULL_HANDLE) {
+                        cmdBufInfos[i].push_back(VkCommandBufferSubmitInfo{
+                            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                            .pNext = nullptr,
+                            .commandBuffer = acquireCb,
+                            .deviceMask = firstDeviceMask,
+                        });
+                    }
+                    if (pSubmits[i].commandBufferInfoCount > 0 && pSubmits[i].pCommandBufferInfos) {
+                        cmdBufInfos[i].insert(cmdBufInfos[i].end(), pSubmits[i].pCommandBufferInfos,
+                                              pSubmits[i].pCommandBufferInfos +
+                                                  pSubmits[i].commandBufferInfoCount);
+                    }
+                    if (releaseCb != VK_NULL_HANDLE) {
+                        cmdBufInfos[i].push_back(VkCommandBufferSubmitInfo{
+                            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                            .pNext = nullptr,
+                            .commandBuffer = releaseCb,
+                            .deviceMask = lastDeviceMask,
+                        });
+                    }
+                    submits[i].commandBufferInfoCount = static_cast<uint32_t>(cmdBufInfos[i].size());
+                    submits[i].pCommandBufferInfos = cmdBufInfos[i].data();
+
+                    if (acquireCb != VK_NULL_HANDLE && pSubmits[i].waitSemaphoreInfoCount > 0 &&
+                        pSubmits[i].pWaitSemaphoreInfos) {
+                        waitSemInfos[i].assign(
+                            pSubmits[i].pWaitSemaphoreInfos,
+                            pSubmits[i].pWaitSemaphoreInfos + pSubmits[i].waitSemaphoreInfoCount);
+                        for (VkSemaphoreSubmitInfo& waitInfo : waitSemInfos[i]) {
+                            waitInfo.stageMask |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                        }
+                        submits[i].pWaitSemaphoreInfos = waitSemInfos[i].data();
+                    }
+                }
+            }
+        }
+    };
+
+    struct DispatchedShadowSubmitState {
+        std::shared_ptr<ShadowSyncCommandPool> shadowSyncPool;
+        std::vector<VkCommandBuffer> recordedSyncCmdBufs;
+        std::unordered_set<VkImage> touchedShadowImages;
+        std::unordered_map<VkImage, VkImageLayout> committedLinearLayouts;
+    };
+
+    struct PlannedShadowSubmit {
+        std::vector<std::vector<PendingShadowSync>> acquiresBySubmit;
+        std::vector<std::vector<PendingShadowSync>> releasesBySubmit;
+        bool hasAcquires = false;
+        bool hasReleases = false;
+        DispatchedShadowSubmitState state;
+
+        bool touchesShadowImages() const {
+            return hasAcquires || hasReleases || !state.touchedShadowImages.empty();
+        }
+    };
+
+    // Collects all shadowed image references and pre-/post-submit sync operations under `mMutex`
+    // without acquiring `*queueMutex`. Callers can inspect `outPlan->touchesShadowImages()` and
+    // drop `mMutex` before locking `*queueMutex` when no shadowed image is touched.
+    template <typename VkSubmitInfoType>
+    void planShadowSubmitsLocked(uint32_t submitCount, const VkSubmitInfoType* pSubmits,
+                                 PlannedShadowSubmit* outPlan) REQUIRES(mMutex) {
+        outPlan->acquiresBySubmit.assign(submitCount, {});
+        outPlan->releasesBySubmit.assign(submitCount, {});
+        outPlan->hasAcquires = false;
+        outPlan->hasReleases = false;
+        std::unordered_map<VkImage, VkImageLayout> runningOptimalLayouts;
+        std::unordered_map<VkImage, VkImageLayout> runningEffectiveLinearLayouts;
+
+        if (mShadowedImageCount.load(std::memory_order_acquire) > 0 && submitCount > 0) {
+            collectReferencedShadowedImagesLocked(submitCount, pSubmits,
+                                                  outPlan->state.touchedShadowImages);
+            for (uint32_t i = 0; i < submitCount; ++i) {
+                collectShadowedOpsForSubmitLocked(
+                    pSubmits[i], runningOptimalLayouts, outPlan->state.committedLinearLayouts,
+                    runningEffectiveLinearLayouts, outPlan->acquiresBySubmit[i],
+                    outPlan->releasesBySubmit[i], outPlan->state.touchedShadowImages);
+                if (!outPlan->acquiresBySubmit[i].empty()) {
+                    outPlan->hasAcquires = true;
+                }
+                if (!outPlan->releasesBySubmit[i].empty()) {
+                    outPlan->hasReleases = true;
+                }
+            }
+        }
+    }
+
+    // Records planned pre-/post-submit shadow sync command buffers and submits to the host queue
+    // while holding `mMutex` (and caller holds `*queueMutex`). Serializing under `mMutex`
+    // prevents multi-queue TOCTOU races on `linearImageLayout` / `optimalRestoreLayout` as well
+    // as concurrent image/device teardown races against `ShadowedImageMemory` handles and
+    // `shadowSyncPools`.
+    template <typename VkSubmitInfoType>
+    VkResult dispatchPlannedShadowSubmitsLocked(
+        VulkanDispatch* vk, VkDevice device, VkQueue queue, uint32_t queueFamilyIndex,
+        DeviceInfo& deviceInfo, uint32_t submitCount, const VkSubmitInfoType* pSubmits,
+        VkFence usedFence, PlannedShadowSubmit* plan) REQUIRES(mMutex) {
+        std::vector<VkCommandBuffer> acquireSyncCmdBufs;
+        std::vector<VkCommandBuffer> releaseSyncCmdBufs;
+        ModifiedShadowSubmits<VkSubmitInfoType> modifiedShadowSubmits;
+        const VkSubmitInfoType* effectiveSubmits = pSubmits;
+
+        if (plan->hasAcquires || plan->hasReleases) {
+            auto& poolPtr = deviceInfo.shadowSyncPools[queueFamilyIndex];
+            if (!poolPtr) {
+                poolPtr = std::make_shared<ShadowSyncCommandPool>();
+            }
+            plan->state.shadowSyncPool = poolPtr;
+
+            const bool acquiresOk =
+                !plan->hasAcquires ||
+                recordShadowSyncCommandBuffers(vk, device, queueFamilyIndex, poolPtr.get(),
+                                               plan->acquiresBySubmit,
+                                               "pre-submit shadow image acquire",
+                                               &acquireSyncCmdBufs);
+            const bool releasesOk =
+                acquiresOk &&
+                (!plan->hasReleases ||
+                 recordShadowSyncCommandBuffers(vk, device, queueFamilyIndex, poolPtr.get(),
+                                                plan->releasesBySubmit,
+                                                "post-submit shadow image release",
+                                                &releaseSyncCmdBufs));
+            if (acquiresOk && releasesOk) {
+                if (plan->hasAcquires) {
+                    for (const auto& submitOps : plan->acquiresBySubmit) {
+                        for (const PendingShadowSync& op : submitOps) {
+                            plan->state.committedLinearLayouts[op.img] = VK_IMAGE_LAYOUT_GENERAL;
+                            plan->state.touchedShadowImages.insert(op.img);
+                        }
+                    }
+                }
+                if (plan->hasReleases) {
+                    for (const auto& submitOps : plan->releasesBySubmit) {
+                        for (const PendingShadowSync& op : submitOps) {
+                            plan->state.committedLinearLayouts[op.img] = VK_IMAGE_LAYOUT_GENERAL;
+                            plan->state.touchedShadowImages.insert(op.img);
+                        }
+                    }
+                }
+                modifiedShadowSubmits.build(submitCount, pSubmits, acquireSyncCmdBufs,
+                                            releaseSyncCmdBufs);
+                effectiveSubmits = modifiedShadowSubmits.submits.data();
+                for (VkCommandBuffer cb : acquireSyncCmdBufs) {
+                    if (cb != VK_NULL_HANDLE) {
+                        plan->state.recordedSyncCmdBufs.push_back(cb);
+                    }
+                }
+                for (VkCommandBuffer cb : releaseSyncCmdBufs) {
+                    if (cb != VK_NULL_HANDLE) {
+                        plan->state.recordedSyncCmdBufs.push_back(cb);
+                    }
+                }
+            } else {
+                returnShadowSyncCmdBufsToFreeList(poolPtr.get(), acquireSyncCmdBufs);
+                returnShadowSyncCmdBufsToFreeList(poolPtr.get(), releaseSyncCmdBufs);
+            }
+        }
+
+        VkResult res =
+            dispatchHostVkQueueSubmit(vk, queue, submitCount, effectiveSubmits, usedFence);
+        if (res != VK_SUCCESS) {
+            returnShadowSyncCmdBufsToFreeList(plan->state.shadowSyncPool.get(),
+                                              plan->state.recordedSyncCmdBufs);
+            plan->state.recordedSyncCmdBufs.clear();
+        }
+        return res;
+    }
+
+    template <typename VkSubmitInfoType>
+    VkResult prepareAndDispatchShadowSubmitsLocked(
+        VulkanDispatch* vk, VkDevice device, VkQueue queue, uint32_t queueFamilyIndex,
+        DeviceInfo& deviceInfo, uint32_t submitCount, const VkSubmitInfoType* pSubmits,
+        VkFence usedFence, DispatchedShadowSubmitState* outState) REQUIRES(mMutex) {
+        PlannedShadowSubmit plan;
+        planShadowSubmitsLocked(submitCount, pSubmits, &plan);
+        VkResult res = dispatchPlannedShadowSubmitsLocked(vk, device, queue, queueFamilyIndex,
+                                                          deviceInfo, submitCount, pSubmits,
+                                                          usedFence, &plan);
+        *outState = std::move(plan.state);
+        return res;
+    }
+
+    template <typename VkSubmitInfoType>
+    void finalizeDispatchedShadowSubmitLocked(const DispatchedShadowSubmitState& state,
+                                              uint32_t submitCount,
+                                              const VkSubmitInfoType* pSubmits,
+                                              const DeviceOpWaitable& completion) REQUIRES(mMutex) {
+        if (state.shadowSyncPool && !state.recordedSyncCmdBufs.empty() && completion.valid()) {
+            std::lock_guard<std::mutex> poolLock(state.shadowSyncPool->mutex);
+            if (!state.shadowSyncPool->destroyed) {
+                for (VkCommandBuffer syncCmdBuf : state.recordedSyncCmdBufs) {
+                    state.shadowSyncPool->inFlight.push_back(
+                        ShadowSyncCommandPool::InFlightCommandBuffer{
+                            .cmdBuf = syncCmdBuf,
+                            .completion = completion,
+                        });
+                }
+            }
+        }
+        if (completion.valid()) {
+            for (VkImage img : state.touchedShadowImages) {
+                recordShadowedImageUseLocked(img, completion);
+            }
+        }
+        commitCommandBufferLayoutsLocked(submitCount, pSubmits, &state.committedLinearLayouts);
+    }
+
+    template <typename VkSubmitInfoType>
+    void updateSubmitSyncObjectStatesLocked(uint32_t submitCount, const VkSubmitInfoType* pSubmits,
+                                            VkFence fence, VkFence usedFence,
+                                            const std::weak_ptr<void>& queueFenceLifetime,
+                                            const DeviceOpWaitable& queueCompletedWaitable)
+        REQUIRES(mMutex) {
+        uint64_t usedFenceGeneration = 0;
+        if (usedFence != VK_NULL_HANDLE) {
+            if (auto* submittedFenceInfo = gfxstream::base::find(mFenceInfo, usedFence)) {
+                usedFenceGeneration = submittedFenceInfo->generation;
+            }
+        }
+        // Update latestUse for all wait/signal semaphores, to ensure that they
+        // are never asynchronously destroyed before the queue submissions referencing
+        // them have completed.
+        for (uint32_t i = 0; i < submitCount; i++) {
+            for (uint32_t j = 0; j < getWaitSemaphoreCount(pSubmits[i]); j++) {
+                SemaphoreInfo* semaphoreInfo =
+                    gfxstream::base::find(mSemaphoreInfo, getWaitSemaphore(pSubmits[i], j));
+                if (semaphoreInfo) {
+                    semaphoreInfo->latestUse = queueCompletedWaitable;
+                }
+            }
+            for (uint32_t j = 0; j < getSignalSemaphoreCount(pSubmits[i]); j++) {
+                SemaphoreInfo* semaphoreInfo =
+                    gfxstream::base::find(mSemaphoreInfo, getSignalSemaphore(pSubmits[i], j));
+                if (semaphoreInfo) {
+                    semaphoreInfo->latestUse = queueCompletedWaitable;
+                    semaphoreInfo->latestFence = usedFence;
+                    semaphoreInfo->latestFenceGeneration = usedFenceGeneration;
+                    semaphoreInfo->latestFenceLifetime = queueFenceLifetime;
+                }
+            }
+        }
+
+        // After vkQueueSubmit is called, we can signal the conditional variable
+        // in FenceInfo, so that other threads (e.g. SyncThread) can call
+        // waitForSyncFdFence() on this fence.
+        auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+        if (fenceInfo) {
+            fenceInfo->setState(FenceInfo::State::kWaitable);
+            // Also update the latestUse waitable for this fence, to ensure
+            // it is not asynchronously destroyed before all the waitables
+            // referencing it.
+            fenceInfo->latestUse = queueCompletedWaitable;
+        }
+    }
+
     template <typename VkSubmitInfoType>
     VkResult on_vkQueueSubmit(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                               Boxed<VkQueue> boxed_queue, uint32_t submitCount,
@@ -10735,6 +12119,7 @@ class VkDecoderGlobalState::Impl {
         std::unordered_set<HandleType> acquiredColorBuffers;
         std::unordered_set<HandleType> releasedColorBuffers;
         VkDevice device = VK_NULL_HANDLE;
+        uint32_t queueFamilyIndex = 0;
         std::shared_ptr<std::mutex> queueMutex;
         std::shared_ptr<PhysicalQueuePendingOps> pendingOps;
         bool sharedQueue = false;
@@ -10749,6 +12134,7 @@ class VkDecoderGlobalState::Impl {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             device = queueInfo->device;
+            queueFamilyIndex = queueInfo->queueFamilyIndex;
             queueMutex = queueInfo->queueMutex;
             pendingOps = queueInfo->pendingOps;
             sharedQueue = queueInfo->usingSharedPhysicalQueue;
@@ -10847,15 +12233,35 @@ class VkDecoderGlobalState::Impl {
             usedFence = builder.CreateFenceForOp();
         }
 
-        // Dispatch only if it's safe
-        const bool canDispatch = safeToSubmit(sharedQueue, submitCount, pSubmits);
-
-        VkResult submitResult = VK_SUCCESS;
+        bool canDispatch = true;
+        VkResult postSubmitResult = VK_SUCCESS;
         {
-            std::lock_guard<std::mutex> queueLock(*queueMutex);
-            if (canDispatch) {
-                submitResult = dispatchVkQueueSubmit(vk, queue, submitCount, pSubmits, usedFence);
-            } else {
+            std::unique_lock<std::mutex> lock(mMutex);
+            auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+            if (!deviceInfo) {
+                GFXSTREAM_ERROR("vkQueueSubmit cannot find device info for %p", device);
+                builder.OnQueueSubmissionAborted(usedFence);
+                return VK_ERROR_DEVICE_LOST;
+            }
+            if (isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
+                builder.OnQueueSubmissionAborted(usedFence);
+                return VK_ERROR_DEVICE_LOST;
+            }
+
+            // Dispatch only if all timeline semaphore waits are already signalled.
+            canDispatch = safeToSubmitLocked(sharedQueue, submitCount, pSubmits);
+            const bool hasShadowedImages =
+                mShadowedImageCount.load(std::memory_order_acquire) > 0;
+
+            if (!canDispatch) {
+                if (usedFence == VK_NULL_HANDLE) {
+                    GFXSTREAM_WARNING(
+                        "Cannot defer virtual-queue submission without a tracking fence on "
+                        "VkDevice:%p VkQueue:%p (submitCount=%u)",
+                        device, queue, submitCount);
+                    builder.OnQueueSubmissionAborted(usedFence);
+                    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                }
                 // Special handling of submissions where the signalling will be done later.
                 // (E.g. dEQP-VK.synchronization2.timeline_semaphore.wait_before_signal.*)
                 // When a single physical queue is shared with VulkanVirtualQueue, signal
@@ -10864,10 +12270,9 @@ class VkDecoderGlobalState::Impl {
                 // semaphore signaling is made.
                 // We cannot partially send some of the submissions, as that'd break the fence
                 // signalling, so we defer all the operations for this call.
-                // For other post-submit operations, we treat this submission as if it has been
-                // sent to the GPU, because all the object lifetimes (e.g. semaphores, fences,
-                // command buffers) need to be managed correctly by the app side until actual
-                // GPU operation is started.
+                // Shadow sync command buffer recording and layout commits are deferred until
+                // actual GPU dispatch in `onSemaphoreSignalledOnSharedQueue` so subsequent
+                // non-deferred submits observe accurate GPU layouts.
                 LOG_CALLS_VERBOSE("Deferring dispatch on queue %p, with fence %p", queue,
                                   usedFence);
 
@@ -10886,93 +12291,104 @@ class VkDecoderGlobalState::Impl {
                 }
 #endif
 
-                submitResult = pendingOps->queuePendingSubmission(submitCount, pSubmits, usedFence);
-            }
-            if (submitResult != VK_SUCCESS) {
-                GFXSTREAM_WARNING("dispatchVkQueueSubmit failed: %s [%d]",
-                                  string_VkResult(submitResult), submitResult);
-                builder.OnQueueSubmissionAborted(usedFence);
+                std::lock_guard<std::mutex> queueLock(*queueMutex);
+                auto result = pendingOps->queuePendingSubmission(submitCount, pSubmits, usedFence);
+                if (result != VK_SUCCESS) {
+                    GFXSTREAM_WARNING("queuePendingSubmission failed: %s [%d]",
+                                      string_VkResult(result), result);
+                    builder.OnQueueSubmissionAborted(usedFence);
+                    if (result == VK_ERROR_DEVICE_LOST) {
+                        markDeviceLostLocked(device);
+                    }
+                    return result;
+                }
+                std::weak_ptr<void> queueFenceLifetime = builder.GetCreatedFenceLifetime();
+                std::function<void()> deferredAbortFn;
+                DeviceOpWaitable queueCompletedWaitable =
+                    builder.OnQueueDeferredWithFence(usedFence, &deferredAbortFn);
+                pendingOps->mSubmitCalls.back()->mCompletion = queueCompletedWaitable;
+                pendingOps->mSubmitCalls.back()->mOnAborted = std::move(deferredAbortFn);
+                if (hasShadowedImages) {
+                    std::unordered_set<VkImage> referencedShadowImages;
+                    collectReferencedShadowedImagesLocked(submitCount, pSubmits,
+                                                          referencedShadowImages);
+                    for (VkImage img : referencedShadowImages) {
+                        recordShadowedImageUseLocked(img, queueCompletedWaitable);
+                    }
+                }
+                updateSubmitSyncObjectStatesLocked(submitCount, pSubmits, fence, usedFence,
+                                                   queueFenceLifetime, queueCompletedWaitable);
+            } else {
+                PlannedShadowSubmit shadowPlan;
+                bool needsSerializedShadowDispatch = false;
+                if (hasShadowedImages) {
+                    planShadowSubmitsLocked(submitCount, pSubmits, &shadowPlan);
+                    needsSerializedShadowDispatch = shadowPlan.touchesShadowImages();
+                }
+
+                if (needsSerializedShadowDispatch) {
+                    std::lock_guard<std::mutex> queueLock(*queueMutex);
+                    auto result = dispatchPlannedShadowSubmitsLocked(
+                        vk, device, queue, queueFamilyIndex, *deviceInfo, submitCount, pSubmits,
+                        usedFence, &shadowPlan);
+                    if (result != VK_SUCCESS) {
+                        GFXSTREAM_WARNING("dispatchHostVkQueueSubmit failed: %s [%d]",
+                                          string_VkResult(result), result);
+                        builder.OnQueueSubmissionAborted(usedFence);
+                        if (result == VK_ERROR_DEVICE_LOST) {
+                            markDeviceLostLocked(device);
+                        }
+                        return result;
+                    }
+                    std::weak_ptr<void> queueFenceLifetime = builder.GetCreatedFenceLifetime();
+                    DeviceOpWaitable queueCompletedWaitable =
+                        builder.OnQueueSubmittedWithFence(usedFence);
+                    finalizeDispatchedShadowSubmitLocked(shadowPlan.state, submitCount, pSubmits,
+                                                         queueCompletedWaitable);
+                    updateSubmitSyncObjectStatesLocked(submitCount, pSubmits, fence, usedFence,
+                                                       queueFenceLifetime, queueCompletedWaitable);
+                } else {
+                    // Non-shadowed fast path (or no shadowed images touched by this submit):
+                    // release `mMutex` before locking `*queueMutex` and host `vkQueueSubmit`.
+                    lock.unlock();
+                    VkResult submitResult = VK_SUCCESS;
+                    {
+                        std::lock_guard<std::mutex> queueLock(*queueMutex);
+                        submitResult =
+                            dispatchHostVkQueueSubmit(vk, queue, submitCount, pSubmits, usedFence);
+                        if (submitResult != VK_SUCCESS) {
+                            GFXSTREAM_WARNING("dispatchHostVkQueueSubmit failed: %s [%d]",
+                                              string_VkResult(submitResult), submitResult);
+                            builder.OnQueueSubmissionAborted(usedFence);
+                        }
+                    }
+                    if (submitResult != VK_SUCCESS) {
+                        if (submitResult == VK_ERROR_DEVICE_LOST) {
+                            markDeviceLost(device);
+                        }
+                        return submitResult;
+                    }
+                    std::weak_ptr<void> queueFenceLifetime = builder.GetCreatedFenceLifetime();
+                    DeviceOpWaitable queueCompletedWaitable =
+                        builder.OnQueueSubmittedWithFence(usedFence);
+                    lock.lock();
+                    commitCommandBufferLayoutsLocked(submitCount, pSubmits,
+                                                     /*shadowLinearLayouts=*/nullptr);
+                    updateSubmitSyncObjectStatesLocked(submitCount, pSubmits, fence, usedFence,
+                                                       queueFenceLifetime, queueCompletedWaitable);
+                }
             }
         }
-        if (submitResult != VK_SUCCESS) {
-            if (submitResult == VK_ERROR_DEVICE_LOST) {
-                markDeviceLost(device);
-            }
-            return submitResult;
-        }
 
-        std::weak_ptr<void> queueFenceLifetime = builder.GetCreatedFenceLifetime();
-        DeviceOpWaitable queueCompletedWaitable = builder.OnQueueSubmittedWithFence(usedFence);
-
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-            // Update image layouts
-            for (uint32_t i = 0; i < submitCount; i++) {
-                for (int j = 0; j < getCommandBufferCount(pSubmits[i]); j++) {
-                    VkCommandBuffer cmdBuffer = getCommandBuffer(pSubmits[i], j);
-                    CommandBufferInfo* cmdBufferInfo =
-                        gfxstream::base::find(mCommandBufferInfo, cmdBuffer);
-                    if (!cmdBufferInfo) {
-                        continue;
-                    }
-                    for (const auto& ite : cmdBufferInfo->imageLayouts) {
-                        auto imageIte = mImageInfo.find(ite.first);
-                        if (imageIte == mImageInfo.end()) {
-                            continue;
-                        }
-                        imageIte->second.layout = ite.second;
-                    }
-                    for (const auto& ite : cmdBufferInfo->shadowLinearImageLayouts) {
-                        auto imageIte = mImageInfo.find(ite.first);
-                        if (imageIte == mImageInfo.end()) {
-                            continue;
-                        }
-                        if (auto* shadowed = std::get_if<ImageInfo::ShadowedImageMemory>(
-                                &imageIte->second.memoryState)) {
-                            shadowed->linearImageLayout = ite.second;
-                        }
-                    }
-                }
-            }
-            uint64_t usedFenceGeneration = 0;
-            if (usedFence != VK_NULL_HANDLE) {
-                if (auto* submittedFenceInfo = gfxstream::base::find(mFenceInfo, usedFence)) {
-                    usedFenceGeneration = submittedFenceInfo->generation;
-                }
-            }
-            // Update latestUse for all wait/signal semaphores, to ensure that they
-            // are never asynchronously destroyed before the queue submissions referencing
-            // them have completed
-            for (uint32_t i = 0; i < submitCount; i++) {
-                for (uint32_t j = 0; j < getWaitSemaphoreCount(pSubmits[i]); j++) {
-                    SemaphoreInfo* semaphoreInfo =
-                        gfxstream::base::find(mSemaphoreInfo, getWaitSemaphore(pSubmits[i], j));
-                    if (semaphoreInfo) {
-                        semaphoreInfo->latestUse = queueCompletedWaitable;
-                    }
-                }
-                for (uint32_t j = 0; j < getSignalSemaphoreCount(pSubmits[i]); j++) {
-                    SemaphoreInfo* semaphoreInfo =
-                        gfxstream::base::find(mSemaphoreInfo, getSignalSemaphore(pSubmits[i], j));
-                    if (semaphoreInfo) {
-                        semaphoreInfo->latestUse = queueCompletedWaitable;
-                        semaphoreInfo->latestFence = usedFence;
-                        semaphoreInfo->latestFenceGeneration = usedFenceGeneration;
-                        semaphoreInfo->latestFenceLifetime = queueFenceLifetime;
-                    }
-                }
-            }
-
-            // After vkQueueSubmit is called, we can signal the conditional variable
-            // in FenceInfo, so that other threads (e.g. SyncThread) can call
-            // waitForSyncFdFence() on this fence.
-            auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
-            if (fenceInfo) {
-                fenceInfo->setState(FenceInfo::State::kWaitable);
-                // Also update the latestUse waitable for this fence, to ensure
-                // it is not asynchronously destroyed before all the waitables
-                // referencing it
-                fenceInfo->latestUse = queueCompletedWaitable;
+        // Notify virtual queue signal semaphores outside `mMutex` and `queueMutex`, AFTER the
+        // host submission, fence waitable, and in-flight shadow sync command buffers have already
+        // been recorded. A failure here must not abort `usedFence` or recycle submitted command
+        // buffers.
+        if (canDispatch) {
+            postSubmitResult = notifyVirtualQueueSignalSemaphores(vk, submitCount, pSubmits);
+            if (postSubmitResult != VK_SUCCESS) {
+                GFXSTREAM_WARNING("notifyVirtualQueueSignalSemaphores failed: %s [%d]",
+                                  string_VkResult(postSubmitResult), postSubmitResult);
             }
         }
 
@@ -11051,7 +12467,7 @@ class VkDecoderGlobalState::Impl {
                 }
             }
         }
-        return VK_SUCCESS;
+        return postSubmitResult;
     }
 
     VkResult on_vkQueueWaitIdle(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
@@ -11284,6 +12700,45 @@ class VkDecoderGlobalState::Impl {
         unregisterDescriptorUpdateTemplate(descriptorUpdateTemplate);
     }
 
+    void updateDescriptorShadowedImageBindingsFromTemplateLocked(
+        VkDescriptorSet descriptorSet, const DescriptorUpdateTemplateInfo& templateInfo,
+        uint32_t imageInfoCount, const VkDescriptorImageInfo* pImageInfos) REQUIRES(mMutex) {
+        auto* dsInfo = gfxstream::base::find(mDescriptorSetInfo, descriptorSet);
+        if (!dsInfo) {
+            return;
+        }
+        if (mShadowedImageCount.load(std::memory_order_acquire) == 0 &&
+            dsInfo->shadowedImageWrites.empty()) {
+            return;
+        }
+        const uint32_t clampedImageCount = std::min(imageInfoCount, templateInfo.imageInfoCount);
+        size_t imageIdx = 0;
+        for (const VkDescriptorUpdateTemplateEntry& entry : templateInfo.linearizedTemplateEntries) {
+            if (!isDescriptorTypeImageInfo(entry.descriptorType)) {
+                continue;
+            }
+            const size_t entryImageStart = imageIdx;
+            imageIdx += entry.descriptorCount;
+            uint32_t dstBinding = entry.dstBinding;
+            uint32_t dstArrayElement = entry.dstArrayElement;
+            for (uint32_t k = 0;
+                 k < entry.descriptorCount && (entryImageStart + k) < clampedImageCount;
+                 ++k, ++dstArrayElement) {
+                if (!ResolveDescriptorSetElementIndexWrapping(*dsInfo, dstBinding,
+                                                              dstArrayElement)) {
+                    break;
+                }
+                const ImageViewInfo* imageViewInfo =
+                    (pImageInfos && descriptorTypeContainsImage(entry.descriptorType))
+                        ? gfxstream::base::find(mImageViewInfo,
+                                                pImageInfos[entryImageStart + k].imageView)
+                        : nullptr;
+                updateDescriptorShadowedImageBindingLocked(
+                    *dsInfo, dstBinding, dstArrayElement, entry.descriptorType, imageViewInfo);
+            }
+        }
+    }
+
     void on_vkUpdateDescriptorSetWithTemplateSizedGOOGLE(
         gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle, Boxed<VkDevice> boxed_device,
         VkDescriptorSet descriptorSet, VkDescriptorUpdateTemplate descriptorUpdateTemplate,
@@ -11307,6 +12762,9 @@ class VkDecoderGlobalState::Impl {
             std::min(bufferInfoCount, info.bufferInfoCount) * sizeof(VkDescriptorBufferInfo));
         std::memcpy(info.data.data() + info.bufferViewStart, pBufferViews,
                     std::min(bufferViewCount, info.bufferViewCount) * sizeof(VkBufferView));
+
+        updateDescriptorShadowedImageBindingsFromTemplateLocked(descriptorSet, info, imageInfoCount,
+                                                                pImageInfos);
 
         vk->vkUpdateDescriptorSetWithTemplate(device, descriptorSet, descriptorUpdateTemplate,
                                               info.data.data());
@@ -11337,6 +12795,9 @@ class VkDecoderGlobalState::Impl {
                     std::min(bufferViewCount, info.bufferViewCount) * sizeof(VkBufferView));
         std::memcpy(info.data.data() + info.inlineUniformBlockStart, pInlineUniformBlockData,
                     std::min(inlineUniformBlockCount, info.inlineUniformBlockCount));
+
+        updateDescriptorShadowedImageBindingsFromTemplateLocked(descriptorSet, info, imageInfoCount,
+                                                                pImageInfos);
 
         vk->vkUpdateDescriptorSetWithTemplate(device, descriptorSet, descriptorUpdateTemplate,
                                               info.data.data());
@@ -11493,6 +12954,9 @@ class VkDecoderGlobalState::Impl {
         auto* commandBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
         if (!commandBufferInfo) return VK_ERROR_UNKNOWN;
         commandBufferInfo->reset();
+        commandBufferInfo->inRenderPassContinue =
+            (pBeginInfo != nullptr &&
+             (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0);
 
         if (context.processName) {
             commandBufferInfo->debugUtilsHelper.cmdBeginDebugLabel(commandBuffer, "Process %s",
@@ -11607,6 +13071,81 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
+    void trackBindDescriptorSets(VkCommandBuffer commandBuffer, bool needTrackComputeRebind,
+                                 VkPipelineLayout layout, uint32_t firstSet,
+                                 uint32_t descriptorSetCount,
+                                 const VkDescriptorSet* pDescriptorSets,
+                                 uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets)
+        EXCLUDES(mMutex) {
+        if (!descriptorSetCount || !pDescriptorSets) {
+            return;
+        }
+        // Avoid tracking allDescriptorSets and mutex lock when neither GL/ColorBuffer interop
+        // sync (!mGuestVulkanOnly) nor ShadowedImageMemory / UPDATE_AFTER_BIND tracking needs it,
+        // while compute-rebind state is only needed for compute pipelines.
+        const bool fastPathHasShadowedImages =
+            mShadowedImageCount.load(std::memory_order_acquire) > 0;
+        const bool fastPathHasUpdateAfterBind =
+            mHasUpdateAfterBind.load(std::memory_order_acquire);
+        const bool fastPathTrackAllSets =
+            !mGuestVulkanOnly || fastPathHasShadowedImages || fastPathHasUpdateAfterBind;
+        if (!fastPathTrackAllSets && !needTrackComputeRebind) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
+        if (!cmdBufferInfo) {
+            return;
+        }
+        // Re-read atomics under mMutex to avoid TOCTOU races with concurrent ShadowedImageMemory
+        // or UPDATE_AFTER_BIND layout creation.
+        const bool hasShadowedImages = mShadowedImageCount.load(std::memory_order_acquire) > 0;
+        const bool hasUpdateAfterBind = mHasUpdateAfterBind.load(std::memory_order_acquire);
+        const bool needTrackAllSets = !mGuestVulkanOnly || hasShadowedImages || hasUpdateAfterBind;
+        if (needTrackAllSets) {
+            for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+                const VkDescriptorSet descriptorSet = pDescriptorSets[i];
+                if (descriptorSet == VK_NULL_HANDLE) {
+                    continue;
+                }
+                const auto* dsInfo = gfxstream::base::find(mDescriptorSetInfo, descriptorSet);
+                const bool trackSetForShadow =
+                    hasShadowedImages || (dsInfo && dsInfo->hasUpdateAfterBind);
+                if (!mGuestVulkanOnly || trackSetForShadow) {
+                    cmdBufferInfo->allDescriptorSets.insert(descriptorSet);
+                }
+                if (trackSetForShadow) {
+                    cmdBufferInfo->shadowSyncEvents.push_back(
+                        CommandBufferInfo::ShadowSyncEvent::BindDescriptorSet(descriptorSet));
+                }
+                if (dsInfo && dsInfo->hasUpdateAfterBindStorageImage) {
+                    cmdBufferInfo->hasBoundUpdateAfterBindStorageImage = true;
+                }
+                if (hasShadowedImages && dsInfo && !dsInfo->shadowedImageWrites.empty()) {
+                    for (const auto& [slotKey, binding] : dsInfo->shadowedImageWrites) {
+                        if (binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                            !binding.imageViewAlive.expired()) {
+                            cmdBufferInfo->storageBoundShadowImages.insert(binding.image);
+                            cmdBufferInfo->flushedShadowImages.erase(binding.image);
+                        }
+                    }
+                }
+            }
+        }
+        if (needTrackComputeRebind) {
+            cmdBufferInfo->descriptorLayout = layout;
+            cmdBufferInfo->firstSet = firstSet;
+            cmdBufferInfo->currentDescriptorSets.assign(pDescriptorSets,
+                                                        pDescriptorSets + descriptorSetCount);
+            if (dynamicOffsetCount && pDynamicOffsets) {
+                cmdBufferInfo->dynamicOffsets.assign(pDynamicOffsets,
+                                                     pDynamicOffsets + dynamicOffsetCount);
+            } else {
+                cmdBufferInfo->dynamicOffsets.clear();
+            }
+        }
+    }
+
     void on_vkCmdBindDescriptorSets(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                                     Boxed<VkCommandBuffer> boxed_commandBuffer,
                                     VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
@@ -11618,34 +13157,10 @@ class VkDecoderGlobalState::Impl {
         vk->vkCmdBindDescriptorSets(commandBuffer, pipelineBindPoint, layout, firstSet,
                                     descriptorSetCount, pDescriptorSets, dynamicOffsetCount,
                                     pDynamicOffsets);
-        if (!descriptorSetCount) {
-            return;
-        }
-        // Avoid tracking allDescriptorSets and mutex lock, as it's only read during queue
-        // submit when !mGuestVulkanOnly (for GL/ColorBuffer interop sync), while
-        // compute-rebind state is only needed for VK_PIPELINE_BIND_POINT_COMPUTE.
-        const bool needTrackAllSets = !mGuestVulkanOnly;
-        const bool needTrackComputeRebind = (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE);
-        if (!needTrackAllSets && !needTrackComputeRebind) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(mMutex);
-        auto* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
-        if (!cmdBufferInfo) {
-            return;
-        }
-        if (needTrackAllSets) {
-            cmdBufferInfo->allDescriptorSets.insert(pDescriptorSets,
-                                                    pDescriptorSets + descriptorSetCount);
-        }
-        if (needTrackComputeRebind) {
-            cmdBufferInfo->descriptorLayout = layout;
-            cmdBufferInfo->firstSet = firstSet;
-            cmdBufferInfo->currentDescriptorSets.assign(pDescriptorSets,
-                                                        pDescriptorSets + descriptorSetCount);
-            cmdBufferInfo->dynamicOffsets.assign(pDynamicOffsets,
-                                                 pDynamicOffsets + dynamicOffsetCount);
-        }
+        trackBindDescriptorSets(commandBuffer,
+                                pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE, layout,
+                                firstSet, descriptorSetCount, pDescriptorSets, dynamicOffsetCount,
+                                pDynamicOffsets);
     }
 
     VkResult on_vkCreateRenderPass(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
@@ -11921,15 +13436,20 @@ class VkDecoderGlobalState::Impl {
                 if (image == VK_NULL_HANDLE) {
                     continue;
                 }
+                auto* imageInfo = gfxstream::base::find(mImageInfo, image);
+                const bool isShadowed =
+                    imageInfo &&
+                    std::holds_alternative<ImageInfo::ShadowedImageMemory>(imageInfo->memoryState);
                 if (rpInfo && i < rpInfo->attachmentFinalLayouts.size() &&
                     rpInfo->attachmentFinalLayouts[i] != VK_IMAGE_LAYOUT_UNDEFINED) {
                     cmdBufferInfo->imageLayouts[image] = rpInfo->attachmentFinalLayouts[i];
+                    cmdBufferInfo->shadowSyncEvents.push_back(
+                        CommandBufferInfo::ShadowSyncEvent::OptimalLayout(
+                            image, rpInfo->attachmentFinalLayouts[i]));
                 }
-                auto* imageInfo = gfxstream::base::find(mImageInfo, image);
-                if (imageInfo &&
-                    std::holds_alternative<ImageInfo::ShadowedImageMemory>(
-                        imageInfo->memoryState)) {
+                if (isShadowed) {
                     cmdBufferInfo->renderedShadowImages.insert(image);
+                    cmdBufferInfo->flushedShadowImages.erase(image);
                 }
             }
         } else {
@@ -11938,15 +13458,20 @@ class VkDecoderGlobalState::Impl {
                 if (image == VK_NULL_HANDLE) {
                     continue;
                 }
+                auto* imageInfo = gfxstream::base::find(mImageInfo, image);
+                const bool isShadowed =
+                    imageInfo &&
+                    std::holds_alternative<ImageInfo::ShadowedImageMemory>(imageInfo->memoryState);
                 if (rpInfo && i < rpInfo->attachmentFinalLayouts.size() &&
                     rpInfo->attachmentFinalLayouts[i] != VK_IMAGE_LAYOUT_UNDEFINED) {
                     cmdBufferInfo->imageLayouts[image] = rpInfo->attachmentFinalLayouts[i];
+                    cmdBufferInfo->shadowSyncEvents.push_back(
+                        CommandBufferInfo::ShadowSyncEvent::OptimalLayout(
+                            image, rpInfo->attachmentFinalLayouts[i]));
                 }
-                auto* imageInfo = gfxstream::base::find(mImageInfo, image);
-                if (imageInfo &&
-                    std::holds_alternative<ImageInfo::ShadowedImageMemory>(
-                        imageInfo->memoryState)) {
+                if (isShadowed) {
                     cmdBufferInfo->renderedShadowImages.insert(image);
+                    cmdBufferInfo->flushedShadowImages.erase(image);
                 }
             }
         }
@@ -12000,13 +13525,19 @@ class VkDecoderGlobalState::Impl {
         if (image == VK_NULL_HANDLE) {
             return;
         }
-        if (imageLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
-            cmdBufferInfo->imageLayouts[image] = m_vkEmulation->adjustImageLayout(imageLayout);
-        }
         auto* imageInfo = gfxstream::base::find(mImageInfo, image);
-        if (imageInfo &&
-            std::holds_alternative<ImageInfo::ShadowedImageMemory>(imageInfo->memoryState)) {
+        const bool isShadowed =
+            imageInfo &&
+            std::holds_alternative<ImageInfo::ShadowedImageMemory>(imageInfo->memoryState);
+        if (imageLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            const VkImageLayout adjustedLayout = m_vkEmulation->adjustImageLayout(imageLayout);
+            cmdBufferInfo->imageLayouts[image] = adjustedLayout;
+            cmdBufferInfo->shadowSyncEvents.push_back(
+                CommandBufferInfo::ShadowSyncEvent::OptimalLayout(image, adjustedLayout));
+        }
+        if (isShadowed) {
             cmdBufferInfo->renderedShadowImages.insert(image);
+            cmdBufferInfo->flushedShadowImages.erase(image);
         }
     }
 
@@ -14002,7 +15533,9 @@ class VkDecoderGlobalState::Impl {
             *outReqs = reqs2.memoryRequirements;
             return;
         }
-        vk->vkGetImageMemoryRequirements(device, image, outReqs);
+        if (vk->vkGetImageMemoryRequirements) {
+            vk->vkGetImageMemoryRequirements(device, image, outReqs);
+        }
     }
 
     static void adjustSubresourceAspectForTiling(VkImageTiling tiling,
@@ -14799,7 +16332,22 @@ class VkDecoderGlobalState::Impl {
 
             if (res != VK_SUCCESS && res != VK_ERROR_DEVICE_LOST) {
                 // Something went wrong.. Skip destroying the vulkan objects of the device
-                // to avoid further issues.
+                // to avoid further issues, but keep global counters and pool guards consistent
+                // since `deviceObjects` has already been extracted from global maps.
+                for (auto& [image, imageInfo] : deviceObjects.images) {
+                    if (std::holds_alternative<ImageInfo::ShadowedImageMemory>(
+                            imageInfo.memoryState)) {
+                        imageInfo.memoryState = std::monostate{};
+                        decrementShadowedImageCount();
+                    }
+                }
+                for (auto& [queueFamilyIdx, syncPool] : deviceInfo.shadowSyncPools) {
+                    if (!syncPool) {
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> poolLock(syncPool->mutex);
+                    syncPool->destroyed = true;
+                }
                 GFXSTREAM_ERROR(
                     "Cannot destroy Vulkan device and objects. "
                     "vkDeviceWaitIdle failed with %s [%d].",
@@ -14856,13 +16404,15 @@ class VkDecoderGlobalState::Impl {
 
             LOG_CALLS_VERBOSE("%s: %zu images.", __func__, deviceObjects.images.size());
             for (auto& [image, imageInfo] : deviceObjects.images) {
-                destroyImageWithExclusiveInfo(device, deviceDispatch, image, imageInfo);
+                destroyImageWithExclusiveInfo(device, deviceDispatch, image, imageInfo,
+                                              /*deviceOpTracker=*/nullptr);
                 delete_VkImage(imageInfo.boxed);
             }
 
             LOG_CALLS_VERBOSE("%s: %zu memories.", __func__, deviceObjects.memories.size());
             for (auto& [memory, memoryInfo] : deviceObjects.memories) {
-                destroyMemoryWithExclusiveInfo(device, deviceDispatch, memory, memoryInfo);
+                destroyMemoryWithExclusiveInfo(device, deviceDispatch, memory, memoryInfo,
+                                               /*deviceOpTracker=*/nullptr);
                 delete_VkDeviceMemory(memoryInfo.boxed);
             }
 
@@ -14885,6 +16435,22 @@ class VkDecoderGlobalState::Impl {
                 destroyQueryPoolWithExclusiveInfo(device, deviceDispatch, queryPool, queryPoolInfo);
                 delete_VkQueryPool(queryPoolInfo.boxed);
             }
+
+            for (auto& [queueFamilyIdx, syncPool] : deviceInfo.shadowSyncPools) {
+                if (!syncPool) {
+                    continue;
+                }
+                std::lock_guard<std::mutex> poolLock(syncPool->mutex);
+                syncPool->destroyed = true;
+                if (syncPool->pool != VK_NULL_HANDLE && deviceDispatch &&
+                    deviceDispatch->vkDestroyCommandPool) {
+                    deviceDispatch->vkDestroyCommandPool(device, syncPool->pool, nullptr);
+                    syncPool->pool = VK_NULL_HANDLE;
+                }
+                syncPool->inFlight.clear();
+                syncPool->freeList.clear();
+            }
+            deviceInfo.shadowSyncPools.clear();
 
             LOG_CALLS_VERBOSE("%s: %zu descriptorUpdateTemplates.", __func__,
                               deviceObjects.descriptorUpdateTemplates.size());
@@ -15190,8 +16756,20 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
+    void decrementShadowedImageCount() {
+        uint32_t current = mShadowedImageCount.load(std::memory_order_acquire);
+        while (current > 0 && !mShadowedImageCount.compare_exchange_weak(
+                                  current, current - 1, std::memory_order_acq_rel,
+                                  std::memory_order_acquire)) {
+        }
+    }
+
     std::atomic<uint64_t> mNextHostBlobId{1};
     std::atomic<bool> mDeviceLostLogged{false};
+    // Number of live VkImages currently backed by ImageInfo::ShadowedImageMemory.
+    std::atomic<uint32_t> mShadowedImageCount{0};
+    // Set to true once any descriptor set layout with UPDATE_AFTER_BIND has been created.
+    std::atomic<bool> mHasUpdateAfterBind{false};
 
     // Info tracking for vulkan objects
     std::unordered_map<VkInstance, InstanceInfo> mInstanceInfo GUARDED_BY(mMutex);

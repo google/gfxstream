@@ -99,7 +99,33 @@ VkResult selectImportColorBufferStrategy(uint32_t colorBufferHandle,
     outPlan->preMappedHostPtr = importedCbInfo.mappedPtr;
     outPlan->boundColorBuffer = colorBufferHandle;
 
-    if (!importedCbInfo.dedicatedAllocation) {
+    // When the target image in VkMemoryDedicatedAllocateInfo will be redirected in
+    // vkBindImageMemory() (either replaced with a linear VkImage or paired with a shadowed
+    // linear VkImage), the imported ColorBuffer memory is never bound to that original image.
+    // Forwarding VkMemoryDedicatedAllocateInfo for that image violates
+    // VUID-vkBindImageMemory-memory-01509 and fails immediately in vkAllocateMemory() on drivers
+    // such as MoltenVK that reject host-coherent dedicated allocations for optimal-tiling images.
+    // Android AHardwareBuffer image imports (STREAM_HANDLE_TYPE_PLATFORM_AHB) are exempt: they
+    // require a dedicated allocation targeting the original guest image
+    // (VUID-VkMemoryAllocateInfo-pNext-02390) and are never shadow-bound or redirected.
+    const bool colorBufferIsLinearlyTiled =
+        importedCbInfo.isLinearOrHostVisible || importedCbInfo.usesDrmFormatModifier;
+    const bool guestImageMatchesLinearTiling =
+        importedCbInfo.usesDrmFormatModifier
+            ? (inputs.dedicatedImageTiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+            : (inputs.dedicatedImageTiling == VK_IMAGE_TILING_LINEAR);
+    const bool dedicatedImageNeedsShadowBind =
+        !importedCbInfo.isAndroidHardwareBuffer &&
+        outPlan->dedicatedAllocInfo.has_value() &&
+        outPlan->dedicatedAllocInfo->image != VK_NULL_HANDLE &&
+        inputs.dedicatedImageEligibleForShadowBind &&
+        ((colorBufferIsLinearlyTiled && !guestImageMatchesLinearTiling) ||
+         (inputs.dedicatedImageMemoryTypeBits != 0 &&
+          (importedCbInfo.hostMemoryTypeIndex >= VK_MAX_MEMORY_TYPES ||
+           (inputs.dedicatedImageMemoryTypeBits & (1u << importedCbInfo.hostMemoryTypeIndex)) ==
+               0)));
+
+    if (!importedCbInfo.dedicatedAllocation || dedicatedImageNeedsShadowBind) {
         outPlan->dedicatedAllocInfo.reset();
     }
 

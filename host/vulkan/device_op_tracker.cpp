@@ -30,6 +30,11 @@ constexpr const auto kSizeLoggingTimeThreshold = std::chrono::seconds(1);
 template <typename T>
 inline constexpr bool always_false_v = false;
 
+bool allWaitablesDone(const std::vector<DeviceOpWaitable>& waitables) {
+    return std::all_of(waitables.begin(), waitables.end(),
+                       [](const DeviceOpWaitable& w) { return !w.valid() || IsDone(w); });
+}
+
 }  // namespace
 
 DeviceOpTracker::DeviceOpTracker(VkDevice device, VulkanDispatch* deviceDispatch,
@@ -38,34 +43,45 @@ DeviceOpTracker::DeviceOpTracker(VkDevice device, VulkanDispatch* deviceDispatch
       mDeviceDispatch(deviceDispatch),
       mAutoDeleteTimeThreshold(autoDeleteTimeThreshold) {}
 
-void DeviceOpTracker::AddPendingGarbage(DeviceOpWaitable waitable, VkFence fence) {
+void DeviceOpTracker::AddPendingGarbageImpl(std::vector<DeviceOpWaitable> waitables,
+                                            GarbageObject obj) {
     std::lock_guard<std::mutex> lock(mPendingGarbageMutex);
 
     mPendingGarbage.push_back(PendingGarbage{
-        .waitable = std::move(waitable),
-        .obj = fence,
+        .waitables = std::move(waitables),
+        .obj = std::move(obj),
         .timepoint = std::chrono::system_clock::now(),
     });
 
     if (mPendingGarbage.size() > kSizeLoggingThreshold) {
-        GFXSTREAM_WARNING("VkDevice:%p has %d pending garbage objects.", mDevice,
+        GFXSTREAM_WARNING("VkDevice:%p has %zu pending garbage objects.", mDevice,
                           mPendingGarbage.size());
     }
 }
 
+void DeviceOpTracker::AddPendingGarbage(DeviceOpWaitable waitable, VkFence fence) {
+    AddPendingGarbageImpl({std::move(waitable)}, fence);
+}
+
 void DeviceOpTracker::AddPendingGarbage(DeviceOpWaitable waitable, VkSemaphore semaphore) {
-    std::lock_guard<std::mutex> lock(mPendingGarbageMutex);
+    AddPendingGarbageImpl({std::move(waitable)}, semaphore);
+}
 
-    mPendingGarbage.push_back(PendingGarbage{
-        .waitable = std::move(waitable),
-        .obj = semaphore,
-        .timepoint = std::chrono::system_clock::now(),
-    });
+void DeviceOpTracker::AddPendingGarbage(DeviceOpWaitable waitable, VkImage image) {
+    AddPendingGarbageImpl({std::move(waitable)}, image);
+}
 
-    if (mPendingGarbage.size() > kSizeLoggingThreshold) {
-        GFXSTREAM_WARNING("VkDevice:%p has %d pending garbage objects.", mDevice,
-                          mPendingGarbage.size());
-    }
+void DeviceOpTracker::AddPendingGarbage(std::vector<DeviceOpWaitable> waitables, VkImage image) {
+    AddPendingGarbageImpl(std::move(waitables), image);
+}
+
+void DeviceOpTracker::AddPendingGarbage(DeviceOpWaitable waitable, VkDeviceMemory memory) {
+    AddPendingGarbageImpl({std::move(waitable)}, memory);
+}
+
+void DeviceOpTracker::AddPendingGarbage(std::vector<DeviceOpWaitable> waitables,
+                                        VkDeviceMemory memory) {
+    AddPendingGarbageImpl(std::move(waitables), memory);
 }
 
 void DeviceOpTracker::PollAndProcessGarbage() {
@@ -88,9 +104,11 @@ void DeviceOpTracker::PollAndProcessGarbage() {
             });
         if (numOldFuncs > kSizeLoggingThreshold) {
             GFXSTREAM_WARNING(
-                "VkDevice:%p has %d pending waitables, %d taking more than %d milliseconds.",
+                "VkDevice:%p has %zu pending waitables, %zu taking more than %lld milliseconds.",
                 mDevice, mPollFunctions.size(), numOldFuncs,
-                std::chrono::duration_cast<std::chrono::milliseconds>(kSizeLoggingTimeThreshold));
+                static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(kSizeLoggingTimeThreshold)
+                        .count()));
         }
     }
 
@@ -119,8 +137,8 @@ void DeviceOpTracker::PollAndProcessGarbage() {
                 const auto difference = std::chrono::duration_cast<std::chrono::milliseconds>(
                     now - pendingGarbage.timepoint);
                 GFXSTREAM_WARNING(
-                    "VkDevice:%p had a waitable pending for %d milliseconds. Leaking object.",
-                    mDevice, difference.count());
+                    "VkDevice:%p had a waitable pending for %lld milliseconds. Leaking object.",
+                    mDevice, static_cast<long long>(difference.count()));
                 continue;
             }
 
@@ -131,6 +149,10 @@ void DeviceOpTracker::PollAndProcessGarbage() {
                         mDeviceDispatch->vkDestroyFence(mDevice, arg, nullptr);
                     } else if constexpr (std::is_same_v<T, VkSemaphore>) {
                         mDeviceDispatch->vkDestroySemaphore(mDevice, arg, nullptr);
+                    } else if constexpr (std::is_same_v<T, VkImage>) {
+                        mDeviceDispatch->vkDestroyImage(mDevice, arg, nullptr);
+                    } else if constexpr (std::is_same_v<T, VkDeviceMemory>) {
+                        mDeviceDispatch->vkFreeMemory(mDevice, arg, nullptr);
                     } else {
                         static_assert(always_false_v<T>, "non-exhaustive visitor!");
                     }
@@ -141,7 +163,7 @@ void DeviceOpTracker::PollAndProcessGarbage() {
         mPendingGarbage.erase(mPendingGarbage.begin(), firstPendingIt);
 
         if (mPendingGarbage.size() > kSizeLoggingThreshold) {
-            GFXSTREAM_WARNING("VkDevice:%p has %d pending garbage objects.", mDevice,
+            GFXSTREAM_WARNING("VkDevice:%p has %zu pending garbage objects.", mDevice,
                               mPendingGarbage.size());
         }
     }
@@ -156,8 +178,8 @@ void DeviceOpTracker::OnDestroyDevice() {
         std::lock_guard<std::mutex> pollFunctionsLock(mPollFunctionsMutex);
         if (mPollFunctions.size()) {
             // Should not keep polling fences after the device is destroyed
-            GFXSTREAM_WARNING("VkDevice:%p has %d pending polling functions.", mDevice,
-                                mPollFunctions.size());
+            GFXSTREAM_WARNING("VkDevice:%p has %zu pending polling functions.", mDevice,
+                              mPollFunctions.size());
             mPollFunctions.clear();
         }
     }
@@ -165,8 +187,8 @@ void DeviceOpTracker::OnDestroyDevice() {
     {
         std::lock_guard<std::mutex> lock(mPendingGarbageMutex);
         if (!mPendingGarbage.empty()) {
-            GFXSTREAM_WARNING("VkDevice:%p has %d leaking garbage objects on destruction.", mDevice,
-                              mPendingGarbage.size());
+            GFXSTREAM_WARNING("VkDevice:%p has %zu leaking garbage objects on destruction.",
+                              mDevice, mPendingGarbage.size());
         }
     }
 }
@@ -182,9 +204,9 @@ void DeviceOpTracker::CompletePendingOpsForFence(VkFence fence) {
                                             if (pollingFunc.fence != fence) {
                                                 return false;
                                             }
-                                            if (pollingFunc.promise) {
-                                                pollingFunc.promise->set_value();
-                                                pollingFunc.promise.reset();
+                                            if (pollingFunc.onComplete) {
+                                                auto onComplete = std::move(pollingFunc.onComplete);
+                                                onComplete();
                                             }
                                             return true;
                                         }),
@@ -215,7 +237,7 @@ bool DeviceOpTracker::hasPendingOpForFenceLocked(VkFence fence) const {
 }
 
 bool DeviceOpTracker::isPendingGarbageLocked(const PendingGarbage& pendingGarbage) const {
-    if (!IsDone(pendingGarbage.waitable)) {
+    if (!allWaitablesDone(pendingGarbage.waitables)) {
         return true;
     }
     if (const auto* fence = std::get_if<VkFence>(&pendingGarbage.obj)) {
@@ -225,14 +247,14 @@ bool DeviceOpTracker::isPendingGarbageLocked(const PendingGarbage& pendingGarbag
 }
 
 void DeviceOpTracker::AddPendingDeviceOp(std::function<DeviceOpStatus()> pollFunction,
-                                         VkFence fence, std::shared_ptr<std::promise<void>> promise,
+                                         VkFence fence, std::function<void()> onComplete,
                                          std::optional<DeviceOpWaitable> waitable) {
     std::lock_guard<std::mutex> lock(mPollFunctionsMutex);
     mPollFunctions.push_back(PollFunction{
         .func = std::move(pollFunction),
         .timepoint = std::chrono::system_clock::now(),
         .fence = fence,
-        .promise = std::move(promise),
+        .onComplete = std::move(onComplete),
         .waitable = std::move(waitable),
     });
 }
@@ -281,6 +303,10 @@ DeviceOpWaitable DeviceOpBuilder::OnQueueSubmittedWithFence(VkFence fence) {
 
     // A fence created by this builder is owned and destroyed by the op itself and never reused.
     const VkFence callerFence = mCreatedFence.has_value() ? VK_NULL_HANDLE : fence;
+    std::function<void()> onComplete;
+    if (callerFence != VK_NULL_HANDLE) {
+        onComplete = [promise]() { promise->set_value(); };
+    }
     mTracker.AddPendingDeviceOp(
         [device = mTracker.mDevice, deviceDispatch = mTracker.mDeviceDispatch, fence, promise,
          fenceLifetime = std::move(mCreatedFenceLifetime)]() mutable {
@@ -298,7 +324,80 @@ DeviceOpWaitable DeviceOpBuilder::OnQueueSubmittedWithFence(VkFence fence) {
 
             return result == VK_SUCCESS ? DeviceOpStatus::kDone : DeviceOpStatus::kFailure;
         },
-        callerFence, callerFence != VK_NULL_HANDLE ? promise : nullptr,
+        callerFence, std::move(onComplete),
+        callerFence != VK_NULL_HANDLE ? std::optional<DeviceOpWaitable>(future) : std::nullopt);
+
+    return future;
+}
+
+DeviceOpWaitable DeviceOpBuilder::OnQueueDeferredWithFence(VkFence fence,
+                                                           std::function<void()>* outAbortFn) {
+    if (mCreatedFence.has_value() && fence != mCreatedFence) {
+        GFXSTREAM_FATAL(
+            "Invalid usage: failed to call OnQueueDeferredWithFence() with the fence "
+            "requested from CreateFenceForOp.");
+    }
+    mSubmittedFence = fence;
+
+    struct DeferredOpState {
+        std::mutex mutex;
+        bool finished = false;
+        std::shared_ptr<std::promise<void>> promise = std::make_shared<std::promise<void>>();
+        std::shared_ptr<void> fenceLifetime;
+    };
+    auto state = std::make_shared<DeferredOpState>();
+    state->fenceLifetime = std::move(mCreatedFenceLifetime);
+    DeviceOpWaitable future = state->promise->get_future().share();
+
+    auto finishState = [state]() {
+        std::shared_ptr<void> fenceToDestroy;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->finished) {
+                return;
+            }
+            state->finished = true;
+            fenceToDestroy = std::move(state->fenceLifetime);
+            state->promise->set_value();
+        }
+        fenceToDestroy.reset();
+    };
+    const bool hasAbortCallback = (outAbortFn != nullptr);
+    if (outAbortFn) {
+        *outAbortFn = finishState;
+    }
+
+    const VkFence callerFence = mCreatedFence.has_value() ? VK_NULL_HANDLE : fence;
+    std::function<void()> onComplete;
+    if (callerFence != VK_NULL_HANDLE) {
+        onComplete = finishState;
+    }
+    mTracker.AddPendingDeviceOp(
+        [device = mTracker.mDevice, deviceDispatch = mTracker.mDeviceDispatch, fence, state,
+         hasAbortCallback, finishState = std::move(finishState)]() mutable {
+            std::shared_ptr<void> fenceLifetime;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (state->finished) {
+                    return DeviceOpStatus::kDone;
+                }
+                fenceLifetime = state->fenceLifetime;
+            }
+            if (fence == VK_NULL_HANDLE) {
+                if (hasAbortCallback) {
+                    return DeviceOpStatus::kPending;
+                }
+                finishState();
+                return DeviceOpStatus::kDone;
+            }
+            VkResult result = deviceDispatch->vkGetFenceStatus(device, fence);
+            if (result == VK_NOT_READY) {
+                return DeviceOpStatus::kPending;
+            }
+            finishState();
+            return result == VK_SUCCESS ? DeviceOpStatus::kDone : DeviceOpStatus::kFailure;
+        },
+        callerFence, std::move(onComplete),
         callerFence != VK_NULL_HANDLE ? std::optional<DeviceOpWaitable>(future) : std::nullopt);
 
     return future;
