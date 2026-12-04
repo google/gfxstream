@@ -2042,6 +2042,7 @@ class VkDecoderGlobalState::Impl {
                                          VkPhysicalDeviceFeatures2* pFeatures) {
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
+        const bool emulateAstc = needEmulatedAstc(physicalDevice, vk);
 
         std::lock_guard<std::mutex> lock(mMutex);
 
@@ -2147,6 +2148,22 @@ class VkDecoderGlobalState::Impl {
             listRestartFeatures->primitiveTopologyPatchListRestart = VK_FALSE;
         }
 #endif
+
+        // Gfxstream ASTC emulation only supports ASTC LDR (UNORM/SRGB), not ASTC HDR (SFLOAT).
+        // Because LDR and HDR ASTC formats share format compatibility classes, exposing native
+        // ASTC HDR while emulating ASTC LDR allows guests to create SFLOAT image views on emulated
+        // LDR images, which cannot be backed by the decompressed/RGBA32Uint host images. Hide ASTC
+        // HDR regardless of BypassVulkanDeviceFeatureOverrides.
+        if (emulateAstc) {
+            if (auto* astcHdrFeatures =
+                    vk_find_struct<VkPhysicalDeviceTextureCompressionASTCHDRFeatures>(pFeatures)) {
+                astcHdrFeatures->textureCompressionASTC_HDR = VK_FALSE;
+            }
+            if (auto* vulkan13Features =
+                    vk_find_struct<VkPhysicalDeviceVulkan13Features>(pFeatures)) {
+                vulkan13Features->textureCompressionASTC_HDR = VK_FALSE;
+            }
+        }
 
         // Host image copies need the guest to send the memory referenced by pHostPointer in
         // VkHostPointerResolveGOOGLE. Older guests send guest addresses instead, so hide the
@@ -2785,6 +2802,13 @@ class VkDecoderGlobalState::Impl {
         allowedDeviceExtensions.erase(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
 #endif
 
+        // Gfxstream ASTC emulation only supports ASTC LDR, not ASTC HDR. Hide the ASTC HDR
+        // extension when ASTC LDR is emulated so guests do not mix native HDR views with emulated
+        // LDR images.
+        if (needEmulatedAstc(physicalDevice, vk)) {
+            allowedDeviceExtensions.erase(VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME);
+        }
+
         properties.erase(
             std::remove_if(properties.begin(), properties.end(),
                            [&](const VkExtensionProperties& extension) {
@@ -3063,6 +3087,34 @@ class VkDecoderGlobalState::Impl {
             if ((hostImageCopyFeatures != nullptr && hostImageCopyFeatures->hostImageCopy) ||
                 (vulkan14Features != nullptr && vulkan14Features->hostImageCopy)) {
                 GFXSTREAM_INFO("%s: Unsupported hostImageCopy feature is requested!", __func__);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+
+        if (emulateTextureAstc) {
+            for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+                const char* extName = pCreateInfo->ppEnabledExtensionNames
+                                          ? pCreateInfo->ppEnabledExtensionNames[i]
+                                          : nullptr;
+                if (extName &&
+                    strcmp(extName, VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME) == 0) {
+                    GFXSTREAM_INFO(
+                        "%s: Unsupported %s extension is requested while ASTC is emulated!",
+                        __func__, VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME);
+                    return VK_ERROR_EXTENSION_NOT_PRESENT;
+                }
+            }
+            const VkPhysicalDeviceTextureCompressionASTCHDRFeatures* astcHdrFeatures =
+                vk_find_struct<VkPhysicalDeviceTextureCompressionASTCHDRFeatures>(
+                    &createInfoFiltered);
+            const VkPhysicalDeviceVulkan13Features* vulkan13Features =
+                vk_find_struct<VkPhysicalDeviceVulkan13Features>(&createInfoFiltered);
+            if ((astcHdrFeatures != nullptr && astcHdrFeatures->textureCompressionASTC_HDR) ||
+                (vulkan13Features != nullptr && vulkan13Features->textureCompressionASTC_HDR)) {
+                GFXSTREAM_INFO(
+                    "%s: Unsupported textureCompressionASTC_HDR feature is requested while ASTC is "
+                    "emulated!",
+                    __func__);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }
@@ -5110,6 +5162,13 @@ class VkDecoderGlobalState::Impl {
                 pCreateInfo = &createInfo;
             }
         } else if (imageInfo->compressInfo) {
+            if (isAstcHdr(pCreateInfo->format)) {
+                GFXSTREAM_ERROR(
+                    "%s: ASTC HDR image view format (%s) is not supported on emulated compressed "
+                    "images.",
+                    __func__, string_VkFormat(pCreateInfo->format));
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             // Image view on the compressed mipmaps
             createInfo = *pCreateInfo;
             createInfo.format =
@@ -14565,10 +14624,26 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
+    void clearFormatProperties(VkFormatProperties* pFormatProp) { *pFormatProp = {}; }
+
+    void clearFormatProperties(VkFormatProperties2* pFormatProp) {
+        pFormatProp->formatProperties = {};
+        VkFormatProperties3* formatProps3 = vk_find_struct<VkFormatProperties3>(pFormatProp);
+        if (formatProps3) {
+            formatProps3->linearTilingFeatures = 0;
+            formatProps3->optimalTilingFeatures = 0;
+            formatProps3->bufferFeatures = 0;
+        }
+    }
+
     VkResult CheckImageFormatPropertiesForUnsupportedExtensions(
         VulkanDispatch* vk, VkPhysicalDevice physicalDevice, VkFormat format, VkImageTiling tiling,
         VkImageUsageFlags usage, VkImageCreateFlags flags,
         VkImageFormatProperties* pImageFormatProperties) {
+        if (isAstcHdr(format) && needEmulatedAstc(physicalDevice, vk)) {
+            memset(pImageFormatProperties, 0, sizeof(VkImageFormatProperties));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
         // vkGetPhysicalDeviceFormatProperties(2) and vkGetPhysicalDeviceImageFormatProperties(2)
         // are VkPhysicalDevice-level queries made before vkCreateDevice, so a host driver may
         // advertise format features and image format support for device extensions supported by the
@@ -14606,6 +14681,10 @@ class VkDecoderGlobalState::Impl {
             getPhysicalDeviceFormatPropertiesFunc,
         VulkanDispatch* vk, VkPhysicalDevice physicalDevice, VkFormat format,
         VkFormatProperties1or2* pFormatProperties) EXCLUDES(mMutex) {
+        if (isAstcHdr(format) && needEmulatedAstc(physicalDevice, vk)) {
+            clearFormatProperties(pFormatProperties);
+            return;
+        }
         if (isEmulatedCompressedTexture(format, physicalDevice, vk)) {
             getPhysicalDeviceFormatPropertiesFunc(
                 physicalDevice, CompressedImageInfo::getOutputFormat(format),

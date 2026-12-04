@@ -864,6 +864,21 @@ TEST(VkFormatUtilsTest, GetCopyTexelBlockInfoMultiPlanar) {
         Eq(std::nullopt));
 }
 
+TEST(VkFormatUtilsTest, IsAstcHdr) {
+    EXPECT_TRUE(isAstcHdr(VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK));
+    EXPECT_TRUE(isAstcHdr(VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK));
+    EXPECT_TRUE(isAstcHdr(VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK));
+
+    EXPECT_FALSE(isAstcHdr(VK_FORMAT_ASTC_4x4_UNORM_BLOCK));
+    EXPECT_FALSE(isAstcHdr(VK_FORMAT_ASTC_6x6_UNORM_BLOCK));
+    EXPECT_FALSE(isAstcHdr(VK_FORMAT_ASTC_6x6_SRGB_BLOCK));
+    EXPECT_FALSE(isAstcHdr(VK_FORMAT_R8G8B8A8_UNORM));
+    EXPECT_FALSE(isAstcHdr(VK_FORMAT_UNDEFINED));
+
+    EXPECT_FALSE(isAstc(VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK));
+    EXPECT_TRUE(isAstc(VK_FORMAT_ASTC_6x6_UNORM_BLOCK));
+}
+
 }  // namespace
 }  // namespace vk
 }  // namespace host
