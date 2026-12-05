@@ -271,9 +271,11 @@ class FakeIOStream : public gfxstream::IOStream {
    public:
     explicit FakeIOStream(size_t bufSize) : IOStream(bufSize) {}
 
+    // Records the requested size and reports allocation failure, so that IOStream::alloc()
+    // does not zero-initialize a multi-GiB region through a tiny backing buffer.
     void* allocBuffer(size_t minSize) override {
         lastRequestedMinSize = minSize;
-        return &dummyByte;
+        return nullptr;
     }
     int commitBuffer(size_t size) override { return 0; }
     int writeFully(const void* buf, size_t len) override { return 0; }
@@ -282,7 +284,6 @@ class FakeIOStream : public gfxstream::IOStream {
     void unlockDma(uint64_t guest_paddr) override {}
 
     size_t lastRequestedMinSize = 0;
-    unsigned char dummyByte = 0;
 
    protected:
     const unsigned char* readRaw(void* buf, size_t* inout_len) override { return nullptr; }
@@ -295,6 +296,6 @@ TEST(IOStreamTest, AllocDoesNotTruncateSizeToInt) {
     FakeIOStream stream(16);
     const size_t largeLen = 0x80000004ULL;
     unsigned char* ptr = stream.alloc(largeLen);
-    EXPECT_NE(ptr, nullptr);
+    EXPECT_EQ(ptr, nullptr);
     EXPECT_EQ(stream.lastRequestedMinSize, largeLen);
 }

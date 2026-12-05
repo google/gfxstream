@@ -59,6 +59,12 @@ class EntryPoint {
     void setCustomHostApi(const std::string& apiname) { m_customHostApi = apiname; }
     bool serverAddSizeParamForBuffers() const { return m_serverAddSizeParamForBuffers; }
     void setServerAddSizeParamForBuffers(bool state) { m_serverAddSizeParamForBuffers = state; }
+    const std::vector<std::string>& decoderChecks() const { return m_decoderChecks; }
+    void addDecoderCheck(const std::string& expr) { m_decoderChecks.push_back(expr); }
+    // Expression for the value the decoder returns to the guest when a `decoder_check` fails
+    // (e.g. -1 for location queries). Empty means the zero-initialized reply is returned.
+    const std::string& decoderCheckRetval() const { return m_decoderCheckRetval; }
+    void setDecoderCheckRetval(const std::string& expr) { m_decoderCheckRetval = expr; }
     int validateVarAttr(const std::string& varname, size_t lc) const;
     int setAttribute(const std::string& line, size_t lc);
 
@@ -72,6 +78,8 @@ class EntryPoint {
     bool m_flushOnEncode;
     bool m_serverAddSizeParamForBuffers;
     std::string m_customHostApi;
+    std::vector<std::string> m_decoderChecks;
+    std::string m_decoderCheckRetval;
 
     void err(unsigned int lc, const char* msg) { fprintf(stderr, "line %d: %s\n", lc, msg); }
 };

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <stddef.h>
 #include <stdlib.h>
@@ -177,6 +178,29 @@ public:
             return;
         }
         set_capacity(newCap);
+    }
+
+    // Like reserve(), but returns false instead of aborting the process when the
+    // allocation fails. The vector is left unchanged on failure.
+    bool try_reserve(size_type newCap) {
+        if (newCap <= this->capacity()) {
+            return true;
+        }
+        if (newCap > std::numeric_limits<size_type>::max() / sizeof(T)) {
+            return false;
+        }
+        const auto newBegin = (T*)malloc(sizeof(T) * newCap);
+        if (!newBegin) {
+            return false;
+        }
+        const auto newEnd = std::uninitialized_copy(
+                std::make_move_iterator(this->begin()),
+                std::make_move_iterator(this->end()), newBegin);
+        dtor();
+        this->mBegin = newBegin;
+        this->mEnd = newEnd;
+        this->mCapacity = newCap;
+        return true;
     }
 
     void resize(size_type newSize) { resize_impl<true>(newSize); }

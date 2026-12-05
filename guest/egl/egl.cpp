@@ -474,17 +474,21 @@ EGLBoolean egl_window_surface_t::init()
     }
 
     int acquireFenceFd = -1;
-    if (anwHelper->dequeueBuffer(nativeWindow, &buffer, &acquireFenceFd) != 0) {
+    if (anwHelper->dequeueBuffer(nativeWindow, &buffer, &acquireFenceFd) != 0 || !buffer) {
+        buffer = nullptr;
         setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
     }
+    anwHelper->acquire(buffer);
     if (acquireFenceFd >= 0) {
         auto* syncHelper = hostCon->syncHelper();
 
         int waitRet = syncHelper->wait(acquireFenceFd, /* wait forever */-1);
         if (waitRet < 0) {
             GFXSTREAM_ERROR("Failed to wait for window surface's dequeued buffer.");
-            anwHelper->cancelBuffer(nativeWindow, buffer);
-            buffer = nullptr; // cancel buffer releases the ref
+            EGLClientBuffer failedBuffer = buffer;
+            buffer = nullptr;
+            anwHelper->cancelBuffer(nativeWindow, failedBuffer);
+            anwHelper->release(failedBuffer);
         }
 
         syncHelper->close(acquireFenceFd);
@@ -541,7 +545,10 @@ egl_window_surface_t::~egl_window_surface_t() {
 
     auto* anwHelper = hostCon->anwHelper();
     if (buffer) {
-        anwHelper->cancelBuffer(nativeWindow, buffer);
+        EGLClientBuffer pendingBuffer = buffer;
+        buffer = nullptr;
+        anwHelper->cancelBuffer(nativeWindow, pendingBuffer);
+        anwHelper->release(pendingBuffer);
     }
     anwHelper->release(nativeWindow);
 }
@@ -761,21 +768,25 @@ EGLBoolean egl_window_surface_t::swapBuffers()
         sFrameTracingState.frameNumber, &presentFenceFd);
 
     DPRINT("queueBuffer with fence %d", presentFenceFd);
-    anwHelper->queueBuffer(nativeWindow, buffer, presentFenceFd);
+    EGLClientBuffer queuedBuffer = buffer;
+    buffer = nullptr;
+    anwHelper->queueBuffer(nativeWindow, queuedBuffer, presentFenceFd);
+    anwHelper->release(queuedBuffer);
 
     appTimeMetric.onQueueBufferReturn();
 
     DPRINT("calling dequeueBuffer...");
 
     int acquireFenceFd = -1;
-    if (anwHelper->dequeueBuffer(nativeWindow, &buffer, &acquireFenceFd)) {
-        buffer = NULL;
+    if (anwHelper->dequeueBuffer(nativeWindow, &buffer, &acquireFenceFd) != 0 || !buffer) {
+        buffer = nullptr;
         setErrorReturn(EGL_BAD_SURFACE, EGL_FALSE);
     }
+    anwHelper->acquire(buffer);
 
     DPRINT("dequeueBuffer with fence %d", acquireFenceFd);
 
-    if (acquireFenceFd > 0) {
+    if (acquireFenceFd >= 0) {
         auto* syncHelper = hostCon->syncHelper();
         syncHelper->close(acquireFenceFd);
     }

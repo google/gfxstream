@@ -162,6 +162,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
             }
             if (seqnoPtr && !m_forSnapshotLoad) {
                 {
+                    uint32_t spinCount = 0;
                     while ((seqno - seqnoPtr->load(std::memory_order_seq_cst) != 1)) {
                         if (shouldExit.load(std::memory_order_relaxed) ||
                             (processResources && processResources->isGuestProcessDead())) {
@@ -175,7 +176,12 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         _mm_pause();
 #elif (defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)))
                         __asm__ __volatile__("pause;");
+#elif (defined(__GNUC__) && defined(__aarch64__))
+                        __asm__ __volatile__("yield" ::: "memory");
 #endif
+                        if (++spinCount > 1000) {
+                            gfxstream::base::sleepToUs(gfxstream::base::getHighResTimeUs() + 100);
+                        }
                     }
                     m_prevSeqno = seqno;
                 }
@@ -213,10 +219,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pInstance, sizeof(VkInstance));
                 *pInstance = readStreamHandle<VkInstance>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkInstanceCreateInfo(m_state,
-                                                          (VkInstanceCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCreateInstance 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)pCreateInfo,
@@ -729,10 +731,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pDevice, sizeof(VkDevice));
                 *pDevice = readStreamHandle<VkDevice>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkDeviceCreateInfo(m_state,
-                                                        (VkDeviceCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCreateDevice 0x%llx 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)physicalDevice,
@@ -1174,11 +1172,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 fence = unbox_VkFence(
                     Boxed<VkFence>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
-                if (pSubmits) {
-                    for (uint32_t i = 0; i < (uint32_t)submitCount; ++i) {
-                        transform_tohost_VkSubmitInfo(m_state, (VkSubmitInfo*)(pSubmits + i));
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkQueueSubmit 0x%llx 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)queue,
@@ -2092,9 +2085,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pFence, sizeof(VkFence));
                 *pFence = readStreamHandle<VkFence>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkFenceCreateInfo(m_state, (VkFenceCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCreateFence 0x%llx 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -2317,10 +2307,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pSemaphore, sizeof(VkSemaphore));
                 *pSemaphore = readStreamHandle<VkSemaphore>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkSemaphoreCreateInfo(m_state,
-                                                           (VkSemaphoreCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCreateSemaphore 0x%llx 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -2429,10 +2415,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pQueryPool, sizeof(VkQueryPool));
                 *pQueryPool = readStreamHandle<VkQueryPool>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkQueryPoolCreateInfo(m_state,
-                                                           (VkQueryPoolCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCreateQueryPool 0x%llx 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -2859,10 +2841,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pView, sizeof(VkImageView));
                 *pView = readStreamHandle<VkImageView>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkImageViewCreateInfo(m_state,
-                                                           (VkImageViewCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCreateImageView 0x%llx 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -2967,10 +2945,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pCommandPool, sizeof(VkCommandPool));
                 *pCommandPool = readStreamHandle<VkCommandPool>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkCommandPoolCreateInfo(
-                        m_state, (VkCommandPoolCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateCommandPool 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -3109,10 +3083,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                     pAllocateInfo->commandBufferCount * sizeof(VkCommandBuffer));
                 readStreamHandles(readStreamPtrPtr, pCommandBuffers,
                                   pAllocateInfo->commandBufferCount);
-                if (pAllocateInfo) {
-                    transform_tohost_VkCommandBufferAllocateInfo(
-                        m_state, (VkCommandBufferAllocateInfo*)(pAllocateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkAllocateCommandBuffers 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -3222,10 +3192,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkCommandBufferBeginInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                            (VkCommandBufferBeginInfo*)(pBeginInfo),
                                                            readStreamPtrPtr);
-                if (pBeginInfo) {
-                    transform_tohost_VkCommandBufferBeginInfo(
-                        m_state, (VkCommandBufferBeginInfo*)(pBeginInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkBeginCommandBuffer 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -3636,24 +3602,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                         (VkImageMemoryBarrier*)(pImageMemoryBarriers + i), readStreamPtrPtr);
                 }
-                if (pMemoryBarriers) {
-                    for (uint32_t i = 0; i < (uint32_t)memoryBarrierCount; ++i) {
-                        transform_tohost_VkMemoryBarrier(m_state,
-                                                         (VkMemoryBarrier*)(pMemoryBarriers + i));
-                    }
-                }
-                if (pBufferMemoryBarriers) {
-                    for (uint32_t i = 0; i < (uint32_t)bufferMemoryBarrierCount; ++i) {
-                        transform_tohost_VkBufferMemoryBarrier(
-                            m_state, (VkBufferMemoryBarrier*)(pBufferMemoryBarriers + i));
-                    }
-                }
-                if (pImageMemoryBarriers) {
-                    for (uint32_t i = 0; i < (uint32_t)imageMemoryBarrierCount; ++i) {
-                        transform_tohost_VkImageMemoryBarrier(
-                            m_state, (VkImageMemoryBarrier*)(pImageMemoryBarriers + i));
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCmdPipelineBarrier 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx "
@@ -3947,9 +3895,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pEvent, sizeof(VkEvent));
                 *pEvent = readStreamHandle<VkEvent>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkEventCreateInfo(m_state, (VkEventCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCreateEvent 0x%llx 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -4153,10 +4098,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pView, sizeof(VkBufferView));
                 *pView = readStreamHandle<VkBufferView>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkBufferViewCreateInfo(m_state,
-                                                            (VkBufferViewCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateBufferView 0x%llx 0x%llx 0x%llx 0x%llx ", ioStream,
@@ -4261,10 +4202,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pShaderModule, sizeof(VkShaderModule));
                 *pShaderModule = readStreamHandle<VkShaderModule>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkShaderModuleCreateInfo(
-                        m_state, (VkShaderModuleCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateShaderModule 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -4376,10 +4313,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pPipelineCache, sizeof(VkPipelineCache));
                 *pPipelineCache = readStreamHandle<VkPipelineCache>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkPipelineCacheCreateInfo(
-                        m_state, (VkPipelineCacheCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreatePipelineCache 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -4616,12 +4549,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pPipelines, createInfoCount * sizeof(VkPipeline));
                 readStreamHandles(readStreamPtrPtr, pPipelines, createInfoCount);
-                if (pCreateInfos) {
-                    for (uint32_t i = 0; i < (uint32_t)createInfoCount; ++i) {
-                        transform_tohost_VkComputePipelineCreateInfo(
-                            m_state, (VkComputePipelineCreateInfo*)(pCreateInfos + i));
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateComputePipelines 0x%llx 0x%llx 0x%llx 0x%llx "
@@ -4630,6 +4557,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         (unsigned long long)createInfoCount, (unsigned long long)pCreateInfos,
                         (unsigned long long)pAllocator, (unsigned long long)pPipelines);
                 }
+                if (m_queueSubmitWithCommandsEnabled && !m_snapshotsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 VkResult vkCreateComputePipelines_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
                     vkCreateComputePipelines_VkResult_return = m_state->on_vkCreateComputePipelines(
@@ -4661,7 +4590,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         createInfoCount, pCreateInfos, pAllocator, pPipelines);
                 }
                 vkReadStream->clearPool();
-                if (m_queueSubmitWithCommandsEnabled)
+                if (m_queueSubmitWithCommandsEnabled && m_snapshotsEnabled)
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 break;
             }
@@ -4734,10 +4663,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pPipelineLayout, sizeof(VkPipelineLayout));
                 *pPipelineLayout = readStreamHandle<VkPipelineLayout>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkPipelineLayoutCreateInfo(
-                        m_state, (VkPipelineLayoutCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreatePipelineLayout 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -4854,10 +4779,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pSampler, sizeof(VkSampler));
                 *pSampler = readStreamHandle<VkSampler>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkSamplerCreateInfo(m_state,
-                                                         (VkSamplerCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCreateSampler 0x%llx 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -4966,10 +4887,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pSetLayout, sizeof(VkDescriptorSetLayout));
                 *pSetLayout = readStreamHandle<VkDescriptorSetLayout>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkDescriptorSetLayoutCreateInfo(
-                        m_state, (VkDescriptorSetLayoutCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateDescriptorSetLayout 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -5085,10 +5002,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pDescriptorPool, sizeof(VkDescriptorPool));
                 *pDescriptorPool = readStreamHandle<VkDescriptorPool>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkDescriptorPoolCreateInfo(
-                        m_state, (VkDescriptorPoolCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateDescriptorPool 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -5229,10 +5142,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                     pAllocateInfo->descriptorSetCount * sizeof(VkDescriptorSet));
                 readStreamHandles(readStreamPtrPtr, pDescriptorSets,
                                   pAllocateInfo->descriptorSetCount);
-                if (pAllocateInfo) {
-                    transform_tohost_VkDescriptorSetAllocateInfo(
-                        m_state, (VkDescriptorSetAllocateInfo*)(pAllocateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkAllocateDescriptorSets 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -5361,18 +5270,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     reservedunmarshal_VkCopyDescriptorSet(
                         vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                         (VkCopyDescriptorSet*)(pDescriptorCopies + i), readStreamPtrPtr);
-                }
-                if (pDescriptorWrites) {
-                    for (uint32_t i = 0; i < (uint32_t)descriptorWriteCount; ++i) {
-                        transform_tohost_VkWriteDescriptorSet(
-                            m_state, (VkWriteDescriptorSet*)(pDescriptorWrites + i));
-                    }
-                }
-                if (pDescriptorCopies) {
-                    for (uint32_t i = 0; i < (uint32_t)descriptorCopyCount; ++i) {
-                        transform_tohost_VkCopyDescriptorSet(
-                            m_state, (VkCopyDescriptorSet*)(pDescriptorCopies + i));
-                    }
                 }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
@@ -5730,24 +5627,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                         (VkImageMemoryBarrier*)(pImageMemoryBarriers + i), readStreamPtrPtr);
                 }
-                if (pMemoryBarriers) {
-                    for (uint32_t i = 0; i < (uint32_t)memoryBarrierCount; ++i) {
-                        transform_tohost_VkMemoryBarrier(m_state,
-                                                         (VkMemoryBarrier*)(pMemoryBarriers + i));
-                    }
-                }
-                if (pBufferMemoryBarriers) {
-                    for (uint32_t i = 0; i < (uint32_t)bufferMemoryBarrierCount; ++i) {
-                        transform_tohost_VkBufferMemoryBarrier(
-                            m_state, (VkBufferMemoryBarrier*)(pBufferMemoryBarriers + i));
-                    }
-                }
-                if (pImageMemoryBarriers) {
-                    for (uint32_t i = 0; i < (uint32_t)imageMemoryBarrierCount; ++i) {
-                        transform_tohost_VkImageMemoryBarrier(
-                            m_state, (VkImageMemoryBarrier*)(pImageMemoryBarriers + i));
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCmdWaitEvents 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx "
@@ -5864,12 +5743,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pPipelines, createInfoCount * sizeof(VkPipeline));
                 readStreamHandles(readStreamPtrPtr, pPipelines, createInfoCount);
-                if (pCreateInfos) {
-                    for (uint32_t i = 0; i < (uint32_t)createInfoCount; ++i) {
-                        transform_tohost_VkGraphicsPipelineCreateInfo(
-                            m_state, (VkGraphicsPipelineCreateInfo*)(pCreateInfos + i));
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateGraphicsPipelines 0x%llx 0x%llx 0x%llx 0x%llx "
@@ -5878,6 +5751,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         (unsigned long long)createInfoCount, (unsigned long long)pCreateInfos,
                         (unsigned long long)pAllocator, (unsigned long long)pPipelines);
                 }
+                if (m_queueSubmitWithCommandsEnabled && !m_snapshotsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 VkResult vkCreateGraphicsPipelines_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
                     vkCreateGraphicsPipelines_VkResult_return =
@@ -5910,7 +5785,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         createInfoCount, pCreateInfos, pAllocator, pPipelines);
                 }
                 vkReadStream->clearPool();
-                if (m_queueSubmitWithCommandsEnabled)
+                if (m_queueSubmitWithCommandsEnabled && m_snapshotsEnabled)
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 break;
             }
@@ -5940,10 +5815,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pFramebuffer, sizeof(VkFramebuffer));
                 *pFramebuffer = readStreamHandle<VkFramebuffer>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkFramebufferCreateInfo(
-                        m_state, (VkFramebufferCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateFramebuffer 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -6051,10 +5922,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pRenderPass, sizeof(VkRenderPass));
                 *pRenderPass = readStreamHandle<VkRenderPass>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkRenderPassCreateInfo(m_state,
-                                                            (VkRenderPassCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateRenderPass 0x%llx 0x%llx 0x%llx 0x%llx ", ioStream,
@@ -6967,10 +6834,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                         (VkRenderPassBeginInfo*)(pRenderPassBegin),
                                                         readStreamPtrPtr);
                 readStreamBytes(readStreamPtrPtr, &contents, sizeof(VkSubpassContents));
-                if (pRenderPassBegin) {
-                    transform_tohost_VkRenderPassBeginInfo(
-                        m_state, (VkRenderPassBeginInfo*)(pRenderPassBegin));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdBeginRenderPass 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -7289,16 +7152,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             pPhysicalDeviceGroupProperties + i, readStreamPtrPtr);
                     }
                 }
-                if (pPhysicalDeviceGroupCount) {
-                    if (pPhysicalDeviceGroupProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pPhysicalDeviceGroupCount); ++i) {
-                            transform_tohost_VkPhysicalDeviceGroupProperties(
-                                m_state,
-                                (VkPhysicalDeviceGroupProperties*)(pPhysicalDeviceGroupProperties +
-                                                                   i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkEnumeratePhysicalDeviceGroups 0x%llx 0x%llx 0x%llx ",
@@ -7321,16 +7174,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pPhysicalDeviceGroupCount) {
                     vkStream->write((uint32_t*)pPhysicalDeviceGroupCount, sizeof(uint32_t));
-                }
-                if (pPhysicalDeviceGroupCount) {
-                    if (pPhysicalDeviceGroupProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pPhysicalDeviceGroupCount); ++i) {
-                            transform_fromhost_VkPhysicalDeviceGroupProperties(
-                                m_state,
-                                (VkPhysicalDeviceGroupProperties*)(pPhysicalDeviceGroupProperties +
-                                                                   i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pPhysicalDeviceGroupProperties;
                 vkStream->putBe64(cgen_var_1);
@@ -7375,10 +7218,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pMemoryRequirements, sizeof(VkMemoryRequirements2));
                 reservedunmarshal_VkMemoryRequirements2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                         pMemoryRequirements, readStreamPtrPtr);
-                if (pInfo) {
-                    transform_tohost_VkImageMemoryRequirementsInfo2(
-                        m_state, (VkImageMemoryRequirementsInfo2*)(pInfo));
-                }
                 if (pMemoryRequirements) {
                     transform_tohost_VkMemoryRequirements2(
                         m_state, (VkMemoryRequirements2*)(pMemoryRequirements));
@@ -7429,10 +7268,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pMemoryRequirements, sizeof(VkMemoryRequirements2));
                 reservedunmarshal_VkMemoryRequirements2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                         pMemoryRequirements, readStreamPtrPtr);
-                if (pInfo) {
-                    transform_tohost_VkBufferMemoryRequirementsInfo2(
-                        m_state, (VkBufferMemoryRequirementsInfo2*)(pInfo));
-                }
                 if (pMemoryRequirements) {
                     transform_tohost_VkMemoryRequirements2(
                         m_state, (VkMemoryRequirements2*)(pMemoryRequirements));
@@ -7506,19 +7341,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             readStreamPtrPtr);
                     }
                 }
-                if (pInfo) {
-                    transform_tohost_VkImageSparseMemoryRequirementsInfo2(
-                        m_state, (VkImageSparseMemoryRequirementsInfo2*)(pInfo));
-                }
-                if (pSparseMemoryRequirementCount) {
-                    if (pSparseMemoryRequirements) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pSparseMemoryRequirementCount); ++i) {
-                            transform_tohost_VkSparseImageMemoryRequirements2(
-                                m_state,
-                                (VkSparseImageMemoryRequirements2*)(pSparseMemoryRequirements + i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetImageSparseMemoryRequirements2 0x%llx 0x%llx 0x%llx "
@@ -7537,15 +7359,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pSparseMemoryRequirementCount) {
                     vkStream->write((uint32_t*)pSparseMemoryRequirementCount, sizeof(uint32_t));
-                }
-                if (pSparseMemoryRequirementCount) {
-                    if (pSparseMemoryRequirements) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pSparseMemoryRequirementCount); ++i) {
-                            transform_fromhost_VkSparseImageMemoryRequirements2(
-                                m_state,
-                                (VkSparseImageMemoryRequirements2*)(pSparseMemoryRequirements + i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pSparseMemoryRequirements;
                 vkStream->putBe64(cgen_var_1);
@@ -7582,10 +7395,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pFeatures, sizeof(VkPhysicalDeviceFeatures2));
                 reservedunmarshal_VkPhysicalDeviceFeatures2(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pFeatures, readStreamPtrPtr);
-                if (pFeatures) {
-                    transform_tohost_VkPhysicalDeviceFeatures2(
-                        m_state, (VkPhysicalDeviceFeatures2*)(pFeatures));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkGetPhysicalDeviceFeatures2 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)physicalDevice,
@@ -7596,10 +7405,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                              physicalDevice, pFeatures);
                 }
                 vkStream->unsetHandleMapping();
-                if (pFeatures) {
-                    transform_fromhost_VkPhysicalDeviceFeatures2(
-                        m_state, (VkPhysicalDeviceFeatures2*)(pFeatures));
-                }
                 marshal_VkPhysicalDeviceFeatures2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                   (VkPhysicalDeviceFeatures2*)(pFeatures));
                 vkStream->commitWrite();
@@ -7626,10 +7431,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pProperties, sizeof(VkPhysicalDeviceProperties2));
                 reservedunmarshal_VkPhysicalDeviceProperties2(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pProperties, readStreamPtrPtr);
-                if (pProperties) {
-                    transform_tohost_VkPhysicalDeviceProperties2(
-                        m_state, (VkPhysicalDeviceProperties2*)(pProperties));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkGetPhysicalDeviceProperties2 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)physicalDevice,
@@ -7640,10 +7441,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                                physicalDevice, pProperties);
                 }
                 vkStream->unsetHandleMapping();
-                if (pProperties) {
-                    transform_fromhost_VkPhysicalDeviceProperties2(
-                        m_state, (VkPhysicalDeviceProperties2*)(pProperties));
-                }
                 marshal_VkPhysicalDeviceProperties2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                     (VkPhysicalDeviceProperties2*)(pProperties));
                 vkStream->commitWrite();
@@ -7672,10 +7469,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pFormatProperties, sizeof(VkFormatProperties2));
                 reservedunmarshal_VkFormatProperties2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                       pFormatProperties, readStreamPtrPtr);
-                if (pFormatProperties) {
-                    transform_tohost_VkFormatProperties2(m_state,
-                                                         (VkFormatProperties2*)(pFormatProperties));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceFormatProperties2 0x%llx 0x%llx "
@@ -7688,10 +7481,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         &m_pool, snapshotApiCallHandle, physicalDevice, format, pFormatProperties);
                 }
                 vkStream->unsetHandleMapping();
-                if (pFormatProperties) {
-                    transform_fromhost_VkFormatProperties2(
-                        m_state, (VkFormatProperties2*)(pFormatProperties));
-                }
                 marshal_VkFormatProperties2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                             (VkFormatProperties2*)(pFormatProperties));
                 vkStream->commitWrite();
@@ -7806,14 +7595,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             readStreamPtrPtr);
                     }
                 }
-                if (pQueueFamilyPropertyCount) {
-                    if (pQueueFamilyProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pQueueFamilyPropertyCount); ++i) {
-                            transform_tohost_VkQueueFamilyProperties2(
-                                m_state, (VkQueueFamilyProperties2*)(pQueueFamilyProperties + i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceQueueFamilyProperties2 0x%llx 0x%llx "
@@ -7832,14 +7613,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pQueueFamilyPropertyCount) {
                     vkStream->write((uint32_t*)pQueueFamilyPropertyCount, sizeof(uint32_t));
-                }
-                if (pQueueFamilyPropertyCount) {
-                    if (pQueueFamilyProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pQueueFamilyPropertyCount); ++i) {
-                            transform_fromhost_VkQueueFamilyProperties2(
-                                m_state, (VkQueueFamilyProperties2*)(pQueueFamilyProperties + i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pQueueFamilyProperties;
                 vkStream->putBe64(cgen_var_1);
@@ -7877,10 +7650,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                     sizeof(VkPhysicalDeviceMemoryProperties2));
                 reservedunmarshal_VkPhysicalDeviceMemoryProperties2(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pMemoryProperties, readStreamPtrPtr);
-                if (pMemoryProperties) {
-                    transform_tohost_VkPhysicalDeviceMemoryProperties2(
-                        m_state, (VkPhysicalDeviceMemoryProperties2*)(pMemoryProperties));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceMemoryProperties2 0x%llx 0x%llx ",
@@ -7892,10 +7661,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         &m_pool, snapshotApiCallHandle, physicalDevice, pMemoryProperties);
                 }
                 vkStream->unsetHandleMapping();
-                if (pMemoryProperties) {
-                    transform_fromhost_VkPhysicalDeviceMemoryProperties2(
-                        m_state, (VkPhysicalDeviceMemoryProperties2*)(pMemoryProperties));
-                }
                 marshal_VkPhysicalDeviceMemoryProperties2(
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPhysicalDeviceMemoryProperties2*)(pMemoryProperties));
@@ -7945,18 +7710,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             readStreamPtrPtr);
                     }
                 }
-                if (pFormatInfo) {
-                    transform_tohost_VkPhysicalDeviceSparseImageFormatInfo2(
-                        m_state, (VkPhysicalDeviceSparseImageFormatInfo2*)(pFormatInfo));
-                }
-                if (pPropertyCount) {
-                    if (pProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pPropertyCount); ++i) {
-                            transform_tohost_VkSparseImageFormatProperties2(
-                                m_state, (VkSparseImageFormatProperties2*)(pProperties + i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceSparseImageFormatProperties2 0x%llx "
@@ -7975,14 +7728,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pPropertyCount) {
                     vkStream->write((uint32_t*)pPropertyCount, sizeof(uint32_t));
-                }
-                if (pPropertyCount) {
-                    if (pProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pPropertyCount); ++i) {
-                            transform_fromhost_VkSparseImageFormatProperties2(
-                                m_state, (VkSparseImageFormatProperties2*)(pProperties + i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pProperties;
                 vkStream->putBe64(cgen_var_1);
@@ -8055,9 +7800,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pQueue, sizeof(VkQueue));
                 *pQueue = readStreamHandle<VkQueue>(readStreamPtrPtr);
-                if (pQueueInfo) {
-                    transform_tohost_VkDeviceQueueInfo2(m_state, (VkDeviceQueueInfo2*)(pQueueInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkGetDeviceQueue2 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -8176,14 +7918,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkExternalFenceProperties(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pExternalFenceProperties,
                     readStreamPtrPtr);
-                if (pExternalFenceInfo) {
-                    transform_tohost_VkPhysicalDeviceExternalFenceInfo(
-                        m_state, (VkPhysicalDeviceExternalFenceInfo*)(pExternalFenceInfo));
-                }
-                if (pExternalFenceProperties) {
-                    transform_tohost_VkExternalFenceProperties(
-                        m_state, (VkExternalFenceProperties*)(pExternalFenceProperties));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceExternalFenceProperties 0x%llx 0x%llx "
@@ -8197,10 +7931,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         unboxed_physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
                 }
                 vkStream->unsetHandleMapping();
-                if (pExternalFenceProperties) {
-                    transform_fromhost_VkExternalFenceProperties(
-                        m_state, (VkExternalFenceProperties*)(pExternalFenceProperties));
-                }
                 marshal_VkExternalFenceProperties(
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkExternalFenceProperties*)(pExternalFenceProperties));
@@ -8237,14 +7967,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkExternalSemaphoreProperties(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pExternalSemaphoreProperties,
                     readStreamPtrPtr);
-                if (pExternalSemaphoreInfo) {
-                    transform_tohost_VkPhysicalDeviceExternalSemaphoreInfo(
-                        m_state, (VkPhysicalDeviceExternalSemaphoreInfo*)(pExternalSemaphoreInfo));
-                }
-                if (pExternalSemaphoreProperties) {
-                    transform_tohost_VkExternalSemaphoreProperties(
-                        m_state, (VkExternalSemaphoreProperties*)(pExternalSemaphoreProperties));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceExternalSemaphoreProperties 0x%llx "
@@ -8259,10 +7981,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         pExternalSemaphoreProperties);
                 }
                 vkStream->unsetHandleMapping();
-                if (pExternalSemaphoreProperties) {
-                    transform_fromhost_VkExternalSemaphoreProperties(
-                        m_state, (VkExternalSemaphoreProperties*)(pExternalSemaphoreProperties));
-                }
                 marshal_VkExternalSemaphoreProperties(
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkExternalSemaphoreProperties*)(pExternalSemaphoreProperties));
@@ -8354,10 +8072,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                     sizeof(VkDescriptorUpdateTemplate));
                 *pDescriptorUpdateTemplate =
                     readStreamHandle<VkDescriptorUpdateTemplate>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkDescriptorUpdateTemplateCreateInfo(
-                        m_state, (VkDescriptorUpdateTemplateCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateDescriptorUpdateTemplate 0x%llx 0x%llx 0x%llx "
@@ -8517,14 +8231,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pSupport, sizeof(VkDescriptorSetLayoutSupport));
                 reservedunmarshal_VkDescriptorSetLayoutSupport(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pSupport, readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkDescriptorSetLayoutCreateInfo(
-                        m_state, (VkDescriptorSetLayoutCreateInfo*)(pCreateInfo));
-                }
-                if (pSupport) {
-                    transform_tohost_VkDescriptorSetLayoutSupport(
-                        m_state, (VkDescriptorSetLayoutSupport*)(pSupport));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetDescriptorSetLayoutSupport 0x%llx 0x%llx 0x%llx ",
@@ -8535,10 +8241,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkGetDescriptorSetLayoutSupport(unboxed_device, pCreateInfo, pSupport);
                 }
                 vkStream->unsetHandleMapping();
-                if (pSupport) {
-                    transform_fromhost_VkDescriptorSetLayoutSupport(
-                        m_state, (VkDescriptorSetLayoutSupport*)(pSupport));
-                }
                 marshal_VkDescriptorSetLayoutSupport(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                      (VkDescriptorSetLayoutSupport*)(pSupport));
                 vkStream->commitWrite();
@@ -8579,10 +8281,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pYcbcrConversion, sizeof(VkSamplerYcbcrConversion));
                 *pYcbcrConversion = readStreamHandle<VkSamplerYcbcrConversion>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkSamplerYcbcrConversionCreateInfo(
-                        m_state, (VkSamplerYcbcrConversionCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateSamplerYcbcrConversion 0x%llx 0x%llx 0x%llx "
@@ -8770,10 +8468,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                       (VkSemaphoreWaitInfo*)(pWaitInfo),
                                                       readStreamPtrPtr);
                 readStreamBytes(readStreamPtrPtr, &timeout, sizeof(uint64_t));
-                if (pWaitInfo) {
-                    transform_tohost_VkSemaphoreWaitInfo(m_state,
-                                                         (VkSemaphoreWaitInfo*)(pWaitInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkWaitSemaphores 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -8811,10 +8505,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkSemaphoreSignalInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                         (VkSemaphoreSignalInfo*)(pSignalInfo),
                                                         readStreamPtrPtr);
-                if (pSignalInfo) {
-                    transform_tohost_VkSemaphoreSignalInfo(m_state,
-                                                           (VkSemaphoreSignalInfo*)(pSignalInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkSignalSemaphore 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)device, (unsigned long long)pSignalInfo);
@@ -8853,10 +8543,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkBufferDeviceAddressInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, (VkBufferDeviceAddressInfo*)(pInfo),
                     readStreamPtrPtr);
-                if (pInfo) {
-                    transform_tohost_VkBufferDeviceAddressInfo(m_state,
-                                                               (VkBufferDeviceAddressInfo*)(pInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkGetBufferDeviceAddress 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device, (unsigned long long)pInfo);
@@ -8895,10 +8581,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkBufferDeviceAddressInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, (VkBufferDeviceAddressInfo*)(pInfo),
                     readStreamPtrPtr);
-                if (pInfo) {
-                    transform_tohost_VkBufferDeviceAddressInfo(m_state,
-                                                               (VkBufferDeviceAddressInfo*)(pInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkGetBufferOpaqueCaptureAddress 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device, (unsigned long long)pInfo);
@@ -9089,10 +8771,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pRenderPass, sizeof(VkRenderPass));
                 *pRenderPass = readStreamHandle<VkRenderPass>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkRenderPassCreateInfo2(
-                        m_state, (VkRenderPassCreateInfo2*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateRenderPass2 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -9147,14 +8825,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkSubpassBeginInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                      (VkSubpassBeginInfo*)(pSubpassBeginInfo),
                                                      readStreamPtrPtr);
-                if (pRenderPassBegin) {
-                    transform_tohost_VkRenderPassBeginInfo(
-                        m_state, (VkRenderPassBeginInfo*)(pRenderPassBegin));
-                }
-                if (pSubpassBeginInfo) {
-                    transform_tohost_VkSubpassBeginInfo(m_state,
-                                                        (VkSubpassBeginInfo*)(pSubpassBeginInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdBeginRenderPass2 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -9196,14 +8866,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkSubpassEndInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkSubpassEndInfo*)(pSubpassEndInfo),
                                                    readStreamPtrPtr);
-                if (pSubpassBeginInfo) {
-                    transform_tohost_VkSubpassBeginInfo(m_state,
-                                                        (VkSubpassBeginInfo*)(pSubpassBeginInfo));
-                }
-                if (pSubpassEndInfo) {
-                    transform_tohost_VkSubpassEndInfo(m_state,
-                                                      (VkSubpassEndInfo*)(pSubpassEndInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdNextSubpass2 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -9240,10 +8902,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkSubpassEndInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkSubpassEndInfo*)(pSubpassEndInfo),
                                                    readStreamPtrPtr);
-                if (pSubpassEndInfo) {
-                    transform_tohost_VkSubpassEndInfo(m_state,
-                                                      (VkSubpassEndInfo*)(pSubpassEndInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdEndRenderPass2 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -9297,14 +8955,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             readStreamPtrPtr);
                     }
                 }
-                if (pToolCount) {
-                    if (pToolProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pToolCount); ++i) {
-                            transform_tohost_VkPhysicalDeviceToolProperties(
-                                m_state, (VkPhysicalDeviceToolProperties*)(pToolProperties + i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceToolProperties 0x%llx 0x%llx 0x%llx ",
@@ -9325,14 +8975,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pToolCount) {
                     vkStream->write((uint32_t*)pToolCount, sizeof(uint32_t));
-                }
-                if (pToolCount) {
-                    if (pToolProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pToolCount); ++i) {
-                            transform_fromhost_VkPhysicalDeviceToolProperties(
-                                m_state, (VkPhysicalDeviceToolProperties*)(pToolProperties + i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pToolProperties;
                 vkStream->putBe64(cgen_var_1);
@@ -9386,10 +9028,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pPrivateDataSlot, sizeof(VkPrivateDataSlot));
                 *pPrivateDataSlot = readStreamHandle<VkPrivateDataSlot>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkPrivateDataSlotCreateInfo(
-                        m_state, (VkPrivateDataSlotCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreatePrivateDataSlot 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -9573,10 +9211,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDependencyInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkDependencyInfo*)(pDependencyInfo),
                                                    readStreamPtrPtr);
-                if (pDependencyInfo) {
-                    transform_tohost_VkDependencyInfo(m_state,
-                                                      (VkDependencyInfo*)(pDependencyInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdPipelineBarrier2 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -9652,11 +9286,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 fence = unbox_VkFence(
                     Boxed<VkFence>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
-                if (pSubmits) {
-                    for (uint32_t i = 0; i < (uint32_t)submitCount; ++i) {
-                        transform_tohost_VkSubmitInfo2(m_state, (VkSubmitInfo2*)(pSubmits + i));
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkQueueSubmit2 0x%llx 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)queue,
@@ -9698,10 +9327,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkCopyBufferInfo2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                     (VkCopyBufferInfo2*)(pCopyBufferInfo),
                                                     readStreamPtrPtr);
-                if (pCopyBufferInfo) {
-                    transform_tohost_VkCopyBufferInfo2(m_state,
-                                                       (VkCopyBufferInfo2*)(pCopyBufferInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdCopyBuffer2 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -9733,9 +9358,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkCopyImageInfo2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkCopyImageInfo2*)(pCopyImageInfo),
                                                    readStreamPtrPtr);
-                if (pCopyImageInfo) {
-                    transform_tohost_VkCopyImageInfo2(m_state, (VkCopyImageInfo2*)(pCopyImageInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdCopyImage2 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -9768,10 +9390,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkCopyBufferToImageInfo2(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkCopyBufferToImageInfo2*)(pCopyBufferToImageInfo), readStreamPtrPtr);
-                if (pCopyBufferToImageInfo) {
-                    transform_tohost_VkCopyBufferToImageInfo2(
-                        m_state, (VkCopyBufferToImageInfo2*)(pCopyBufferToImageInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdCopyBufferToImage2 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -9806,10 +9424,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkCopyImageToBufferInfo2(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkCopyImageToBufferInfo2*)(pCopyImageToBufferInfo), readStreamPtrPtr);
-                if (pCopyImageToBufferInfo) {
-                    transform_tohost_VkCopyImageToBufferInfo2(
-                        m_state, (VkCopyImageToBufferInfo2*)(pCopyImageToBufferInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdCopyImageToBuffer2 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -9982,15 +9596,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     transform_tohost_VkDeviceImageMemoryRequirements(
                         m_state, (VkDeviceImageMemoryRequirements*)(pInfo));
                 }
-                if (pSparseMemoryRequirementCount) {
-                    if (pSparseMemoryRequirements) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pSparseMemoryRequirementCount); ++i) {
-                            transform_tohost_VkSparseImageMemoryRequirements2(
-                                m_state,
-                                (VkSparseImageMemoryRequirements2*)(pSparseMemoryRequirements + i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetDeviceImageSparseMemoryRequirements 0x%llx 0x%llx "
@@ -10009,15 +9614,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pSparseMemoryRequirementCount) {
                     vkStream->write((uint32_t*)pSparseMemoryRequirementCount, sizeof(uint32_t));
-                }
-                if (pSparseMemoryRequirementCount) {
-                    if (pSparseMemoryRequirements) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pSparseMemoryRequirementCount); ++i) {
-                            transform_fromhost_VkSparseImageMemoryRequirements2(
-                                m_state,
-                                (VkSparseImageMemoryRequirements2*)(pSparseMemoryRequirements + i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pSparseMemoryRequirements;
                 vkStream->putBe64(cgen_var_1);
@@ -10060,10 +9656,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDependencyInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkDependencyInfo*)(pDependencyInfo),
                                                    readStreamPtrPtr);
-                if (pDependencyInfo) {
-                    transform_tohost_VkDependencyInfo(m_state,
-                                                      (VkDependencyInfo*)(pDependencyInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdSetEvent2 0x%llx 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer, (unsigned long long)event,
@@ -10139,12 +9731,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                        (VkDependencyInfo*)(pDependencyInfos + i),
                                                        readStreamPtrPtr);
                 }
-                if (pDependencyInfos) {
-                    for (uint32_t i = 0; i < (uint32_t)eventCount; ++i) {
-                        transform_tohost_VkDependencyInfo(
-                            m_state, (VkDependencyInfo*)(pDependencyInfos + i));
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdWaitEvents2 0x%llx 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -10183,9 +9769,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkBlitImageInfo2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkBlitImageInfo2*)(pBlitImageInfo),
                                                    readStreamPtrPtr);
-                if (pBlitImageInfo) {
-                    transform_tohost_VkBlitImageInfo2(m_state, (VkBlitImageInfo2*)(pBlitImageInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdBlitImage2 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -10219,10 +9802,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkResolveImageInfo2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                       (VkResolveImageInfo2*)(pResolveImageInfo),
                                                       readStreamPtrPtr);
-                if (pResolveImageInfo) {
-                    transform_tohost_VkResolveImageInfo2(m_state,
-                                                         (VkResolveImageInfo2*)(pResolveImageInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdResolveImage2 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -10254,9 +9833,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkRenderingInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                   (VkRenderingInfo*)(pRenderingInfo),
                                                   readStreamPtrPtr);
-                if (pRenderingInfo) {
-                    transform_tohost_VkRenderingInfo(m_state, (VkRenderingInfo*)(pRenderingInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdBeginRendering 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -10855,9 +10431,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkReadStream->alloc((void**)&ppData, sizeof(void*));
                     readStreamBytes(readStreamPtrPtr, ppData, sizeof(void*));
                 }
-                if (pMemoryMapInfo) {
-                    transform_tohost_VkMemoryMapInfo(m_state, (VkMemoryMapInfo*)(pMemoryMapInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkMapMemory2 0x%llx 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)device, (unsigned long long)pMemoryMapInfo,
@@ -10899,10 +10472,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkMemoryUnmapInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                     (VkMemoryUnmapInfo*)(pMemoryUnmapInfo),
                                                     readStreamPtrPtr);
-                if (pMemoryUnmapInfo) {
-                    transform_tohost_VkMemoryUnmapInfo(m_state,
-                                                       (VkMemoryUnmapInfo*)(pMemoryUnmapInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkUnmapMemory2 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)device,
@@ -10952,10 +10521,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     transform_tohost_VkDeviceImageSubresourceInfo(
                         m_state, (VkDeviceImageSubresourceInfo*)(pInfo));
                 }
-                if (pLayout) {
-                    transform_tohost_VkSubresourceLayout2(m_state,
-                                                          (VkSubresourceLayout2*)(pLayout));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetDeviceImageSubresourceLayout 0x%llx 0x%llx 0x%llx ",
@@ -10966,10 +10531,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkGetDeviceImageSubresourceLayout(unboxed_device, pInfo, pLayout);
                 }
                 vkStream->unsetHandleMapping();
-                if (pLayout) {
-                    transform_fromhost_VkSubresourceLayout2(m_state,
-                                                            (VkSubresourceLayout2*)(pLayout));
-                }
                 marshal_VkSubresourceLayout2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                              (VkSubresourceLayout2*)(pLayout));
                 vkStream->commitWrite();
@@ -11003,14 +10564,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pLayout, sizeof(VkSubresourceLayout2));
                 reservedunmarshal_VkSubresourceLayout2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                        pLayout, readStreamPtrPtr);
-                if (pSubresource) {
-                    transform_tohost_VkImageSubresource2(m_state,
-                                                         (VkImageSubresource2*)(pSubresource));
-                }
-                if (pLayout) {
-                    transform_tohost_VkSubresourceLayout2(m_state,
-                                                          (VkSubresourceLayout2*)(pLayout));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetImageSubresourceLayout2 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -11022,10 +10575,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                              image, pSubresource, pLayout);
                 }
                 vkStream->unsetHandleMapping();
-                if (pLayout) {
-                    transform_fromhost_VkSubresourceLayout2(m_state,
-                                                            (VkSubresourceLayout2*)(pLayout));
-                }
                 marshal_VkSubresourceLayout2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                              (VkSubresourceLayout2*)(pLayout));
                 vkStream->commitWrite();
@@ -11145,10 +10694,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkCopyImageToImageInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkCopyImageToImageInfo*)(pCopyImageToImageInfo), readStreamPtrPtr);
-                if (pCopyImageToImageInfo) {
-                    transform_tohost_VkCopyImageToImageInfo(
-                        m_state, (VkCopyImageToImageInfo*)(pCopyImageToImageInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCopyImageToImage 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)device,
@@ -11191,12 +10736,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     reservedunmarshal_VkHostImageLayoutTransitionInfo(
                         vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                         (VkHostImageLayoutTransitionInfo*)(pTransitions + i), readStreamPtrPtr);
-                }
-                if (pTransitions) {
-                    for (uint32_t i = 0; i < (uint32_t)transitionCount; ++i) {
-                        transform_tohost_VkHostImageLayoutTransitionInfo(
-                            m_state, (VkHostImageLayoutTransitionInfo*)(pTransitions + i));
-                    }
                 }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkTransitionImageLayout 0x%llx 0x%llx 0x%llx ",
@@ -11253,12 +10792,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     reservedunmarshal_VkWriteDescriptorSet(
                         vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                         (VkWriteDescriptorSet*)(pDescriptorWrites + i), readStreamPtrPtr);
-                }
-                if (pDescriptorWrites) {
-                    for (uint32_t i = 0; i < (uint32_t)descriptorWriteCount; ++i) {
-                        transform_tohost_VkWriteDescriptorSet(
-                            m_state, (VkWriteDescriptorSet*)(pDescriptorWrites + i));
-                    }
                 }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
@@ -11348,10 +10881,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkBindDescriptorSetsInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkBindDescriptorSetsInfo*)(pBindDescriptorSetsInfo), readStreamPtrPtr);
-                if (pBindDescriptorSetsInfo) {
-                    transform_tohost_VkBindDescriptorSetsInfo(
-                        m_state, (VkBindDescriptorSetsInfo*)(pBindDescriptorSetsInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdBindDescriptorSets2 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -11386,10 +10915,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkPushConstantsInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                       (VkPushConstantsInfo*)(pPushConstantsInfo),
                                                       readStreamPtrPtr);
-                if (pPushConstantsInfo) {
-                    transform_tohost_VkPushConstantsInfo(
-                        m_state, (VkPushConstantsInfo*)(pPushConstantsInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdPushConstants2 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -11425,10 +10950,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkPushDescriptorSetInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPushDescriptorSetInfo*)(pPushDescriptorSetInfo), readStreamPtrPtr);
-                if (pPushDescriptorSetInfo) {
-                    transform_tohost_VkPushDescriptorSetInfo(
-                        m_state, (VkPushDescriptorSetInfo*)(pPushDescriptorSetInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdPushDescriptorSet2 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -11465,11 +10986,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPushDescriptorSetWithTemplateInfo*)(pPushDescriptorSetWithTemplateInfo),
                     readStreamPtrPtr);
-                if (pPushDescriptorSetWithTemplateInfo) {
-                    transform_tohost_VkPushDescriptorSetWithTemplateInfo(
-                        m_state,
-                        (VkPushDescriptorSetWithTemplateInfo*)(pPushDescriptorSetWithTemplateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCmdPushDescriptorSetWithTemplate2 0x%llx 0x%llx ",
@@ -11589,10 +11105,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pGranularity, sizeof(VkExtent2D));
                 reservedunmarshal_VkExtent2D(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pGranularity,
                                              readStreamPtrPtr);
-                if (pRenderingAreaInfo) {
-                    transform_tohost_VkRenderingAreaInfo(
-                        m_state, (VkRenderingAreaInfo*)(pRenderingAreaInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetRenderingAreaGranularity 0x%llx 0x%llx 0x%llx ",
@@ -11633,10 +11145,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkRenderingAttachmentLocationInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkRenderingAttachmentLocationInfo*)(pLocationInfo), readStreamPtrPtr);
-                if (pLocationInfo) {
-                    transform_tohost_VkRenderingAttachmentLocationInfo(
-                        m_state, (VkRenderingAttachmentLocationInfo*)(pLocationInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCmdSetRenderingAttachmentLocations 0x%llx 0x%llx ",
@@ -11674,10 +11182,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkRenderingInputAttachmentIndexInfo*)(pInputAttachmentIndexInfo),
                     readStreamPtrPtr);
-                if (pInputAttachmentIndexInfo) {
-                    transform_tohost_VkRenderingInputAttachmentIndexInfo(
-                        m_state, (VkRenderingInputAttachmentIndexInfo*)(pInputAttachmentIndexInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCmdSetRenderingInputAttachmentIndices 0x%llx 0x%llx ",
@@ -11729,10 +11233,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pSwapchain, sizeof(VkSwapchainKHR));
                 *pSwapchain = readStreamHandle<VkSwapchainKHR>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkSwapchainCreateInfoKHR(
-                        m_state, (VkSwapchainCreateInfoKHR*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateSwapchainKHR 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -11955,9 +11455,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkPresentInfoKHR(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkPresentInfoKHR*)(pPresentInfo),
                                                    readStreamPtrPtr);
-                if (pPresentInfo) {
-                    transform_tohost_VkPresentInfoKHR(m_state, (VkPresentInfoKHR*)(pPresentInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkQueuePresentKHR 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)queue, (unsigned long long)pPresentInfo);
@@ -11999,11 +11496,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDeviceGroupPresentCapabilitiesKHR(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pDeviceGroupPresentCapabilities,
                     readStreamPtrPtr);
-                if (pDeviceGroupPresentCapabilities) {
-                    transform_tohost_VkDeviceGroupPresentCapabilitiesKHR(
-                        m_state,
-                        (VkDeviceGroupPresentCapabilitiesKHR*)(pDeviceGroupPresentCapabilities));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetDeviceGroupPresentCapabilitiesKHR 0x%llx 0x%llx ",
@@ -12021,11 +11513,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
                 vkStream->unsetHandleMapping();
-                if (pDeviceGroupPresentCapabilities) {
-                    transform_fromhost_VkDeviceGroupPresentCapabilitiesKHR(
-                        m_state,
-                        (VkDeviceGroupPresentCapabilitiesKHR*)(pDeviceGroupPresentCapabilities));
-                }
                 marshal_VkDeviceGroupPresentCapabilitiesKHR(
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkDeviceGroupPresentCapabilitiesKHR*)(pDeviceGroupPresentCapabilities));
@@ -12200,10 +11687,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pImageIndex, sizeof(uint32_t));
                 readStreamBytes(readStreamPtrPtr, pImageIndex, sizeof(uint32_t));
-                if (pAcquireInfo) {
-                    transform_tohost_VkAcquireNextImageInfoKHR(
-                        m_state, (VkAcquireNextImageInfoKHR*)(pAcquireInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkAcquireNextImage2KHR 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -12245,9 +11728,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkRenderingInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                   (VkRenderingInfo*)(pRenderingInfo),
                                                   readStreamPtrPtr);
-                if (pRenderingInfo) {
-                    transform_tohost_VkRenderingInfo(m_state, (VkRenderingInfo*)(pRenderingInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdBeginRenderingKHR 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -12310,10 +11790,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pFeatures, sizeof(VkPhysicalDeviceFeatures2));
                 reservedunmarshal_VkPhysicalDeviceFeatures2(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pFeatures, readStreamPtrPtr);
-                if (pFeatures) {
-                    transform_tohost_VkPhysicalDeviceFeatures2(
-                        m_state, (VkPhysicalDeviceFeatures2*)(pFeatures));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkGetPhysicalDeviceFeatures2KHR 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)physicalDevice,
@@ -12324,10 +11800,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                                 physicalDevice, pFeatures);
                 }
                 vkStream->unsetHandleMapping();
-                if (pFeatures) {
-                    transform_fromhost_VkPhysicalDeviceFeatures2(
-                        m_state, (VkPhysicalDeviceFeatures2*)(pFeatures));
-                }
                 marshal_VkPhysicalDeviceFeatures2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                   (VkPhysicalDeviceFeatures2*)(pFeatures));
                 vkStream->commitWrite();
@@ -12354,10 +11826,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pProperties, sizeof(VkPhysicalDeviceProperties2));
                 reservedunmarshal_VkPhysicalDeviceProperties2(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pProperties, readStreamPtrPtr);
-                if (pProperties) {
-                    transform_tohost_VkPhysicalDeviceProperties2(
-                        m_state, (VkPhysicalDeviceProperties2*)(pProperties));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceProperties2KHR 0x%llx 0x%llx ",
@@ -12369,10 +11837,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                                   physicalDevice, pProperties);
                 }
                 vkStream->unsetHandleMapping();
-                if (pProperties) {
-                    transform_fromhost_VkPhysicalDeviceProperties2(
-                        m_state, (VkPhysicalDeviceProperties2*)(pProperties));
-                }
                 marshal_VkPhysicalDeviceProperties2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                     (VkPhysicalDeviceProperties2*)(pProperties));
                 vkStream->commitWrite();
@@ -12401,10 +11865,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pFormatProperties, sizeof(VkFormatProperties2));
                 reservedunmarshal_VkFormatProperties2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                       pFormatProperties, readStreamPtrPtr);
-                if (pFormatProperties) {
-                    transform_tohost_VkFormatProperties2(m_state,
-                                                         (VkFormatProperties2*)(pFormatProperties));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceFormatProperties2KHR 0x%llx 0x%llx "
@@ -12417,10 +11877,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         &m_pool, snapshotApiCallHandle, physicalDevice, format, pFormatProperties);
                 }
                 vkStream->unsetHandleMapping();
-                if (pFormatProperties) {
-                    transform_fromhost_VkFormatProperties2(
-                        m_state, (VkFormatProperties2*)(pFormatProperties));
-                }
                 marshal_VkFormatProperties2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                             (VkFormatProperties2*)(pFormatProperties));
                 vkStream->commitWrite();
@@ -12538,14 +11994,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             readStreamPtrPtr);
                     }
                 }
-                if (pQueueFamilyPropertyCount) {
-                    if (pQueueFamilyProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pQueueFamilyPropertyCount); ++i) {
-                            transform_tohost_VkQueueFamilyProperties2(
-                                m_state, (VkQueueFamilyProperties2*)(pQueueFamilyProperties + i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceQueueFamilyProperties2KHR 0x%llx "
@@ -12563,14 +12011,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pQueueFamilyPropertyCount) {
                     vkStream->write((uint32_t*)pQueueFamilyPropertyCount, sizeof(uint32_t));
-                }
-                if (pQueueFamilyPropertyCount) {
-                    if (pQueueFamilyProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pQueueFamilyPropertyCount); ++i) {
-                            transform_fromhost_VkQueueFamilyProperties2(
-                                m_state, (VkQueueFamilyProperties2*)(pQueueFamilyProperties + i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pQueueFamilyProperties;
                 vkStream->putBe64(cgen_var_1);
@@ -12608,10 +12048,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                     sizeof(VkPhysicalDeviceMemoryProperties2));
                 reservedunmarshal_VkPhysicalDeviceMemoryProperties2(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pMemoryProperties, readStreamPtrPtr);
-                if (pMemoryProperties) {
-                    transform_tohost_VkPhysicalDeviceMemoryProperties2(
-                        m_state, (VkPhysicalDeviceMemoryProperties2*)(pMemoryProperties));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceMemoryProperties2KHR 0x%llx 0x%llx ",
@@ -12623,10 +12059,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         &m_pool, snapshotApiCallHandle, physicalDevice, pMemoryProperties);
                 }
                 vkStream->unsetHandleMapping();
-                if (pMemoryProperties) {
-                    transform_fromhost_VkPhysicalDeviceMemoryProperties2(
-                        m_state, (VkPhysicalDeviceMemoryProperties2*)(pMemoryProperties));
-                }
                 marshal_VkPhysicalDeviceMemoryProperties2(
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPhysicalDeviceMemoryProperties2*)(pMemoryProperties));
@@ -12677,18 +12109,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             readStreamPtrPtr);
                     }
                 }
-                if (pFormatInfo) {
-                    transform_tohost_VkPhysicalDeviceSparseImageFormatInfo2(
-                        m_state, (VkPhysicalDeviceSparseImageFormatInfo2*)(pFormatInfo));
-                }
-                if (pPropertyCount) {
-                    if (pProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pPropertyCount); ++i) {
-                            transform_tohost_VkSparseImageFormatProperties2(
-                                m_state, (VkSparseImageFormatProperties2*)(pProperties + i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceSparseImageFormatProperties2KHR 0x%llx "
@@ -12707,14 +12127,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pPropertyCount) {
                     vkStream->write((uint32_t*)pPropertyCount, sizeof(uint32_t));
-                }
-                if (pPropertyCount) {
-                    if (pProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pPropertyCount); ++i) {
-                            transform_fromhost_VkSparseImageFormatProperties2(
-                                m_state, (VkSparseImageFormatProperties2*)(pProperties + i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pProperties;
                 vkStream->putBe64(cgen_var_1);
@@ -12934,16 +12346,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             pPhysicalDeviceGroupProperties + i, readStreamPtrPtr);
                     }
                 }
-                if (pPhysicalDeviceGroupCount) {
-                    if (pPhysicalDeviceGroupProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pPhysicalDeviceGroupCount); ++i) {
-                            transform_tohost_VkPhysicalDeviceGroupProperties(
-                                m_state,
-                                (VkPhysicalDeviceGroupProperties*)(pPhysicalDeviceGroupProperties +
-                                                                   i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkEnumeratePhysicalDeviceGroupsKHR 0x%llx 0x%llx 0x%llx ",
@@ -12966,16 +12368,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pPhysicalDeviceGroupCount) {
                     vkStream->write((uint32_t*)pPhysicalDeviceGroupCount, sizeof(uint32_t));
-                }
-                if (pPhysicalDeviceGroupCount) {
-                    if (pPhysicalDeviceGroupProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pPhysicalDeviceGroupCount); ++i) {
-                            transform_fromhost_VkPhysicalDeviceGroupProperties(
-                                m_state,
-                                (VkPhysicalDeviceGroupProperties*)(pPhysicalDeviceGroupProperties +
-                                                                   i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pPhysicalDeviceGroupProperties;
                 vkStream->putBe64(cgen_var_1);
@@ -13099,14 +12491,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkExternalSemaphoreProperties(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pExternalSemaphoreProperties,
                     readStreamPtrPtr);
-                if (pExternalSemaphoreInfo) {
-                    transform_tohost_VkPhysicalDeviceExternalSemaphoreInfo(
-                        m_state, (VkPhysicalDeviceExternalSemaphoreInfo*)(pExternalSemaphoreInfo));
-                }
-                if (pExternalSemaphoreProperties) {
-                    transform_tohost_VkExternalSemaphoreProperties(
-                        m_state, (VkExternalSemaphoreProperties*)(pExternalSemaphoreProperties));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceExternalSemaphorePropertiesKHR 0x%llx "
@@ -13121,10 +12505,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         pExternalSemaphoreProperties);
                 }
                 vkStream->unsetHandleMapping();
-                if (pExternalSemaphoreProperties) {
-                    transform_fromhost_VkExternalSemaphoreProperties(
-                        m_state, (VkExternalSemaphoreProperties*)(pExternalSemaphoreProperties));
-                }
                 marshal_VkExternalSemaphoreProperties(
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkExternalSemaphoreProperties*)(pExternalSemaphoreProperties));
@@ -13154,10 +12534,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkImportSemaphoreFdInfoKHR(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkImportSemaphoreFdInfoKHR*)(pImportSemaphoreFdInfo), readStreamPtrPtr);
-                if (pImportSemaphoreFdInfo) {
-                    transform_tohost_VkImportSemaphoreFdInfoKHR(
-                        m_state, (VkImportSemaphoreFdInfoKHR*)(pImportSemaphoreFdInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkImportSemaphoreFdKHR 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -13200,10 +12576,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pFd, sizeof(int));
                 readStreamBytes(readStreamPtrPtr, pFd, sizeof(int));
-                if (pGetFdInfo) {
-                    transform_tohost_VkSemaphoreGetFdInfoKHR(
-                        m_state, (VkSemaphoreGetFdInfoKHR*)(pGetFdInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkGetSemaphoreFdKHR 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -13258,12 +12630,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     reservedunmarshal_VkWriteDescriptorSet(
                         vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                         (VkWriteDescriptorSet*)(pDescriptorWrites + i), readStreamPtrPtr);
-                }
-                if (pDescriptorWrites) {
-                    for (uint32_t i = 0; i < (uint32_t)descriptorWriteCount; ++i) {
-                        transform_tohost_VkWriteDescriptorSet(
-                            m_state, (VkWriteDescriptorSet*)(pDescriptorWrites + i));
-                    }
                 }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
@@ -13368,10 +12734,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                     sizeof(VkDescriptorUpdateTemplate));
                 *pDescriptorUpdateTemplate =
                     readStreamHandle<VkDescriptorUpdateTemplate>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkDescriptorUpdateTemplateCreateInfo(
-                        m_state, (VkDescriptorUpdateTemplateCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateDescriptorUpdateTemplateKHR 0x%llx 0x%llx 0x%llx "
@@ -13539,10 +12901,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pRenderPass, sizeof(VkRenderPass));
                 *pRenderPass = readStreamHandle<VkRenderPass>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkRenderPassCreateInfo2(
-                        m_state, (VkRenderPassCreateInfo2*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateRenderPass2KHR 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -13597,14 +12955,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkSubpassBeginInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                      (VkSubpassBeginInfo*)(pSubpassBeginInfo),
                                                      readStreamPtrPtr);
-                if (pRenderPassBegin) {
-                    transform_tohost_VkRenderPassBeginInfo(
-                        m_state, (VkRenderPassBeginInfo*)(pRenderPassBegin));
-                }
-                if (pSubpassBeginInfo) {
-                    transform_tohost_VkSubpassBeginInfo(m_state,
-                                                        (VkSubpassBeginInfo*)(pSubpassBeginInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdBeginRenderPass2KHR 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -13647,14 +12997,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkSubpassEndInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkSubpassEndInfo*)(pSubpassEndInfo),
                                                    readStreamPtrPtr);
-                if (pSubpassBeginInfo) {
-                    transform_tohost_VkSubpassBeginInfo(m_state,
-                                                        (VkSubpassBeginInfo*)(pSubpassBeginInfo));
-                }
-                if (pSubpassEndInfo) {
-                    transform_tohost_VkSubpassEndInfo(m_state,
-                                                      (VkSubpassEndInfo*)(pSubpassEndInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdNextSubpass2KHR 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -13691,10 +13033,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkSubpassEndInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkSubpassEndInfo*)(pSubpassEndInfo),
                                                    readStreamPtrPtr);
-                if (pSubpassEndInfo) {
-                    transform_tohost_VkSubpassEndInfo(m_state,
-                                                      (VkSubpassEndInfo*)(pSubpassEndInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdEndRenderPass2KHR 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -13740,14 +13078,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkExternalFenceProperties(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pExternalFenceProperties,
                     readStreamPtrPtr);
-                if (pExternalFenceInfo) {
-                    transform_tohost_VkPhysicalDeviceExternalFenceInfo(
-                        m_state, (VkPhysicalDeviceExternalFenceInfo*)(pExternalFenceInfo));
-                }
-                if (pExternalFenceProperties) {
-                    transform_tohost_VkExternalFenceProperties(
-                        m_state, (VkExternalFenceProperties*)(pExternalFenceProperties));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceExternalFencePropertiesKHR 0x%llx "
@@ -13761,10 +13091,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         unboxed_physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
                 }
                 vkStream->unsetHandleMapping();
-                if (pExternalFenceProperties) {
-                    transform_fromhost_VkExternalFenceProperties(
-                        m_state, (VkExternalFenceProperties*)(pExternalFenceProperties));
-                }
                 marshal_VkExternalFenceProperties(
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkExternalFenceProperties*)(pExternalFenceProperties));
@@ -13796,10 +13122,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkImportFenceFdInfoKHR(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkImportFenceFdInfoKHR*)(pImportFenceFdInfo), readStreamPtrPtr);
-                if (pImportFenceFdInfo) {
-                    transform_tohost_VkImportFenceFdInfoKHR(
-                        m_state, (VkImportFenceFdInfoKHR*)(pImportFenceFdInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkImportFenceFdKHR 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)device,
@@ -13844,10 +13166,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pFd, sizeof(int));
                 readStreamBytes(readStreamPtrPtr, pFd, sizeof(int));
-                if (pGetFdInfo) {
-                    transform_tohost_VkFenceGetFdInfoKHR(m_state,
-                                                         (VkFenceGetFdInfoKHR*)(pGetFdInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkGetFenceFdKHR 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -13894,10 +13212,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pMemoryRequirements, sizeof(VkMemoryRequirements2));
                 reservedunmarshal_VkMemoryRequirements2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                         pMemoryRequirements, readStreamPtrPtr);
-                if (pInfo) {
-                    transform_tohost_VkImageMemoryRequirementsInfo2(
-                        m_state, (VkImageMemoryRequirementsInfo2*)(pInfo));
-                }
                 if (pMemoryRequirements) {
                     transform_tohost_VkMemoryRequirements2(
                         m_state, (VkMemoryRequirements2*)(pMemoryRequirements));
@@ -13948,10 +13262,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pMemoryRequirements, sizeof(VkMemoryRequirements2));
                 reservedunmarshal_VkMemoryRequirements2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                         pMemoryRequirements, readStreamPtrPtr);
-                if (pInfo) {
-                    transform_tohost_VkBufferMemoryRequirementsInfo2(
-                        m_state, (VkBufferMemoryRequirementsInfo2*)(pInfo));
-                }
                 if (pMemoryRequirements) {
                     transform_tohost_VkMemoryRequirements2(
                         m_state, (VkMemoryRequirements2*)(pMemoryRequirements));
@@ -14025,19 +13335,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             readStreamPtrPtr);
                     }
                 }
-                if (pInfo) {
-                    transform_tohost_VkImageSparseMemoryRequirementsInfo2(
-                        m_state, (VkImageSparseMemoryRequirementsInfo2*)(pInfo));
-                }
-                if (pSparseMemoryRequirementCount) {
-                    if (pSparseMemoryRequirements) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pSparseMemoryRequirementCount); ++i) {
-                            transform_tohost_VkSparseImageMemoryRequirements2(
-                                m_state,
-                                (VkSparseImageMemoryRequirements2*)(pSparseMemoryRequirements + i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetImageSparseMemoryRequirements2KHR 0x%llx 0x%llx "
@@ -14056,15 +13353,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pSparseMemoryRequirementCount) {
                     vkStream->write((uint32_t*)pSparseMemoryRequirementCount, sizeof(uint32_t));
-                }
-                if (pSparseMemoryRequirementCount) {
-                    if (pSparseMemoryRequirements) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pSparseMemoryRequirementCount); ++i) {
-                            transform_fromhost_VkSparseImageMemoryRequirements2(
-                                m_state,
-                                (VkSparseImageMemoryRequirements2*)(pSparseMemoryRequirements + i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pSparseMemoryRequirements;
                 vkStream->putBe64(cgen_var_1);
@@ -14117,10 +13405,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pYcbcrConversion, sizeof(VkSamplerYcbcrConversion));
                 *pYcbcrConversion = readStreamHandle<VkSamplerYcbcrConversion>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkSamplerYcbcrConversionCreateInfo(
-                        m_state, (VkSamplerYcbcrConversionCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateSamplerYcbcrConversionKHR 0x%llx 0x%llx 0x%llx "
@@ -14336,14 +13620,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pSupport, sizeof(VkDescriptorSetLayoutSupport));
                 reservedunmarshal_VkDescriptorSetLayoutSupport(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pSupport, readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkDescriptorSetLayoutCreateInfo(
-                        m_state, (VkDescriptorSetLayoutCreateInfo*)(pCreateInfo));
-                }
-                if (pSupport) {
-                    transform_tohost_VkDescriptorSetLayoutSupport(
-                        m_state, (VkDescriptorSetLayoutSupport*)(pSupport));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetDescriptorSetLayoutSupportKHR 0x%llx 0x%llx 0x%llx ",
@@ -14354,10 +13630,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkGetDescriptorSetLayoutSupportKHR(unboxed_device, pCreateInfo, pSupport);
                 }
                 vkStream->unsetHandleMapping();
-                if (pSupport) {
-                    transform_fromhost_VkDescriptorSetLayoutSupport(
-                        m_state, (VkDescriptorSetLayoutSupport*)(pSupport));
-                }
                 marshal_VkDescriptorSetLayoutSupport(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                      (VkDescriptorSetLayoutSupport*)(pSupport));
                 vkStream->commitWrite();
@@ -14534,10 +13806,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                       (VkSemaphoreWaitInfo*)(pWaitInfo),
                                                       readStreamPtrPtr);
                 readStreamBytes(readStreamPtrPtr, &timeout, sizeof(uint64_t));
-                if (pWaitInfo) {
-                    transform_tohost_VkSemaphoreWaitInfo(m_state,
-                                                         (VkSemaphoreWaitInfo*)(pWaitInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkWaitSemaphoresKHR 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -14577,10 +13845,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkSemaphoreSignalInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                         (VkSemaphoreSignalInfo*)(pSignalInfo),
                                                         readStreamPtrPtr);
-                if (pSignalInfo) {
-                    transform_tohost_VkSemaphoreSignalInfo(m_state,
-                                                           (VkSemaphoreSignalInfo*)(pSignalInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkSignalSemaphoreKHR 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)device, (unsigned long long)pSignalInfo);
@@ -14623,10 +13887,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkRenderingAttachmentLocationInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkRenderingAttachmentLocationInfo*)(pLocationInfo), readStreamPtrPtr);
-                if (pLocationInfo) {
-                    transform_tohost_VkRenderingAttachmentLocationInfo(
-                        m_state, (VkRenderingAttachmentLocationInfo*)(pLocationInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCmdSetRenderingAttachmentLocationsKHR 0x%llx 0x%llx ",
@@ -14665,10 +13925,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkRenderingInputAttachmentIndexInfo*)(pInputAttachmentIndexInfo),
                     readStreamPtrPtr);
-                if (pInputAttachmentIndexInfo) {
-                    transform_tohost_VkRenderingInputAttachmentIndexInfo(
-                        m_state, (VkRenderingInputAttachmentIndexInfo*)(pInputAttachmentIndexInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCmdSetRenderingInputAttachmentIndicesKHR 0x%llx 0x%llx ",
@@ -14706,10 +13962,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkBufferDeviceAddressInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, (VkBufferDeviceAddressInfo*)(pInfo),
                     readStreamPtrPtr);
-                if (pInfo) {
-                    transform_tohost_VkBufferDeviceAddressInfo(m_state,
-                                                               (VkBufferDeviceAddressInfo*)(pInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkGetBufferDeviceAddressKHR 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device, (unsigned long long)pInfo);
@@ -14748,10 +14000,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkBufferDeviceAddressInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, (VkBufferDeviceAddressInfo*)(pInfo),
                     readStreamPtrPtr);
-                if (pInfo) {
-                    transform_tohost_VkBufferDeviceAddressInfo(m_state,
-                                                               (VkBufferDeviceAddressInfo*)(pInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetBufferOpaqueCaptureAddressKHR 0x%llx 0x%llx ",
@@ -14858,18 +14106,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             readStreamPtrPtr);
                     }
                 }
-                if (pPipelineInfo) {
-                    transform_tohost_VkPipelineInfoKHR(m_state,
-                                                       (VkPipelineInfoKHR*)(pPipelineInfo));
-                }
-                if (pExecutableCount) {
-                    if (pProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pExecutableCount); ++i) {
-                            transform_tohost_VkPipelineExecutablePropertiesKHR(
-                                m_state, (VkPipelineExecutablePropertiesKHR*)(pProperties + i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPipelineExecutablePropertiesKHR 0x%llx 0x%llx 0x%llx "
@@ -14891,14 +14127,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pExecutableCount) {
                     vkStream->write((uint32_t*)pExecutableCount, sizeof(uint32_t));
-                }
-                if (pExecutableCount) {
-                    if (pProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pExecutableCount); ++i) {
-                            transform_fromhost_VkPipelineExecutablePropertiesKHR(
-                                m_state, (VkPipelineExecutablePropertiesKHR*)(pProperties + i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pProperties;
                 vkStream->putBe64(cgen_var_1);
@@ -14963,18 +14191,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             readStreamPtrPtr);
                     }
                 }
-                if (pExecutableInfo) {
-                    transform_tohost_VkPipelineExecutableInfoKHR(
-                        m_state, (VkPipelineExecutableInfoKHR*)(pExecutableInfo));
-                }
-                if (pStatisticCount) {
-                    if (pStatistics) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pStatisticCount); ++i) {
-                            transform_tohost_VkPipelineExecutableStatisticKHR(
-                                m_state, (VkPipelineExecutableStatisticKHR*)(pStatistics + i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPipelineExecutableStatisticsKHR 0x%llx 0x%llx 0x%llx "
@@ -14996,14 +14212,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pStatisticCount) {
                     vkStream->write((uint32_t*)pStatisticCount, sizeof(uint32_t));
-                }
-                if (pStatisticCount) {
-                    if (pStatistics) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pStatisticCount); ++i) {
-                            transform_fromhost_VkPipelineExecutableStatisticKHR(
-                                m_state, (VkPipelineExecutableStatisticKHR*)(pStatistics + i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pStatistics;
                 vkStream->putBe64(cgen_var_1);
@@ -15072,20 +14280,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             readStreamPtrPtr);
                     }
                 }
-                if (pExecutableInfo) {
-                    transform_tohost_VkPipelineExecutableInfoKHR(
-                        m_state, (VkPipelineExecutableInfoKHR*)(pExecutableInfo));
-                }
-                if (pInternalRepresentationCount) {
-                    if (pInternalRepresentations) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pInternalRepresentationCount); ++i) {
-                            transform_tohost_VkPipelineExecutableInternalRepresentationKHR(
-                                m_state,
-                                (VkPipelineExecutableInternalRepresentationKHR*)(pInternalRepresentations +
-                                                                                 i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPipelineExecutableInternalRepresentationsKHR 0x%llx "
@@ -15110,16 +14304,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pInternalRepresentationCount) {
                     vkStream->write((uint32_t*)pInternalRepresentationCount, sizeof(uint32_t));
-                }
-                if (pInternalRepresentationCount) {
-                    if (pInternalRepresentations) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pInternalRepresentationCount); ++i) {
-                            transform_fromhost_VkPipelineExecutableInternalRepresentationKHR(
-                                m_state,
-                                (VkPipelineExecutableInternalRepresentationKHR*)(pInternalRepresentations +
-                                                                                 i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pInternalRepresentations;
                 vkStream->putBe64(cgen_var_1);
@@ -15169,9 +14353,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkReadStream->alloc((void**)&ppData, sizeof(void*));
                     readStreamBytes(readStreamPtrPtr, ppData, sizeof(void*));
                 }
-                if (pMemoryMapInfo) {
-                    transform_tohost_VkMemoryMapInfo(m_state, (VkMemoryMapInfo*)(pMemoryMapInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkMapMemory2KHR 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -15214,10 +14395,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkMemoryUnmapInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                     (VkMemoryUnmapInfo*)(pMemoryUnmapInfo),
                                                     readStreamPtrPtr);
-                if (pMemoryUnmapInfo) {
-                    transform_tohost_VkMemoryUnmapInfo(m_state,
-                                                       (VkMemoryUnmapInfo*)(pMemoryUnmapInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkUnmapMemory2KHR 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)device,
@@ -15263,10 +14440,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDependencyInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkDependencyInfo*)(pDependencyInfo),
                                                    readStreamPtrPtr);
-                if (pDependencyInfo) {
-                    transform_tohost_VkDependencyInfo(m_state,
-                                                      (VkDependencyInfo*)(pDependencyInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdSetEvent2KHR 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -15342,12 +14515,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                        (VkDependencyInfo*)(pDependencyInfos + i),
                                                        readStreamPtrPtr);
                 }
-                if (pDependencyInfos) {
-                    for (uint32_t i = 0; i < (uint32_t)eventCount; ++i) {
-                        transform_tohost_VkDependencyInfo(
-                            m_state, (VkDependencyInfo*)(pDependencyInfos + i));
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCmdWaitEvents2KHR 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -15381,10 +14548,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDependencyInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkDependencyInfo*)(pDependencyInfo),
                                                    readStreamPtrPtr);
-                if (pDependencyInfo) {
-                    transform_tohost_VkDependencyInfo(m_state,
-                                                      (VkDependencyInfo*)(pDependencyInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdPipelineBarrier2KHR 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -15461,11 +14624,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 fence = unbox_VkFence(
                     Boxed<VkFence>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
-                if (pSubmits) {
-                    for (uint32_t i = 0; i < (uint32_t)submitCount; ++i) {
-                        transform_tohost_VkSubmitInfo2(m_state, (VkSubmitInfo2*)(pSubmits + i));
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkQueueSubmit2KHR 0x%llx 0x%llx 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)queue,
@@ -15509,10 +14667,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkCopyBufferInfo2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                     (VkCopyBufferInfo2*)(pCopyBufferInfo),
                                                     readStreamPtrPtr);
-                if (pCopyBufferInfo) {
-                    transform_tohost_VkCopyBufferInfo2(m_state,
-                                                       (VkCopyBufferInfo2*)(pCopyBufferInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdCopyBuffer2KHR 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -15544,9 +14698,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkCopyImageInfo2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkCopyImageInfo2*)(pCopyImageInfo),
                                                    readStreamPtrPtr);
-                if (pCopyImageInfo) {
-                    transform_tohost_VkCopyImageInfo2(m_state, (VkCopyImageInfo2*)(pCopyImageInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdCopyImage2KHR 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -15580,10 +14731,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkCopyBufferToImageInfo2(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkCopyBufferToImageInfo2*)(pCopyBufferToImageInfo), readStreamPtrPtr);
-                if (pCopyBufferToImageInfo) {
-                    transform_tohost_VkCopyBufferToImageInfo2(
-                        m_state, (VkCopyBufferToImageInfo2*)(pCopyBufferToImageInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdCopyBufferToImage2KHR 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -15618,10 +14765,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkCopyImageToBufferInfo2(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkCopyImageToBufferInfo2*)(pCopyImageToBufferInfo), readStreamPtrPtr);
-                if (pCopyImageToBufferInfo) {
-                    transform_tohost_VkCopyImageToBufferInfo2(
-                        m_state, (VkCopyImageToBufferInfo2*)(pCopyImageToBufferInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdCopyImageToBuffer2KHR 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -15657,9 +14800,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkBlitImageInfo2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkBlitImageInfo2*)(pBlitImageInfo),
                                                    readStreamPtrPtr);
-                if (pBlitImageInfo) {
-                    transform_tohost_VkBlitImageInfo2(m_state, (VkBlitImageInfo2*)(pBlitImageInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdBlitImage2KHR 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -15694,10 +14834,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkResolveImageInfo2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                       (VkResolveImageInfo2*)(pResolveImageInfo),
                                                       readStreamPtrPtr);
-                if (pResolveImageInfo) {
-                    transform_tohost_VkResolveImageInfo2(m_state,
-                                                         (VkResolveImageInfo2*)(pResolveImageInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdResolveImage2KHR 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)commandBuffer,
@@ -15873,15 +15009,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     transform_tohost_VkDeviceImageMemoryRequirements(
                         m_state, (VkDeviceImageMemoryRequirements*)(pInfo));
                 }
-                if (pSparseMemoryRequirementCount) {
-                    if (pSparseMemoryRequirements) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pSparseMemoryRequirementCount); ++i) {
-                            transform_tohost_VkSparseImageMemoryRequirements2(
-                                m_state,
-                                (VkSparseImageMemoryRequirements2*)(pSparseMemoryRequirements + i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetDeviceImageSparseMemoryRequirementsKHR 0x%llx 0x%llx "
@@ -15900,15 +15027,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pSparseMemoryRequirementCount) {
                     vkStream->write((uint32_t*)pSparseMemoryRequirementCount, sizeof(uint32_t));
-                }
-                if (pSparseMemoryRequirementCount) {
-                    if (pSparseMemoryRequirements) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pSparseMemoryRequirementCount); ++i) {
-                            transform_fromhost_VkSparseImageMemoryRequirements2(
-                                m_state,
-                                (VkSparseImageMemoryRequirements2*)(pSparseMemoryRequirements + i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pSparseMemoryRequirements;
                 vkStream->putBe64(cgen_var_1);
@@ -15996,10 +15114,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pGranularity, sizeof(VkExtent2D));
                 reservedunmarshal_VkExtent2D(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pGranularity,
                                              readStreamPtrPtr);
-                if (pRenderingAreaInfo) {
-                    transform_tohost_VkRenderingAreaInfo(
-                        m_state, (VkRenderingAreaInfo*)(pRenderingAreaInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetRenderingAreaGranularityKHR 0x%llx 0x%llx 0x%llx ",
@@ -16048,10 +15162,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     transform_tohost_VkDeviceImageSubresourceInfo(
                         m_state, (VkDeviceImageSubresourceInfo*)(pInfo));
                 }
-                if (pLayout) {
-                    transform_tohost_VkSubresourceLayout2(m_state,
-                                                          (VkSubresourceLayout2*)(pLayout));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetDeviceImageSubresourceLayoutKHR 0x%llx 0x%llx "
@@ -16063,10 +15173,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkGetDeviceImageSubresourceLayoutKHR(unboxed_device, pInfo, pLayout);
                 }
                 vkStream->unsetHandleMapping();
-                if (pLayout) {
-                    transform_fromhost_VkSubresourceLayout2(m_state,
-                                                            (VkSubresourceLayout2*)(pLayout));
-                }
                 marshal_VkSubresourceLayout2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                              (VkSubresourceLayout2*)(pLayout));
                 vkStream->commitWrite();
@@ -16100,14 +15206,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pLayout, sizeof(VkSubresourceLayout2));
                 reservedunmarshal_VkSubresourceLayout2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                        pLayout, readStreamPtrPtr);
-                if (pSubresource) {
-                    transform_tohost_VkImageSubresource2(m_state,
-                                                         (VkImageSubresource2*)(pSubresource));
-                }
-                if (pLayout) {
-                    transform_tohost_VkSubresourceLayout2(m_state,
-                                                          (VkSubresourceLayout2*)(pLayout));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetImageSubresourceLayout2KHR 0x%llx 0x%llx 0x%llx "
@@ -16120,10 +15218,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         &m_pool, snapshotApiCallHandle, device, image, pSubresource, pLayout);
                 }
                 vkStream->unsetHandleMapping();
-                if (pLayout) {
-                    transform_fromhost_VkSubresourceLayout2(m_state,
-                                                            (VkSubresourceLayout2*)(pLayout));
-                }
                 marshal_VkSubresourceLayout2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                              (VkSubresourceLayout2*)(pLayout));
                 vkStream->commitWrite();
@@ -16154,10 +15248,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkReleaseSwapchainImagesInfoKHR(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkReleaseSwapchainImagesInfoKHR*)(pReleaseInfo), readStreamPtrPtr);
-                if (pReleaseInfo) {
-                    transform_tohost_VkReleaseSwapchainImagesInfoKHR(
-                        m_state, (VkReleaseSwapchainImagesInfoKHR*)(pReleaseInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkReleaseSwapchainImagesKHR 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -16177,6 +15267,90 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     m_state->snapshot()->vkReleaseSwapchainImagesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkReleaseSwapchainImagesKHR_VkResult_return, device, pReleaseInfo);
+                }
+                vkReadStream->clearPool();
+                if (m_queueSubmitWithCommandsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                break;
+            }
+#endif
+#ifdef VK_KHR_cooperative_matrix
+            case OP_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR: {
+                GFXSTREAM_TRACE_EVENT(
+                    GFXSTREAM_TRACE_DECODER_CATEGORY,
+                    "VkDecoder vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+                VkPhysicalDevice physicalDevice;
+                uint32_t* pPropertyCount;
+                VkCooperativeMatrixPropertiesKHR* pProperties;
+                // Begin non wrapped dispatchable handle unboxing for physicalDevice;
+                physicalDevice = readStreamHandle<VkPhysicalDevice>(readStreamPtrPtr);
+                auto unboxed_physicalDevice =
+                    unbox_VkPhysicalDevice(Boxed<VkPhysicalDevice>(physicalDevice));
+                auto vk = dispatch_VkPhysicalDevice(Boxed<VkPhysicalDevice>(physicalDevice));
+                // End manual dispatchable handle unboxing for physicalDevice;
+                // Begin manual dispatchable handle unboxing for pPropertyCount;
+                vkReadStream->unsetHandleMapping();
+                pPropertyCount = (uint32_t*)(uintptr_t)getBe64WithStreamPtr(readStreamPtrPtr);
+                if (pPropertyCount) {
+                    vkReadStream->alloc((void**)&pPropertyCount, sizeof(uint32_t));
+                    readStreamBytes(readStreamPtrPtr, pPropertyCount, sizeof(uint32_t));
+                }
+                // Begin manual dispatchable handle unboxing for pProperties;
+                vkReadStream->unsetHandleMapping();
+                pProperties = (VkCooperativeMatrixPropertiesKHR*)(uintptr_t)getBe64WithStreamPtr(
+                    readStreamPtrPtr);
+                if (pProperties) {
+                    vkReadStream->alloc(
+                        (void**)&pProperties,
+                        (*pPropertyCount) * sizeof(VkCooperativeMatrixPropertiesKHR));
+                    for (uint32_t i = 0; i < (uint32_t)(*pPropertyCount); ++i) {
+                        reservedunmarshal_VkCooperativeMatrixPropertiesKHR(
+                            vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pProperties + i,
+                            readStreamPtrPtr);
+                    }
+                }
+                if (m_logCalls) {
+                    GFXSTREAM_INFO(
+                        "stream %p: call vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR 0x%llx "
+                        "0x%llx 0x%llx ",
+                        ioStream, (unsigned long long)physicalDevice,
+                        (unsigned long long)pPropertyCount, (unsigned long long)pProperties);
+                }
+                VkResult vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_VkResult_return =
+                    VK_ERROR_OUT_OF_HOST_MEMORY;
+                if (CC_LIKELY(vk)) {
+                    vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_VkResult_return =
+                        vk->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+                            unboxed_physicalDevice, pPropertyCount, pProperties);
+                }
+                if ((vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_VkResult_return) ==
+                    VK_ERROR_DEVICE_LOST)
+                    m_state->on_DeviceLost();
+                vkStream->unsetHandleMapping();
+                uint64_t cgen_var_0 = (uint64_t)(uintptr_t)pPropertyCount;
+                vkStream->putBe64(cgen_var_0);
+                if (pPropertyCount) {
+                    vkStream->write((uint32_t*)pPropertyCount, sizeof(uint32_t));
+                }
+                uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pProperties;
+                vkStream->putBe64(cgen_var_1);
+                if (pProperties) {
+                    if (pPropertyCount) {
+                        for (uint32_t i = 0; i < (uint32_t)(*pPropertyCount); ++i) {
+                            marshal_VkCooperativeMatrixPropertiesKHR(
+                                vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
+                                (VkCooperativeMatrixPropertiesKHR*)(pProperties + i));
+                        }
+                    }
+                }
+                vkStream->write(&vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_VkResult_return,
+                                sizeof(VkResult));
+                vkStream->commitWrite();
+                if (m_snapshotsEnabled) {
+                    m_state->snapshot()->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+                        &m_pool, snapshotApiCallHandle, packet, packetLen,
+                        vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_VkResult_return,
+                        physicalDevice, pPropertyCount, pProperties);
                 }
                 vkReadStream->clearPool();
                 if (m_queueSubmitWithCommandsEnabled)
@@ -16238,10 +15412,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkBindDescriptorSetsInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkBindDescriptorSetsInfo*)(pBindDescriptorSetsInfo), readStreamPtrPtr);
-                if (pBindDescriptorSetsInfo) {
-                    transform_tohost_VkBindDescriptorSetsInfo(
-                        m_state, (VkBindDescriptorSetsInfo*)(pBindDescriptorSetsInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdBindDescriptorSets2KHR 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -16276,10 +15446,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkPushConstantsInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                       (VkPushConstantsInfo*)(pPushConstantsInfo),
                                                       readStreamPtrPtr);
-                if (pPushConstantsInfo) {
-                    transform_tohost_VkPushConstantsInfo(
-                        m_state, (VkPushConstantsInfo*)(pPushConstantsInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdPushConstants2KHR 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -16315,10 +15481,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkPushDescriptorSetInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPushDescriptorSetInfo*)(pPushDescriptorSetInfo), readStreamPtrPtr);
-                if (pPushDescriptorSetInfo) {
-                    transform_tohost_VkPushDescriptorSetInfo(
-                        m_state, (VkPushDescriptorSetInfo*)(pPushDescriptorSetInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdPushDescriptorSet2KHR 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -16355,11 +15517,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPushDescriptorSetWithTemplateInfo*)(pPushDescriptorSetWithTemplateInfo),
                     readStreamPtrPtr);
-                if (pPushDescriptorSetWithTemplateInfo) {
-                    transform_tohost_VkPushDescriptorSetWithTemplateInfo(
-                        m_state,
-                        (VkPushDescriptorSetWithTemplateInfo*)(pPushDescriptorSetWithTemplateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCmdPushDescriptorSetWithTemplate2KHR 0x%llx 0x%llx ",
@@ -16398,11 +15555,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkSetDescriptorBufferOffsetsInfoEXT*)(pSetDescriptorBufferOffsetsInfo),
                     readStreamPtrPtr);
-                if (pSetDescriptorBufferOffsetsInfo) {
-                    transform_tohost_VkSetDescriptorBufferOffsetsInfoEXT(
-                        m_state,
-                        (VkSetDescriptorBufferOffsetsInfoEXT*)(pSetDescriptorBufferOffsetsInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCmdSetDescriptorBufferOffsets2EXT 0x%llx 0x%llx ",
@@ -16442,11 +15594,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkBindDescriptorBufferEmbeddedSamplersInfoEXT*)(pBindDescriptorBufferEmbeddedSamplersInfo),
                     readStreamPtrPtr);
-                if (pBindDescriptorBufferEmbeddedSamplersInfo) {
-                    transform_tohost_VkBindDescriptorBufferEmbeddedSamplersInfoEXT(
-                        m_state,
-                        (VkBindDescriptorBufferEmbeddedSamplersInfoEXT*)(pBindDescriptorBufferEmbeddedSamplersInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCmdBindDescriptorBufferEmbeddedSamplers2EXT 0x%llx "
@@ -16721,10 +15868,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pCallback, sizeof(VkDebugReportCallbackEXT));
                 *pCallback = readStreamHandle<VkDebugReportCallbackEXT>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkDebugReportCallbackCreateInfoEXT(
-                        m_state, (VkDebugReportCallbackCreateInfoEXT*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateDebugReportCallbackEXT 0x%llx 0x%llx 0x%llx "
@@ -17189,10 +16332,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDebugUtilsObjectNameInfoEXT(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkDebugUtilsObjectNameInfoEXT*)(pNameInfo), readStreamPtrPtr);
-                if (pNameInfo) {
-                    transform_tohost_VkDebugUtilsObjectNameInfoEXT(
-                        m_state, (VkDebugUtilsObjectNameInfoEXT*)(pNameInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkSetDebugUtilsObjectNameEXT 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -17231,10 +16370,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDebugUtilsObjectTagInfoEXT(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkDebugUtilsObjectTagInfoEXT*)(pTagInfo), readStreamPtrPtr);
-                if (pTagInfo) {
-                    transform_tohost_VkDebugUtilsObjectTagInfoEXT(
-                        m_state, (VkDebugUtilsObjectTagInfoEXT*)(pTagInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkSetDebugUtilsObjectTagEXT 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -17275,10 +16410,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDebugUtilsLabelEXT(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                        (VkDebugUtilsLabelEXT*)(pLabelInfo),
                                                        readStreamPtrPtr);
-                if (pLabelInfo) {
-                    transform_tohost_VkDebugUtilsLabelEXT(m_state,
-                                                          (VkDebugUtilsLabelEXT*)(pLabelInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkQueueBeginDebugUtilsLabelEXT 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)queue,
@@ -17337,10 +16468,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDebugUtilsLabelEXT(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                        (VkDebugUtilsLabelEXT*)(pLabelInfo),
                                                        readStreamPtrPtr);
-                if (pLabelInfo) {
-                    transform_tohost_VkDebugUtilsLabelEXT(m_state,
-                                                          (VkDebugUtilsLabelEXT*)(pLabelInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkQueueInsertDebugUtilsLabelEXT 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)queue,
@@ -17374,10 +16501,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDebugUtilsLabelEXT(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                        (VkDebugUtilsLabelEXT*)(pLabelInfo),
                                                        readStreamPtrPtr);
-                if (pLabelInfo) {
-                    transform_tohost_VkDebugUtilsLabelEXT(m_state,
-                                                          (VkDebugUtilsLabelEXT*)(pLabelInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdBeginDebugUtilsLabelEXT 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -17439,10 +16562,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDebugUtilsLabelEXT(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                        (VkDebugUtilsLabelEXT*)(pLabelInfo),
                                                        readStreamPtrPtr);
-                if (pLabelInfo) {
-                    transform_tohost_VkDebugUtilsLabelEXT(m_state,
-                                                          (VkDebugUtilsLabelEXT*)(pLabelInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCmdInsertDebugUtilsLabelEXT 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -17491,10 +16610,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pMessenger, sizeof(VkDebugUtilsMessengerEXT));
                 *pMessenger = readStreamHandle<VkDebugUtilsMessengerEXT>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkDebugUtilsMessengerCreateInfoEXT(
-                        m_state, (VkDebugUtilsMessengerCreateInfoEXT*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreateDebugUtilsMessengerEXT 0x%llx 0x%llx 0x%llx "
@@ -17605,10 +16720,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDebugUtilsMessengerCallbackDataEXT(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkDebugUtilsMessengerCallbackDataEXT*)(pCallbackData), readStreamPtrPtr);
-                if (pCallbackData) {
-                    transform_tohost_VkDebugUtilsMessengerCallbackDataEXT(
-                        m_state, (VkDebugUtilsMessengerCallbackDataEXT*)(pCallbackData));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkSubmitDebugUtilsMessageEXT 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -17651,10 +16762,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                     sizeof(VkImageDrmFormatModifierPropertiesEXT));
                 reservedunmarshal_VkImageDrmFormatModifierPropertiesEXT(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM, pProperties, readStreamPtrPtr);
-                if (pProperties) {
-                    transform_tohost_VkImageDrmFormatModifierPropertiesEXT(
-                        m_state, (VkImageDrmFormatModifierPropertiesEXT*)(pProperties));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetImageDrmFormatModifierPropertiesEXT 0x%llx 0x%llx "
@@ -17673,10 +16780,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
                 vkStream->unsetHandleMapping();
-                if (pProperties) {
-                    transform_fromhost_VkImageDrmFormatModifierPropertiesEXT(
-                        m_state, (VkImageDrmFormatModifierPropertiesEXT*)(pProperties));
-                }
                 marshal_VkImageDrmFormatModifierPropertiesEXT(
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkImageDrmFormatModifierPropertiesEXT*)(pProperties));
@@ -17796,14 +16899,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             readStreamPtrPtr);
                     }
                 }
-                if (pToolCount) {
-                    if (pToolProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pToolCount); ++i) {
-                            transform_tohost_VkPhysicalDeviceToolProperties(
-                                m_state, (VkPhysicalDeviceToolProperties*)(pToolProperties + i));
-                        }
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetPhysicalDeviceToolPropertiesEXT 0x%llx 0x%llx "
@@ -17825,14 +16920,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->putBe64(cgen_var_0);
                 if (pToolCount) {
                     vkStream->write((uint32_t*)pToolCount, sizeof(uint32_t));
-                }
-                if (pToolCount) {
-                    if (pToolProperties) {
-                        for (uint32_t i = 0; i < (uint32_t)(*pToolCount); ++i) {
-                            transform_fromhost_VkPhysicalDeviceToolProperties(
-                                m_state, (VkPhysicalDeviceToolProperties*)(pToolProperties + i));
-                        }
-                    }
                 }
                 uint64_t cgen_var_1 = (uint64_t)(uintptr_t)pToolProperties;
                 vkStream->putBe64(cgen_var_1);
@@ -18485,10 +17572,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkCopyImageToImageInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkCopyImageToImageInfo*)(pCopyImageToImageInfo), readStreamPtrPtr);
-                if (pCopyImageToImageInfo) {
-                    transform_tohost_VkCopyImageToImageInfo(
-                        m_state, (VkCopyImageToImageInfo*)(pCopyImageToImageInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkCopyImageToImageEXT 0x%llx 0x%llx ", ioStream,
                                    (unsigned long long)device,
@@ -18531,12 +17614,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     reservedunmarshal_VkHostImageLayoutTransitionInfo(
                         vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                         (VkHostImageLayoutTransitionInfo*)(pTransitions + i), readStreamPtrPtr);
-                }
-                if (pTransitions) {
-                    for (uint32_t i = 0; i < (uint32_t)transitionCount; ++i) {
-                        transform_tohost_VkHostImageLayoutTransitionInfo(
-                            m_state, (VkHostImageLayoutTransitionInfo*)(pTransitions + i));
-                    }
                 }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
@@ -18587,14 +17664,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->alloc((void**)&pLayout, sizeof(VkSubresourceLayout2));
                 reservedunmarshal_VkSubresourceLayout2(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                        pLayout, readStreamPtrPtr);
-                if (pSubresource) {
-                    transform_tohost_VkImageSubresource2(m_state,
-                                                         (VkImageSubresource2*)(pSubresource));
-                }
-                if (pLayout) {
-                    transform_tohost_VkSubresourceLayout2(m_state,
-                                                          (VkSubresourceLayout2*)(pLayout));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkGetImageSubresourceLayout2EXT 0x%llx 0x%llx 0x%llx "
@@ -18607,10 +17676,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         &m_pool, snapshotApiCallHandle, device, image, pSubresource, pLayout);
                 }
                 vkStream->unsetHandleMapping();
-                if (pLayout) {
-                    transform_fromhost_VkSubresourceLayout2(m_state,
-                                                            (VkSubresourceLayout2*)(pLayout));
-                }
                 marshal_VkSubresourceLayout2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                              (VkSubresourceLayout2*)(pLayout));
                 vkStream->commitWrite();
@@ -18641,10 +17706,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkReleaseSwapchainImagesInfoKHR(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkReleaseSwapchainImagesInfoKHR*)(pReleaseInfo), readStreamPtrPtr);
-                if (pReleaseInfo) {
-                    transform_tohost_VkReleaseSwapchainImagesInfoKHR(
-                        m_state, (VkReleaseSwapchainImagesInfoKHR*)(pReleaseInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkReleaseSwapchainImagesEXT 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)device,
@@ -18699,10 +17760,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkReadStream->unsetHandleMapping();
                 vkReadStream->alloc((void**)&pPrivateDataSlot, sizeof(VkPrivateDataSlot));
                 *pPrivateDataSlot = readStreamHandle<VkPrivateDataSlot>(readStreamPtrPtr);
-                if (pCreateInfo) {
-                    transform_tohost_VkPrivateDataSlotCreateInfo(
-                        m_state, (VkPrivateDataSlotCreateInfo*)(pCreateInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkCreatePrivateDataSlotEXT 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -19268,10 +18325,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkCommandBufferBeginInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                            (VkCommandBufferBeginInfo*)(pBeginInfo),
                                                            readStreamPtrPtr);
-                if (pBeginInfo) {
-                    transform_tohost_VkCommandBufferBeginInfo(
-                        m_state, (VkCommandBufferBeginInfo*)(pBeginInfo));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkBeginCommandBufferAsyncGOOGLE 0x%llx 0x%llx ",
                                    ioStream, (unsigned long long)commandBuffer,
@@ -19735,11 +18788,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 fence = unbox_VkFence(
                     Boxed<VkFence>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
-                if (pSubmits) {
-                    for (uint32_t i = 0; i < (uint32_t)submitCount; ++i) {
-                        transform_tohost_VkSubmitInfo(m_state, (VkSubmitInfo*)(pSubmits + i));
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkQueueSubmitAsyncGOOGLE 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -20031,12 +19079,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     reservedunmarshal_VkWriteDescriptorSet(
                         vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                         (VkWriteDescriptorSet*)(pPendingDescriptorWrites + i), readStreamPtrPtr);
-                }
-                if (pPendingDescriptorWrites) {
-                    for (uint32_t i = 0; i < (uint32_t)pendingDescriptorWriteCount; ++i) {
-                        transform_tohost_VkWriteDescriptorSet(
-                            m_state, (VkWriteDescriptorSet*)(pPendingDescriptorWrites + i));
-                    }
                 }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
@@ -20411,11 +19453,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 fence = unbox_VkFence(
                     Boxed<VkFence>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
-                if (pSubmits) {
-                    for (uint32_t i = 0; i < (uint32_t)submitCount; ++i) {
-                        transform_tohost_VkSubmitInfo2(m_state, (VkSubmitInfo2*)(pSubmits + i));
-                    }
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO(
                         "stream %p: call vkQueueSubmitAsync2GOOGLE 0x%llx 0x%llx 0x%llx 0x%llx ",
@@ -20500,10 +19537,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 reservedunmarshal_VkDebugMetadataGOOGLE(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                         (VkDebugMetadataGOOGLE*)(pDebugMetadata),
                                                         readStreamPtrPtr);
-                if (pDebugMetadata) {
-                    transform_tohost_VkDebugMetadataGOOGLE(
-                        m_state, (VkDebugMetadataGOOGLE*)(pDebugMetadata));
-                }
                 if (m_logCalls) {
                     GFXSTREAM_INFO("stream %p: call vkSetDebugMetadataAsyncGOOGLE 0x%llx ",
                                    ioStream, (unsigned long long)pDebugMetadata);
@@ -20514,6 +19547,134 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 if (m_snapshotsEnabled) {
                     m_state->snapshot()->vkSetDebugMetadataAsyncGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, pDebugMetadata);
+                }
+                vkReadStream->clearPool();
+                if (m_queueSubmitWithCommandsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                break;
+            }
+            case OP_vkResetFencesAsyncGOOGLE: {
+                GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DECODER_CATEGORY,
+                                      "VkDecoder vkResetFencesAsyncGOOGLE");
+                VkDevice device;
+                uint32_t fenceCount;
+                const VkFence* pFences;
+                // Begin global wrapped dispatchable handle unboxing for device;
+                device = readStreamHandle<VkDevice>(readStreamPtrPtr);
+                auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
+                readStreamBytes(readStreamPtrPtr, &fenceCount, sizeof(uint32_t));
+                vkReadStream->alloc((void**)&pFences, fenceCount * sizeof(const VkFence));
+                readStreamHandles(
+                    readStreamPtrPtr, (VkFence*)pFences, fenceCount,
+                    [](uint64_t handle) { return unbox_VkFence(Boxed<VkFence>::fromRaw(handle)); });
+                if (m_logCalls) {
+                    GFXSTREAM_INFO("stream %p: call vkResetFencesAsyncGOOGLE 0x%llx 0x%llx 0x%llx ",
+                                   ioStream, (unsigned long long)device,
+                                   (unsigned long long)fenceCount, (unsigned long long)pFences);
+                }
+                if (CC_LIKELY(vk)) {
+                    m_state->on_vkResetFencesAsyncGOOGLE(&m_pool, snapshotApiCallHandle, device,
+                                                         fenceCount, pFences);
+                }
+                vkStream->unsetHandleMapping();
+                if (m_snapshotsEnabled) {
+                    m_state->snapshot()->vkResetFencesAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
+                                                                  packet, packetLen, device,
+                                                                  fenceCount, pFences);
+                }
+                vkReadStream->clearPool();
+                if (m_queueSubmitWithCommandsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                break;
+            }
+            case OP_vkResetCommandPoolAsyncGOOGLE: {
+                GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DECODER_CATEGORY,
+                                      "VkDecoder vkResetCommandPoolAsyncGOOGLE");
+                VkDevice device;
+                VkCommandPool commandPool;
+                VkCommandPoolResetFlags flags;
+                // Begin global wrapped dispatchable handle unboxing for device;
+                device = readStreamHandle<VkDevice>(readStreamPtrPtr);
+                auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
+                commandPool = unbox_VkCommandPool(
+                    Boxed<VkCommandPool>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
+                readStreamBytes(readStreamPtrPtr, &flags, sizeof(VkCommandPoolResetFlags));
+                if (m_logCalls) {
+                    GFXSTREAM_INFO(
+                        "stream %p: call vkResetCommandPoolAsyncGOOGLE 0x%llx 0x%llx 0x%llx ",
+                        ioStream, (unsigned long long)device, (unsigned long long)commandPool,
+                        (unsigned long long)flags);
+                }
+                if (CC_LIKELY(vk)) {
+                    m_state->on_vkResetCommandPoolAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
+                                                              device, commandPool, flags);
+                }
+                vkStream->unsetHandleMapping();
+                if (m_snapshotsEnabled) {
+                    m_state->snapshot()->vkResetCommandPoolAsyncGOOGLE(
+                        &m_pool, snapshotApiCallHandle, packet, packetLen, device, commandPool,
+                        flags);
+                }
+                vkReadStream->clearPool();
+                if (m_queueSubmitWithCommandsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                break;
+            }
+            case OP_vkResetDescriptorPoolAsyncGOOGLE: {
+                GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DECODER_CATEGORY,
+                                      "VkDecoder vkResetDescriptorPoolAsyncGOOGLE");
+                VkDevice device;
+                VkDescriptorPool descriptorPool;
+                VkDescriptorPoolResetFlags flags;
+                // Begin global wrapped dispatchable handle unboxing for device;
+                device = readStreamHandle<VkDevice>(readStreamPtrPtr);
+                auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
+                descriptorPool = unbox_VkDescriptorPool(
+                    Boxed<VkDescriptorPool>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
+                readStreamBytes(readStreamPtrPtr, &flags, sizeof(VkDescriptorPoolResetFlags));
+                if (m_logCalls) {
+                    GFXSTREAM_INFO(
+                        "stream %p: call vkResetDescriptorPoolAsyncGOOGLE 0x%llx 0x%llx 0x%llx ",
+                        ioStream, (unsigned long long)device, (unsigned long long)descriptorPool,
+                        (unsigned long long)flags);
+                }
+                if (CC_LIKELY(vk)) {
+                    m_state->on_vkResetDescriptorPoolAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
+                                                                 device, descriptorPool, flags);
+                }
+                vkStream->unsetHandleMapping();
+                if (m_snapshotsEnabled) {
+                    m_state->snapshot()->vkResetDescriptorPoolAsyncGOOGLE(
+                        &m_pool, snapshotApiCallHandle, packet, packetLen, device, descriptorPool,
+                        flags);
+                }
+                vkReadStream->clearPool();
+                if (m_queueSubmitWithCommandsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                break;
+            }
+            case OP_vkResetEventAsyncGOOGLE: {
+                GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DECODER_CATEGORY,
+                                      "VkDecoder vkResetEventAsyncGOOGLE");
+                VkDevice device;
+                VkEvent event;
+                // Begin global wrapped dispatchable handle unboxing for device;
+                device = readStreamHandle<VkDevice>(readStreamPtrPtr);
+                auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
+                event = unbox_VkEvent(
+                    Boxed<VkEvent>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
+                if (m_logCalls) {
+                    GFXSTREAM_INFO("stream %p: call vkResetEventAsyncGOOGLE 0x%llx 0x%llx ",
+                                   ioStream, (unsigned long long)device, (unsigned long long)event);
+                }
+                if (CC_LIKELY(vk)) {
+                    m_state->on_vkResetEventAsyncGOOGLE(&m_pool, snapshotApiCallHandle, device,
+                                                        event);
+                }
+                vkStream->unsetHandleMapping();
+                if (m_snapshotsEnabled) {
+                    m_state->snapshot()->vkResetEventAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
+                                                                 packet, packetLen, device, event);
                 }
                 vkReadStream->clearPool();
                 if (m_queueSubmitWithCommandsEnabled)

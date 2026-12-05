@@ -25,15 +25,27 @@
 
 #include <gtest/gtest.h>
 
+#include "channel_stream.h"
+#include "gfxstream/host/ProtocolUtils.h"
 #include "gfxstream/host/address_space_device.h"
 #include "gfxstream/host/address_space_graphics.h"
 #include "gfxstream/host/address_space_graphics_types.h"
+#include "gfxstream/host/features.h"
 #include "gfxstream/host/mem_stream.h"
 #include "gfxstream/host/ring_buffer.h"
 #include "gfxstream/host/stream_utils.h"
 #include "render-utils/address_space_operations.h"
 #include "render-utils/snapshot_operations.h"
 #include "renderer_impl.h"
+#include "vulkan/trivial_stream.h"
+#include "vulkan/vulkan_stream.h"
+
+// The stack-poisoning tests rely on these helpers getting their own stack frames.
+#if defined(_MSC_VER)
+#define GFXSTREAM_TEST_NOINLINE __declspec(noinline)
+#else
+#define GFXSTREAM_TEST_NOINLINE [[gnu::noinline]]
+#endif
 
 namespace gfxstream {
 namespace host {
@@ -1908,6 +1920,134 @@ TEST_F(AddressSpaceDeviceSnapshotTest,
     ops.create_instance(reuseCi);
     EXPECT_NE(ops.handle_to_context(hA), nullptr);
     ops.clear();
+}
+
+GFXSTREAM_TEST_NOINLINE void PoisonStackFrame() {
+    volatile unsigned char poison[2048];
+    for (size_t i = 0; i < sizeof(poison); ++i) {
+        poison[i] = 0xA5;
+    }
+}
+
+GFXSTREAM_TEST_NOINLINE void VerifyUnalignedOutputBufferZeroInitialized(unsigned char* dest, size_t len) {
+    OutputBuffer out(dest, len);
+    const auto* outBytes = static_cast<const unsigned char*>(out.get());
+    ASSERT_NE(outBytes, nullptr);
+    for (size_t i = 0; i < len; ++i) {
+        EXPECT_EQ(outBytes[i], 0u) << "non-zero byte in OutputBuffer::get() at index " << i;
+    }
+    out.flush();
+}
+
+TEST(ReplyBufferZeroInitTest, GenericOutputBufferZeroInitializesStackAndAlignedBuffers) {
+    // 1. Unaligned pointer with size <= 1024 exercises GenericOutputBuffer::mArray stack storage.
+    alignas(8) unsigned char backing[256];
+    std::memset(backing, 0xCC, sizeof(backing));
+    unsigned char* unalignedDst = backing + 4;  // Not 8-byte aligned.
+    PoisonStackFrame();
+    VerifyUnalignedOutputBufferZeroInitialized(unalignedDst, 128);
+    for (size_t i = 0; i < 128; ++i) {
+        EXPECT_EQ(unalignedDst[i], 0u) << "unaligned OutputBuffer leaked byte at index " << i;
+    }
+
+    // 2. Aligned pointer must also be zero-initialized before use.
+    std::memset(backing, 0xDD, sizeof(backing));
+    {
+        OutputBuffer out(backing, 128);
+        const auto* outBytes = static_cast<const unsigned char*>(out.get());
+        ASSERT_EQ(outBytes, backing);
+        for (size_t i = 0; i < 128; ++i) {
+            EXPECT_EQ(outBytes[i], 0u) << "aligned OutputBuffer leaked byte at index " << i;
+        }
+        out.flush();
+    }
+}
+
+TEST(ReplyBufferZeroInitTest, RingStreamAllocAndAllocBufferZeroInitializeReusedMemory) {
+    std::vector<char> ringStorage(kAsgConsumerRingStorageSize, 0);
+    std::vector<char> auxBuffer(kAsgWriteBufferSize, 0);
+    auto info = MakeCreateInfo(ringStorage.data(), auxBuffer.data(), kAsgWriteBufferSize,
+                               kAsgWriteStepSize);
+    RingStream stream(info, 256);
+
+    // First allocation: poison with 0xA5 and flush.
+    unsigned char* buf1 = stream.alloc(128);
+    ASSERT_NE(buf1, nullptr);
+    std::memset(buf1, 0xA5, 128);
+    ASSERT_EQ(stream.flush(), 128);
+
+    // Second allocation reuses mWriteBuffer; must be zeroed.
+    unsigned char* buf2 = stream.alloc(128);
+    ASSERT_NE(buf2, nullptr);
+    for (size_t i = 0; i < 128; ++i) {
+        EXPECT_EQ(buf2[i], 0u) << "RingStream::alloc leaked stale byte at index " << i;
+    }
+
+    // Direct allocBuffer() must also zero-initialize.
+    std::memset(buf2, 0x5A, 128);
+    auto* rawBuf = static_cast<unsigned char*>(static_cast<IOStream&>(stream).allocBuffer(128));
+    ASSERT_NE(rawBuf, nullptr);
+    for (size_t i = 0; i < 128; ++i) {
+        EXPECT_EQ(rawBuf[i], 0u) << "RingStream::allocBuffer leaked stale byte at index " << i;
+    }
+}
+
+TEST(ReplyBufferZeroInitTest, ChannelStreamAllocBufferZeroInitializesReusedMemory) {
+    // ChannelStream::allocBuffer does not touch mChannel; passing nullptr isolates allocBuffer.
+    ChannelStream stream(nullptr, 256);
+    IOStream& io = stream;
+    auto* buf1 = static_cast<unsigned char*>(io.allocBuffer(128));
+    ASSERT_NE(buf1, nullptr);
+    std::memset(buf1, 0xA5, 128);
+
+    auto* buf2 = static_cast<unsigned char*>(io.allocBuffer(128));
+    ASSERT_NE(buf2, nullptr);
+    for (size_t i = 0; i < 128; ++i) {
+        EXPECT_EQ(buf2[i], 0u) << "ChannelStream::allocBuffer leaked stale byte at index " << i;
+    }
+}
+
+TEST(ReplyBufferZeroInitTest, TrivialStreamAllocAndAllocBufferZeroInitializeReusedMemory) {
+    vk::TrivialStream stream;
+    unsigned char* buf1 = stream.alloc(128);
+    ASSERT_NE(buf1, nullptr);
+    std::memset(buf1, 0xA5, 128);
+    stream.flush();
+
+    unsigned char* buf2 = stream.alloc(128);
+    ASSERT_NE(buf2, nullptr);
+    for (size_t i = 0; i < 128; ++i) {
+        EXPECT_EQ(buf2[i], 0u) << "TrivialStream::alloc leaked stale byte at index " << i;
+    }
+
+    std::memset(buf2, 0x5A, 128);
+    auto* rawBuf = static_cast<unsigned char*>(stream.allocBuffer(128));
+    ASSERT_NE(rawBuf, nullptr);
+    for (size_t i = 0; i < 128; ++i) {
+        EXPECT_EQ(rawBuf[i], 0u) << "TrivialStream::allocBuffer leaked stale byte at index " << i;
+    }
+}
+
+TEST(ReplyBufferZeroInitTest, VulkanStreamAllocZeroInitializesPooledAndLargeBuffers) {
+    vk::TrivialStream ioStream;
+    FeatureSet features = {};
+    vk::VulkanStream vkStream(&ioStream, features);
+
+    // Small pooled allocation: write 0xA5, clear pool, allocate again -> must be all zeros.
+    void* ptr1 = nullptr;
+    vkStream.alloc(&ptr1, 256);
+    ASSERT_NE(ptr1, nullptr);
+    std::memset(ptr1, 0xA5, 256);
+    vkStream.clearPool();
+
+    void* ptr2 = nullptr;
+    vkStream.alloc(&ptr2, 256);
+    ASSERT_NE(ptr2, nullptr);
+    const auto* bytes2 = static_cast<const unsigned char*>(ptr2);
+    for (size_t i = 0; i < 256; ++i) {
+        EXPECT_EQ(bytes2[i], 0u) << "VulkanStream::alloc leaked pooled byte at index " << i;
+    }
+    vkStream.clearPool();
 }
 
 }  // namespace

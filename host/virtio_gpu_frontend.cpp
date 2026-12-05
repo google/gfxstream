@@ -32,6 +32,9 @@
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
+#if defined(__ANDROID__)
+#include <android/hardware_buffer.h>
+#endif
 
 #include "frame_buffer.h"
 #include "gfxstream/host/address_space_operations.h"
@@ -485,6 +488,14 @@ int VirtioGpuFrontend::importResource(uint32_t res_handle,
                 close(static_cast<int>(import_handle->os_handle));
             }
 #endif
+#if defined(__ANDROID__)
+            if (import_handle->handle_type == STREAM_HANDLE_TYPE_PLATFORM_AHB &&
+                reinterpret_cast<void*>(static_cast<uintptr_t>(import_handle->os_handle)) !=
+                    nullptr) {
+                AHardwareBuffer_release(static_cast<AHardwareBuffer*>(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(import_handle->os_handle))));
+            }
+#endif
             return 0;
         }
         auto resourceOpt = VirtioGpuResource::Create(res_handle, import_handle, import_data);
@@ -696,6 +707,11 @@ void VirtioGpuFrontend::fillCaps(uint32_t set, void* caps) {
             capset->hasTraceAsyncCommand = 1;
             capset->hasSetMetadataCommand = 1;
             capset->hasGuestCapabilities = 1;
+            // Reply-less resets are not snapshot-recorded, so keep the synchronous path
+            // when snapshots are enabled.
+            if (!mFeatures.VulkanSnapshots.enabled()) {
+                capset->hasAsyncResets = 1;
+            }
 
             break;
         }

@@ -367,7 +367,6 @@ endfunction()
             Vulkan_unittests
             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
-
     file(GLOB Vulkan_unittests_datafiles "vulkan/testdata/*.png")
     add_custom_command(TARGET Vulkan_unittests POST_BUILD
                        COMMAND ${CMAKE_COMMAND} -E make_directory

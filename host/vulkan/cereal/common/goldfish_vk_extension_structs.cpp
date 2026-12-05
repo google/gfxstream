@@ -515,6 +515,11 @@ size_t goldfish_vk_extension_struct_size(VkStructureType rootType, const void* s
             return sizeof(VkPresentRegionsKHR);
         }
 #endif
+#ifdef VK_KHR_shader_bfloat16
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR: {
+            return sizeof(VkPhysicalDeviceShaderBfloat16FeaturesKHR);
+        }
+#endif
 #ifdef VK_KHR_pipeline_executable_properties
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR: {
             return sizeof(VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR);
@@ -540,6 +545,14 @@ size_t goldfish_vk_extension_struct_size(VkStructureType rootType, const void* s
         }
         case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_KHR: {
             return sizeof(VkSwapchainPresentScalingCreateInfoKHR);
+        }
+#endif
+#ifdef VK_KHR_cooperative_matrix
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
+            return sizeof(VkPhysicalDeviceCooperativeMatrixFeaturesKHR);
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: {
+            return sizeof(VkPhysicalDeviceCooperativeMatrixPropertiesKHR);
         }
 #endif
 #ifdef VK_KHR_maintenance7
@@ -878,6 +891,11 @@ size_t goldfish_vk_extension_struct_size(VkStructureType rootType, const void* s
             return sizeof(VkSamplerBorderColorComponentMappingCreateInfoEXT);
         }
 #endif
+#ifdef VK_EXT_non_seamless_cube_map
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT: {
+            return sizeof(VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT);
+        }
+#endif
 #ifdef VK_EXT_image_compression_control_swapchain
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_FEATURES_EXT: {
             return sizeof(VkPhysicalDeviceImageCompressionControlSwapchainFeaturesEXT);
@@ -1039,11 +1057,6 @@ size_t goldfish_vk_extension_struct_size(VkStructureType rootType, const void* s
         }
         case VK_STRUCTURE_TYPE_PERFORMANCE_QUERY_SUBMIT_INFO_KHR: {
             return sizeof(VkPerformanceQuerySubmitInfoKHR);
-        }
-#endif
-#ifdef VK_KHR_shader_bfloat16
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR: {
-            return sizeof(VkPhysicalDeviceShaderBfloat16FeaturesKHR);
         }
 #endif
 #ifdef VK_KHR_portability_subset
@@ -1249,14 +1262,6 @@ size_t goldfish_vk_extension_struct_size(VkStructureType rootType, const void* s
 #ifdef VK_KHR_internally_synchronized_queues
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR: {
             return sizeof(VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR);
-        }
-#endif
-#ifdef VK_KHR_cooperative_matrix
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
-            return sizeof(VkPhysicalDeviceCooperativeMatrixFeaturesKHR);
-        }
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: {
-            return sizeof(VkPhysicalDeviceCooperativeMatrixPropertiesKHR);
         }
 #endif
 #ifdef VK_KHR_compute_shader_derivatives
@@ -2361,11 +2366,6 @@ size_t goldfish_vk_extension_struct_size(VkStructureType rootType, const void* s
 #ifdef VK_VALVE_descriptor_set_host_mapping
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_SET_HOST_MAPPING_FEATURES_VALVE: {
             return sizeof(VkPhysicalDeviceDescriptorSetHostMappingFeaturesVALVE);
-        }
-#endif
-#ifdef VK_EXT_non_seamless_cube_map
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT: {
-            return sizeof(VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT);
         }
 #endif
 #ifdef VK_ARM_render_pass_striped

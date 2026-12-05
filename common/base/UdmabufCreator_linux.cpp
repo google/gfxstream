@@ -13,11 +13,12 @@
 // limitations under the License.
 
 #include <fcntl.h>
+#include <linux/dma-buf.h>
 #include <linux/udmabuf.h>
 #include <sys/ioctl.h>
-#include <sys/utsname.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 
@@ -26,55 +27,14 @@
 namespace gfxstream {
 namespace base {
 
-bool IsAndroidKernel6_6() {
-    int ret;
-    int major = 0;
-    int minor = 0;
-    struct utsname uname_data;
-
-    ret = uname(&uname_data);
-    if (ret < 0) {
+bool HasUdmabufDevice() {
+    int fd = open("/dev/udmabuf", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
         return false;
     }
-
-    // Expects a format like "X.Y.Z-something" or "X.Y-something"
-    std::string kernelVersion = uname_data.release;
-
-    size_t firstDot = kernelVersion.find('.');
-    if (firstDot == std::string::npos) {
-        return false;
-    }
-
-    size_t secondDot = kernelVersion.find('.', firstDot + 1);
-    major = std::stoi(kernelVersion.substr(0, firstDot));
-    if (secondDot != std::string::npos) {
-        minor = std::stoi(kernelVersion.substr(firstDot + 1, secondDot - (firstDot + 1)));
-    } else {
-        // If no second dot, it might be X.Y-something
-        // We need to find the end of the minor version number, which is
-        // usually before a hyphen or a space.
-        size_t endOfMinor = kernelVersion.find_first_not_of("0123456789", firstDot + 1);
-        if (endOfMinor == std::string::npos) {
-            minor = std::stoi(kernelVersion.substr(firstDot + 1));
-        } else {
-            minor = std::stoi(kernelVersion.substr(firstDot + 1, endOfMinor - (firstDot + 1)));
-        }
-    }
-
-    // udmabuf only needed on certain platforms
-#if !defined(__ANDROID__)
-    return false;
-#endif
-
-    // udmabuf only needed on 6.6 kernel
-    if (major != 6 || minor != 6) {
-        return false;
-    }
-
+    close(fd);
     return true;
 }
-
-bool HasUdmabufDevice() { return access("/dev/udmabuf", F_OK) == 0; }
 
 UdmabufCreator::UdmabufCreator() {}
 
@@ -102,6 +62,24 @@ std::optional<DescriptorType> UdmabufCreator::handleFromSharedMemory(SharedMemor
     DescriptorType udmabuf = ioctl(*mOsHandleCreator.get(), UDMABUF_CREATE, &create);
     if (udmabuf < 0) {
         return std::nullopt;
+    }
+
+    // UDMABUF_CREATE faults in zero-initialized memfd pages via the CPU, which
+    // can leave dirty zero cache lines in CPU caches on non-IO-coherent hosts.
+    // Clean those lines to DRAM before device use so later CPU cache evictions
+    // cannot overwrite GPU/DMA writes with stale zero cache lines.
+    auto syncDmaBuf = [udmabuf](uint64_t flags) {
+        struct dma_buf_sync sync = {
+            .flags = flags,
+        };
+        int ret = 0;
+        do {
+            ret = ioctl(udmabuf, DMA_BUF_IOCTL_SYNC, &sync);
+        } while (ret < 0 && errno == EINTR);
+        return ret;
+    };
+    if (syncDmaBuf(DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) == 0) {
+        syncDmaBuf(DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     }
 
     std::optional<DescriptorType> descriptorOpt = std::make_optional(udmabuf);

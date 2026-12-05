@@ -21,6 +21,8 @@
 #include <vulkan/vulkan.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -37,6 +39,7 @@
 #include "device_lost_helper.h"
 #include "display_vk.h"
 #include "external_memory.h"
+#include "gfxstream/ManagedDescriptor.h"
 #include "gfxstream/Optional.h"
 #include "gfxstream/ThreadAnnotations.h"
 #include "gfxstream/host/GfxApiLogger.h"
@@ -129,6 +132,8 @@ struct CachedAhbLayout {
 bool IsDeferredLayoutAhbSupported(const VkImageCreateInfo* imageCreateInfo);
 #endif
 
+std::optional<ExternalHandleInfo> dupExternalMemory(std::optional<ExternalHandleInfo> handleInfo);
+
 // Global state that holds a global Vulkan instance along with globally
 // exported memory allocations + images. This is in order to service things
 // like AndroidHardwareBuffer/FuchsiaImagePipeHandle. Each such allocation is
@@ -190,11 +195,15 @@ class VkEmulation {
 
     bool supportsDmaBuf() const;
 
+    bool supportsDrmFormatModifier() const;
+
     bool supportsExternalMemoryHostProperties() const;
 
     bool isSwapchainEnabled() const;
 
     bool isLavapipe() const;
+    bool isImg() const;
+    bool isArm() const;
 
     bool isShaderFloatControls2Disabled() const;
 
@@ -255,6 +264,8 @@ class VkEmulation {
     void onVkDeviceLost();
 
     VkExternalMemoryHandleTypeFlagBits getDefaultExternalMemoryHandleType();
+    VkExternalMemoryHandleTypeFlagBits getExternalMemoryHandleTypeForFormat(VkFormat format) const;
+    std::optional<VkImageTiling> getDmaBufFallbackTilingForFormat(VkFormat format) const;
 
     void appendExternalMemoryModeDeviceExtensions(std::vector<const char*>& outDeviceExtensions);
     ExternalMemory::Mode getExternalMemoryMode() const;
@@ -274,6 +285,17 @@ class VkEmulation {
     bool getColorBufferAllocationInfo(uint32_t colorBufferHandle, VkDeviceSize* outSize,
                                       uint32_t* outMemoryTypeIndex, bool* outMemoryIsDedicatedAlloc,
                                       void** outMappedPtr);
+    // Like getColorBufferAllocationInfo(), but if the ColorBuffer is not registered yet,
+    // blocks the calling thread for up to `timeout` until importColorBuffer() adds it.
+    // Returns false on timeout, or without waiting further once setShuttingDown() has run.
+    bool waitForImportedColorBufferAllocationInfo(uint32_t colorBufferHandle, VkDeviceSize* outSize,
+                                                  uint32_t* outMemoryTypeIndex,
+                                                  bool* outMemoryIsDedicatedAlloc,
+                                                  void** outMappedPtr,
+                                                  std::chrono::milliseconds timeout);
+    // Marks this VkEmulation as shutting down (one-way) and wakes every thread blocked in
+    // waitForImportedColorBufferAllocationInfo().
+    void setShuttingDown();
 
     std::unique_ptr<VkImageCreateInfo> generateColorBufferVkImageCreateInfo(VkFormat format,
                                                                             uint32_t width,
@@ -393,6 +415,8 @@ class VkEmulation {
 
         bool glExported = false;
         bool externalMemoryCompatible = false;
+        bool useDmaBufBacking = false;
+        bool dmaBufExportable = false;
 
         VulkanMode vulkanMode = VulkanMode::Default;
     };
@@ -428,6 +452,12 @@ class VkEmulation {
     };
 
     std::optional<ExternalHandleInfo> dupColorBufferExtMemoryHandle(uint32_t colorBufferHandle);
+#if defined(__ANDROID__)
+    // Like dupColorBufferExtMemoryHandle(), but acquires an AHardwareBuffer reference while
+    // holding mMutex for STREAM_HANDLE_TYPE_PLATFORM_AHB handles. Callers must release the
+    // returned AHardwareBuffer reference once import completes.
+    std::optional<ExternalHandleInfo> acquireColorBufferExtMemoryHandle(uint32_t colorBufferHandle);
+#endif
     void* getColorBufferHostPointer(uint32_t colorBuffer);
 #ifdef __APPLE__
     MTLResource_id getColorBufferMetalMemoryHandle(uint32_t colorBufferHandle);
@@ -543,12 +573,6 @@ class VkEmulation {
     std::optional<host::RepresentativeColorBufferMemoryTypeInfo>
     findRepresentativeColorBufferMemoryTypeIndexLocked() REQUIRES(mMutex);
 
-    // Populates format and image support properties for a given ImageSupportInfo.
-    // Precondition: sVkEmulation instance has been created and device caps known.
-    // Returns false if the query failed.
-    bool populateImageFormatExternalMemorySupportInfo(VulkanDispatch* vk, VkPhysicalDevice physdev,
-                                                      ImageSupportInfo* info);
-
     struct DeviceSupportInfo {
         bool hasGraphicsQueueFamily = false;
         bool hasComputeQueueFamily = false;
@@ -586,6 +610,8 @@ class VkEmulation {
         std::optional<VkPhysicalDeviceRobustness2FeaturesEXT> robustness2Features;
     };
 
+    std::optional<uint32_t> findValidMemoryTypeIndex(uint32_t requiredMemoryTypeBits,
+                                                     VkMemoryPropertyFlags memoryProperty = 0) const;
     uint32_t getValidMemoryTypeIndex(uint32_t requiredMemoryTypeBits,
                                      VkMemoryPropertyFlags memoryProperty = 0);
 
@@ -624,6 +650,17 @@ class VkEmulation {
 
     void freeExternalMemoryLocked(VulkanDispatch* vk, ExternalMemoryInfo* info) REQUIRES(mMutex);
 
+#ifdef __ANDROID__
+    struct PreparedUdmabufImport {
+        gfxstream::base::ManagedDescriptor importFd;
+        gfxstream::base::ManagedDescriptor exportFd;
+        VkDeviceSize size = 0;
+        uint32_t memoryTypeIndex = 0;
+    };
+    std::optional<PreparedUdmabufImport> prepareUdmabufDmaBufImportLocked(
+        VulkanDispatch* vk, ColorBufferInfo* cbInfoPtr, VkDeviceSize minSize);
+#endif
+
     bool readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int pixelsWidth,
                                         int pixelsHeight, GFXSTREAM_ROTATION pixelsRotation,
                                         const Rect& rect, GfxstreamFormat pixelsFormat,
@@ -638,6 +675,8 @@ class VkEmulation {
     void setFeatures(const gfxstream::host::FeatureSet& features);
 
     std::mutex mMutex;
+    std::condition_variable mImportCv;
+    bool mShuttingDown GUARDED_BY(mMutex) = false;
 
     gfxstream::host::GlobalState* m_globalState = nullptr;
 

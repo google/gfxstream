@@ -60,6 +60,9 @@ private:
     gfxstream::host::SharedLibrary* m_GL2library;
     GLenum m_pendingError = GL_NO_ERROR;
 
+    static void s_onUnsupportedOpcode(void *self, const char *opcodeName);
+    static void s_onInvalidParam(void *self, const char *opcodeName);
+    static void s_onOutOfMemory(void *self, const char *opcodeName);
     static void *s_getProc(const char *name, void *userData);
     static GLenum gles2_APIENTRY s_glGetError(void *self);
     static void gles2_APIENTRY s_glGetCompressedTextureFormats(void *self, int count, GLint *formats);

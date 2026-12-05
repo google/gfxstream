@@ -143,6 +143,66 @@ TEST_F(ExternalFencePoolTest, poolSkipsFencesThatCannotBeReused) {
     EXPECT_EQ(VK_NULL_HANDLE, mPool.pop(&createInfo, canReuse));
 }
 
+TEST_F(ExternalFencePoolTest, poolReuseIdleUnsignaledFenceWithoutReset) {
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, _)).Times(0);
+    EXPECT_CALL(mMockDispatch, vkResetFences(_, _, _)).Times(0);
+
+    VkFence fence = reinterpret_cast<VkFence>(0x1234'0000);
+    VkFenceCreateInfo createInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = 0,
+        .flags = 0,
+    };
+    mPool.add(fence, ExternalFencePool<MockDispatch>::PooledFenceState::kIdleUnsignaled);
+
+    EXPECT_EQ(fence, mPool.pop(&createInfo));
+    EXPECT_EQ(VK_NULL_HANDLE, mPool.pop(&createInfo));
+}
+
+TEST_F(ExternalFencePoolTest, poolIdleUnsignaledFenceNotReusedAsSignaled) {
+    VkFence idleFence = reinterpret_cast<VkFence>(0x1234'0000);
+    VkFence signaledFence = reinterpret_cast<VkFence>(0x2234'0000);
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, idleFence)).Times(0);
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, signaledFence)).WillOnce(Return(VK_SUCCESS));
+    EXPECT_CALL(mMockDispatch, vkResetFences(_, _, _)).Times(0);
+
+    VkFenceCreateInfo signaledCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = 0,
+        .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+    };
+    mPool.add(idleFence, ExternalFencePool<MockDispatch>::PooledFenceState::kIdleUnsignaled);
+    mPool.add(signaledFence, ExternalFencePool<MockDispatch>::PooledFenceState::kPendingOrSignaled);
+
+    EXPECT_EQ(signaledFence, mPool.pop(&signaledCreateInfo));
+    EXPECT_EQ(VK_NULL_HANDLE, mPool.pop(&signaledCreateInfo));
+}
+
+TEST_F(ExternalFencePoolTest, poolIdleUnsignaledRespectsCanReuseAndPreferredForUnsignaled) {
+    VkFence pinnedIdle = reinterpret_cast<VkFence>(0x1234'0000);
+    VkFence freeIdle = reinterpret_cast<VkFence>(0x2234'0000);
+    VkFence signaledFence = reinterpret_cast<VkFence>(0x3234'0000);
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, _)).Times(0);
+    EXPECT_CALL(mMockDispatch, vkResetFences(_, _, _)).Times(0);
+
+    mPool.add(signaledFence, ExternalFencePool<MockDispatch>::PooledFenceState::kPendingOrSignaled);
+    mPool.add(pinnedIdle, ExternalFencePool<MockDispatch>::PooledFenceState::kIdleUnsignaled);
+    mPool.add(freeIdle, ExternalFencePool<MockDispatch>::PooledFenceState::kIdleUnsignaled);
+
+    bool unpin = false;
+    auto canReuse = [&](VkFence candidate) { return unpin || candidate != pinnedIdle; };
+    VkFenceCreateInfo createInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = 0,
+        .flags = 0,
+    };
+
+    EXPECT_EQ(freeIdle, mPool.pop(&createInfo, canReuse));
+
+    unpin = true;
+    EXPECT_EQ(pinnedIdle, mPool.pop(&createInfo, canReuse));
+}
+
 TEST_F(ExternalFencePoolTest, poolPopAll) {
     VkFence fence1 = reinterpret_cast<VkFence>(0x1234'0000);
     VkFence fence2 = reinterpret_cast<VkFence>(0x2234'0000);

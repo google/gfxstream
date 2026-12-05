@@ -1657,6 +1657,13 @@ class VkDecoderSnapshot {
                                      VkResult input_result, VkDevice device,
                                      const VkReleaseSwapchainImagesInfoKHR* pReleaseInfo);
 #endif
+#ifdef VK_KHR_cooperative_matrix
+    void vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+        gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
+        const uint8_t* apiCallPacket, size_t apiCallPacketSize, VkResult input_result,
+        VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount,
+        VkCooperativeMatrixPropertiesKHR* pProperties);
+#endif
 #ifdef VK_KHR_line_rasterization
     void vkCmdSetLineStippleKHR(gfxstream::base::BumpPool* pool,
                                 VkSnapshotApiCallHandle apiCallHandle, const uint8_t* apiCallPacket,
@@ -2152,6 +2159,24 @@ class VkDecoderSnapshot {
                                        VkSnapshotApiCallHandle apiCallHandle,
                                        const uint8_t* apiCallPacket, size_t apiCallPacketSize,
                                        const VkDebugMetadataGOOGLE* pDebugMetadata);
+    void vkResetFencesAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                  VkSnapshotApiCallHandle apiCallHandle,
+                                  const uint8_t* apiCallPacket, size_t apiCallPacketSize,
+                                  VkDevice device, uint32_t fenceCount, const VkFence* pFences);
+    void vkResetCommandPoolAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                       VkSnapshotApiCallHandle apiCallHandle,
+                                       const uint8_t* apiCallPacket, size_t apiCallPacketSize,
+                                       VkDevice device, VkCommandPool commandPool,
+                                       VkCommandPoolResetFlags flags);
+    void vkResetDescriptorPoolAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                          VkSnapshotApiCallHandle apiCallHandle,
+                                          const uint8_t* apiCallPacket, size_t apiCallPacketSize,
+                                          VkDevice device, VkDescriptorPool descriptorPool,
+                                          VkDescriptorPoolResetFlags flags);
+    void vkResetEventAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                 VkSnapshotApiCallHandle apiCallHandle,
+                                 const uint8_t* apiCallPacket, size_t apiCallPacketSize,
+                                 VkDevice device, VkEvent event);
 #endif
    private:
     class Impl;

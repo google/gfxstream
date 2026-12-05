@@ -14,6 +14,7 @@
 
 package {
     default_applicable_licenses: ["hardware_google_gfxstream_license"],
+    default_team: "trendy_team_android_developer_tools",
 }
 
 // Run with `atest --host GfxstreamEnd2EndTests`

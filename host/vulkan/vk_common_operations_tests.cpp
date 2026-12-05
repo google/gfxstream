@@ -16,10 +16,17 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
+
+#if !defined(_WIN32) && !defined(__ANDROID__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "gfxstream/BumpPool.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
@@ -107,6 +114,29 @@ TEST_F(VkEmulationBufferTransferTest, AllowsInRangeTransfers) {
     EXPECT_TRUE(mVkEmu->readBufferToBytes(kBufferHandle, 0, kBufferSize, scratch.data()));
     EXPECT_TRUE(mVkEmu->readBufferToBytes(kBufferHandle, kBufferSize / 2, kBufferSize / 2,
                                           scratch.data()));
+
+    mVkEmu->teardownVkBuffer(kBufferHandle);
+}
+
+TEST_F(VkEmulationBufferTransferTest, RoundTripsUnalignedBufferTransferSizes) {
+    // Sizes that are not multiples of typical nonCoherentAtomSize (64) must not trigger
+    // VUID-VkMappedMemoryRange-size-01390 during staging flush/invalidate.
+    constexpr uint64_t kBufferSize = 65536;
+    constexpr uint32_t kBufferHandle = 9;
+    ASSERT_TRUE(mVkEmu->setupVkBuffer(kBufferSize, kBufferHandle, /*vulkanOnly=*/true));
+
+    for (uint64_t transferSize : {1ULL, 17ULL, 63ULL, 53400ULL}) {
+        std::vector<uint8_t> src(kBufferSize, 0);
+        for (uint64_t i = 0; i < transferSize; ++i) {
+            src[i] = static_cast<uint8_t>((i * 31 + transferSize) & 0xff);
+        }
+        std::vector<uint8_t> dst(kBufferSize, 0);
+
+        EXPECT_TRUE(mVkEmu->updateBufferFromBytes(kBufferHandle, 0, transferSize, src.data()));
+        EXPECT_TRUE(mVkEmu->readBufferToBytes(kBufferHandle, 0, transferSize, dst.data()));
+        EXPECT_EQ(std::memcmp(src.data(), dst.data(), transferSize), 0)
+            << "Mismatch for transferSize=" << transferSize;
+    }
 
     mVkEmu->teardownVkBuffer(kBufferHandle);
 }
@@ -237,6 +267,65 @@ VulkanDispatch MakeGlobalOnlyDispatch(const VulkanDispatch& fullVk) {
     globalOnlyVk.vkEnumerateInstanceLayerProperties = fullVk.vkEnumerateInstanceLayerProperties;
     globalOnlyVk.vkGetInstanceProcAddr = fullVk.vkGetInstanceProcAddr;
     return globalOnlyVk;
+}
+
+// VkEmulation::create() must use the features chosen by the client as they are: clients (e.g. the
+// emulator launcher) decide which features are needed for a host, such as VulkanAllocateHostMemory
+// to keep host visible memory page aligned.
+class VkEmulationFeaturesTest : public ::testing::Test {
+   protected:
+    static void SetUpTestSuite() {
+        ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+            << "Failed to configure graphics test environment";
+    }
+
+    // The configuration of the virtio-gpu path: no GlDirectMem, ExternalBlob or SystemBlob.
+    static gfxstream::host::FeatureSet VirtioGpuFeatures() {
+        gfxstream::host::FeatureSet features;
+        features.VirtioGpuNext.setEnabled(true);
+        // Features that are not booleans.
+        EXPECT_TRUE(
+            features.processFeatureString("GuestVulkanMaxApiVersion:1.3.0", "Set by the client"));
+        features.VulkanMaxSafeHeapSize.setValue(4ULL * 1024 * 1024 * 1024);
+        return features;
+    }
+
+    // Compares every feature of the feature set, whatever its type, by its readable value and
+    // its reason.
+    static void ExpectSameFeatures(const gfxstream::host::FeatureSet& expected,
+                                   const gfxstream::host::FeatureSet& actual) {
+        ASSERT_FALSE(expected.map.empty());
+        ASSERT_EQ(expected.map.size(), actual.map.size());
+        for (const auto& [name, expectedInfo] : expected.map) {
+            SCOPED_TRACE(name);
+            const auto actualIt = actual.map.find(name);
+            ASSERT_NE(actualIt, actual.map.end());
+            EXPECT_EQ(expectedInfo->getValueReadable(), actualIt->second->getValueReadable());
+            EXPECT_EQ(expectedInfo->getReason(), actualIt->second->getReason());
+        }
+    }
+};
+
+TEST_F(VkEmulationFeaturesTest, UsesClientFeaturesUnchanged) {
+    // The virtio-gpu configuration, without and with VulkanAllocateHostMemory.
+    std::vector<gfxstream::host::FeatureSet> clientFeatures;
+    clientFeatures.push_back(VirtioGpuFeatures());
+    ASSERT_FALSE(clientFeatures.back().VulkanAllocateHostMemory.enabled());
+    clientFeatures.push_back(VirtioGpuFeatures());
+    clientFeatures.back().VulkanAllocateHostMemory.setEnabled(true);
+
+    for (const gfxstream::host::FeatureSet& features : clientFeatures) {
+        SCOPED_TRACE(std::string("VulkanAllocateHostMemory ") +
+                     features.VulkanAllocateHostMemory.getValueReadable());
+        VulkanDispatch* vk =
+            vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+        ASSERT_NE(vk, nullptr);
+
+        std::unique_ptr<VkEmulation> vkEmu = VkEmulation::create(vk, {}, features);
+        ASSERT_NE(vkEmu, nullptr);
+
+        ExpectSameFeatures(features, vkEmu->getFeatures());
+    }
 }
 
 TEST(VkEmulationDirectIcdDispatchTest, CreateAndTeardownEmulationWithGlobalOnlyDispatch) {
@@ -409,6 +498,109 @@ TEST(VkEmulationDirectIcdDispatchTest, InstanceUpgradeFailureDoesNotDoubleDestro
     EXPECT_EQ(sCreateInstanceCalls, 2);
     EXPECT_EQ(sDestroyInstanceCalls, 1);
 }
+
+TEST_F(VkEmulationBufferTransferTest, WaitForImportedColorBufferTimesOutAndWakesOnShutdown) {
+    constexpr uint32_t kMissingHandle = 9999;
+    VkDeviceSize size = 0;
+    uint32_t memType = 0;
+    bool dedicated = false;
+    void* mapped = nullptr;
+
+    // Missing ColorBuffer returns false after a short timeout.
+    EXPECT_FALSE(mVkEmu->waitForImportedColorBufferAllocationInfo(
+        kMissingHandle, &size, &memType, &dedicated, &mapped, std::chrono::milliseconds(5)));
+
+    // Calling setShuttingDown() wakes a blocked waiter immediately well before a long timeout.
+    const auto start = std::chrono::steady_clock::now();
+    std::thread shutdownThread([this]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        mVkEmu->setShuttingDown();
+    });
+    EXPECT_FALSE(mVkEmu->waitForImportedColorBufferAllocationInfo(
+        kMissingHandle, &size, &memType, &dedicated, &mapped, std::chrono::milliseconds(5000)));
+    shutdownThread.join();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(elapsed, std::chrono::milliseconds(1000));
+
+    // Subsequent waits after shutdown return immediately without blocking.
+    const auto postStart = std::chrono::steady_clock::now();
+    EXPECT_FALSE(mVkEmu->waitForImportedColorBufferAllocationInfo(
+        kMissingHandle, &size, &memType, &dedicated, &mapped, std::chrono::milliseconds(5000)));
+    EXPECT_LT(std::chrono::steady_clock::now() - postStart, std::chrono::milliseconds(500));
+}
+
+#if !defined(_WIN32) && !defined(__ANDROID__)
+TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWakesWaiterAndRejectsDuplicateHandle) {
+    constexpr uint32_t kImportedHandle = 10001;
+    constexpr uint64_t kImportedSize = 4096;
+
+    int pipeFds[2] = {-1, -1};
+    ASSERT_EQ(pipe(pipeFds), 0);
+    close(pipeFds[1]);
+
+    const VulkanInfo vkInfo = mVkEmu->getVulkanInfo(/*memoryTypeIndex=*/0);
+    struct stream_renderer_import_data importData = {};
+    importData.flags =
+        STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    importData.info_3d.width = 16;
+    importData.info_3d.height = 16;
+    importData.info_3d.drm_fourcc = DRM_FORMAT_ABGR8888;
+    importData.info_3d.strides[0] = 16 * 4;
+    importData.info_vulkan.memory_index = vkInfo.memoryIndex;
+    std::memcpy(importData.info_vulkan.device_id.device_uuid, vkInfo.deviceUUID,
+                sizeof(importData.info_vulkan.device_id.device_uuid));
+    std::memcpy(importData.info_vulkan.device_id.driver_uuid, vkInfo.driverUUID,
+                sizeof(importData.info_vulkan.device_id.driver_uuid));
+    importData.size = kImportedSize;
+
+    struct stream_renderer_handle importHandle = {
+        .os_handle = pipeFds[0],
+        .handle_type = STREAM_HANDLE_TYPE_MEM_DMABUF,
+    };
+
+    bool importSucceeded = false;
+    const auto start = std::chrono::steady_clock::now();
+    std::thread importThread([this, &importHandle, &importData, &importSucceeded]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        importSucceeded = mVkEmu->importColorBuffer(kImportedHandle, &importHandle, &importData);
+    });
+
+    VkDeviceSize size = 0;
+    uint32_t memType = ~0u;
+    bool dedicated = true;
+    void* mapped = nullptr;
+    const bool found = mVkEmu->waitForImportedColorBufferAllocationInfo(
+        kImportedHandle, &size, &memType, &dedicated, &mapped, std::chrono::milliseconds(5000));
+    importThread.join();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    if (!importSucceeded) {
+        close(pipeFds[0]);
+    }
+    ASSERT_TRUE(importSucceeded);
+    EXPECT_TRUE(found);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(1000));
+    EXPECT_EQ(size, kImportedSize);
+    EXPECT_EQ(memType, vkInfo.memoryIndex);
+    EXPECT_FALSE(dedicated);
+
+    // Importing an already-existing ColorBuffer handle must be rejected without taking ownership.
+    int dupPipeFds[2] = {-1, -1};
+    EXPECT_EQ(pipe(dupPipeFds), 0);
+    if (dupPipeFds[0] >= 0) {
+        close(dupPipeFds[1]);
+        struct stream_renderer_handle dupHandle = {
+            .os_handle = dupPipeFds[0],
+            .handle_type = STREAM_HANDLE_TYPE_MEM_DMABUF,
+        };
+        EXPECT_FALSE(mVkEmu->importColorBuffer(kImportedHandle, &dupHandle, &importData));
+        EXPECT_NE(fcntl(dupPipeFds[0], F_GETFD), -1);
+        close(dupPipeFds[0]);
+    }
+
+    EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kImportedHandle));
+}
+#endif
 
 }  // namespace
 }  // namespace vk

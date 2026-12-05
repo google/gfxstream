@@ -25,7 +25,6 @@ namespace host {
 namespace vk {
 namespace {
 
-#if defined(__APPLE__)
 // The first device local type, if every type is host visible.
 std::optional<uint32_t> FindDeviceLocalMemoryTypeIfAllAreHostVisible(
     const VkPhysicalDeviceMemoryProperties& memoryProperties) {
@@ -41,7 +40,6 @@ std::optional<uint32_t> FindDeviceLocalMemoryTypeIfAllAreHostVisible(
     }
     return deviceLocalIndex;
 }
-#endif
 
 // The host memory type to allocate from instead of the given one with the
 // VulkanAllocateUncachedHostVisibleAsCached feature.
@@ -208,7 +206,6 @@ EmulatedPhysicalDeviceMemoryProperties::EmulatedPhysicalDeviceMemoryProperties(
         });
     }
 
-#if defined(__APPLE__)
     const std::optional<uint32_t> hostDeviceLocalIndex =
         features.SystemBlob.enabled()
             ? FindDeviceLocalMemoryTypeIfAllAreHostVisible(hostMemoryProperties)
@@ -224,12 +221,11 @@ EmulatedPhysicalDeviceMemoryProperties::EmulatedPhysicalDeviceMemoryProperties(
                                      .hostMemoryTypeIndex = *hostDeviceLocalIndex,
                                      .memoryType = memoryType,
                                  });
-        mGuestAppleSystemBlobMemoryTypeIndex = index;
+        mGuestSystemBlobImageMemoryTypeIndex = index;
         if (index <= mGuestColorBufferMemoryTypeIndex) {
             mGuestColorBufferMemoryTypeIndex++;
         }
     }
-#endif
 
     // If enabled, reserve an additional memory type for AHB backed buffers and images
     // so that the host can control its memory properties. This ensures that the guest
@@ -255,9 +251,9 @@ EmulatedPhysicalDeviceMemoryProperties::EmulatedPhysicalDeviceMemoryProperties(
                                      .memoryType = memoryType,
                                  });
         mGuestColorBufferMemoryTypeIndex = index;
-        if (mGuestAppleSystemBlobMemoryTypeIndex &&
-            index <= *mGuestAppleSystemBlobMemoryTypeIndex) {
-            ++*mGuestAppleSystemBlobMemoryTypeIndex;
+        if (mGuestSystemBlobImageMemoryTypeIndex &&
+            index <= *mGuestSystemBlobImageMemoryTypeIndex) {
+            ++*mGuestSystemBlobImageMemoryTypeIndex;
         }
     }
 
@@ -303,7 +299,7 @@ EmulatedPhysicalDeviceMemoryProperties::getHostMemoryInfoFromGuestMemoryTypeInde
     uint32_t hostMemoryTypeIndex = mGuestMemoryTypes[guestMemoryTypeIndex].hostMemoryTypeIndex;
 
     // The host type with its host visibility withheld, so no host visible emulation.
-    if (guestMemoryTypeIndex == mGuestAppleSystemBlobMemoryTypeIndex) {
+    if (guestMemoryTypeIndex == mGuestSystemBlobImageMemoryTypeIndex) {
         return HostMemoryInfo{
             .index = hostMemoryTypeIndex,
             .memoryType = mGuestMemoryProperties.memoryTypes[guestMemoryTypeIndex],
@@ -338,13 +334,14 @@ void EmulatedPhysicalDeviceMemoryProperties::transformToGuestMemoryRequirements(
 void EmulatedPhysicalDeviceMemoryProperties::transformToGuestImageMemoryRequirements(
     VkImageTiling tiling, VkMemoryRequirements* memoryRequirements) const {
     transformToGuestMemoryRequirements(memoryRequirements);
-    if (tiling == VK_IMAGE_TILING_LINEAR || !mGuestAppleSystemBlobMemoryTypeIndex) {
+    if (tiling == VK_IMAGE_TILING_LINEAR || tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+        !mGuestSystemBlobImageMemoryTypeIndex) {
         return;
     }
 
     // The type is set only when the host allows the host type behind it, so a tiled image
     // is left that alone; without it, what the host allows is better than nothing.
-    const uint32_t tiledMemoryTypeBit = 1u << *mGuestAppleSystemBlobMemoryTypeIndex;
+    const uint32_t tiledMemoryTypeBit = 1u << *mGuestSystemBlobImageMemoryTypeIndex;
     if (memoryRequirements->memoryTypeBits & tiledMemoryTypeBit) {
         memoryRequirements->memoryTypeBits = tiledMemoryTypeBit;
     }
@@ -364,6 +361,88 @@ void EmulatedPhysicalDeviceMemoryProperties::clampMemoryBudgetToGuestHeapSizes(
             budgetProps->heapUsage[i] = heapSize;
         }
     }
+}
+
+void configureAndroidHostMemoryTransport(gfxstream::host::FeatureSet* features,
+                                         bool supportsExternalMemoryHost, bool canUseUdmabuf,
+                                         bool hostCpuCacheCoherent) {
+    if (!features || !features->VirtioGpuNext.enabled() || features->GlDirectMem.enabled()) {
+        return;
+    }
+
+    const auto isOverridden = [](const gfxstream::host::FeatureInfoBase& feature) {
+        return feature.getReason() == gfxstream::host::kRendererFeaturesOverrideReason;
+    };
+
+    const bool systemBlobOverridden = isOverridden(features->SystemBlob);
+    const bool udmabufOverridden = isOverridden(features->VulkanAllocateHostVisibleAsUdmabuf);
+    const bool externalBlobOverridden = isOverridden(features->ExternalBlob);
+    const bool externalBlobDisabledByOverride =
+        externalBlobOverridden && !features->ExternalBlob.enabled();
+
+    if (externalBlobDisabledByOverride) {
+        if (!systemBlobOverridden) {
+            features->SystemBlob.setEnabled(false);
+            features->SystemBlob.setReason("Disabled because ExternalBlob is disabled");
+        }
+        if (!udmabufOverridden) {
+            features->VulkanAllocateHostVisibleAsUdmabuf.setEnabled(false);
+            features->VulkanAllocateHostVisibleAsUdmabuf.setReason(
+                "Disabled because ExternalBlob is disabled");
+        }
+    } else if (!udmabufOverridden &&
+               (features->SystemBlob.enabled() ||
+                (!systemBlobOverridden && hostCpuCacheCoherent && supportsExternalMemoryHost))) {
+        if (!features->SystemBlob.enabled()) {
+            features->SystemBlob.setEnabled(true);
+            features->SystemBlob.setReason("Host supports VK_EXT_external_memory_host");
+        }
+        features->VulkanAllocateHostVisibleAsUdmabuf.setEnabled(false);
+        features->VulkanAllocateHostVisibleAsUdmabuf.setReason("Replaced by SystemBlob");
+    } else if (!udmabufOverridden) {
+        features->VulkanAllocateHostVisibleAsUdmabuf.setEnabled(canUseUdmabuf);
+        features->VulkanAllocateHostVisibleAsUdmabuf.setReason(
+            canUseUdmabuf ? "Host uses udmabuf for guest-mappable blobs"
+                          : "Host does not support VK_EXT_external_memory_host or dmabuf");
+    } else if (features->VulkanAllocateHostVisibleAsUdmabuf.enabled() && !systemBlobOverridden) {
+        features->SystemBlob.setEnabled(false);
+        features->SystemBlob.setReason("Overridden by VulkanAllocateHostVisibleAsUdmabuf");
+    } else if (!systemBlobOverridden && hostCpuCacheCoherent && supportsExternalMemoryHost) {
+        features->SystemBlob.setEnabled(true);
+        features->SystemBlob.setReason("Host supports VK_EXT_external_memory_host");
+    }
+
+    if (!externalBlobOverridden &&
+        (features->SystemBlob.enabled() ||
+         features->VulkanAllocateHostVisibleAsUdmabuf.enabled())) {
+        features->ExternalBlob.setEnabled(true);
+        features->ExternalBlob.setReason(
+            features->SystemBlob.enabled() ? "Required by SystemBlob"
+                                           : "Required by VulkanAllocateHostVisibleAsUdmabuf");
+    }
+
+    if (!isOverridden(features->VulkanDisableCoherentMemoryAndEmulate)) {
+        features->VulkanDisableCoherentMemoryAndEmulate.setEnabled(!hostCpuCacheCoherent);
+        features->VulkanDisableCoherentMemoryAndEmulate.setReason(
+            hostCpuCacheCoherent ? "Host maintains CPU/GPU cache coherency"
+                                 : "Host requires coherent memory emulation");
+    }
+}
+
+VkMemoryPropertyFlags FilterCompatibleMemoryPropertyFlags(
+    const VkPhysicalDeviceMemoryProperties& memProps, uint32_t requiredMemoryTypeBits,
+    VkMemoryPropertyFlags desiredPropertyFlags) {
+    if (desiredPropertyFlags == 0) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < memProps.memoryTypeCount && i < VK_MAX_MEMORY_TYPES; ++i) {
+        if ((requiredMemoryTypeBits & (1u << i)) != 0 &&
+            (memProps.memoryTypes[i].propertyFlags & desiredPropertyFlags) ==
+                desiredPropertyFlags) {
+            return desiredPropertyFlags;
+        }
+    }
+    return 0;
 }
 
 }  // namespace vk

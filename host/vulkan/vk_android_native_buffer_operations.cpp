@@ -95,17 +95,6 @@ void AndroidNativeBufferInfo::QsriWaitFencePool::returnFence(VkFence fence) {
     mAvailableFences.push_back(fence);
 }
 
-static bool parseAndroidNativeBufferInfo(const VkImageCreateInfo* pCreateInfo,
-                                         AndroidNativeBufferInfo* info_out) {
-    // Look through the extension chain.
-    const void* curr_pNext = pCreateInfo->pNext;
-    if (!curr_pNext) return false;
-
-    uint32_t structType = goldfish_vk_struct_type(curr_pNext);
-
-    return structType == VK_STRUCTURE_TYPE_NATIVE_BUFFER_ANDROID;
-}
-
 /*static*/
 std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
     VkEmulation* emu, VulkanDispatch* vk, VkDevice device, gfxstream::base::BumpPool& allocator,

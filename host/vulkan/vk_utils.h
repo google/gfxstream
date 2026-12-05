@@ -20,6 +20,7 @@
 #include <vulkan/vk_enum_string_helper.h>
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
@@ -34,6 +35,7 @@
 
 #include "gfxstream/common/logging.h"
 #include "gfxstream/host/gfxstream_format.h"
+#include "gfxstream/host/vendor_ids.h"
 #include "gfxstream/synchronization/Lock.h"
 #include "vk_decoder_context.h"
 #include "vk_fn_info.h"
@@ -423,6 +425,40 @@ void addNeededBarriersToUseImage(VkImage image, uint32_t preQueueFamilyIndex,
 
 uint32_t vkFormatToAhbFormat(VkFormat format);
 uint32_t ahbFormatBytesPerPixel(uint32_t ahbFormat);
+// Returns the first memory type that exactly matches the requested properties, if any.
+// Otherwise returns the last index overlapping the requested memory property flags.
+inline std::optional<uint32_t> findValidMemoryTypeIndex(
+    const VkPhysicalDeviceMemoryProperties& memProps, uint32_t requiredMemoryTypeBits,
+    VkMemoryPropertyFlags memoryProperty = 0) {
+    const uint32_t memoryTypeCount =
+        std::min<uint32_t>(memProps.memoryTypeCount, VK_MAX_MEMORY_TYPES);
+    std::optional<uint32_t> secondBest;
+    for (uint32_t i = 0; i < memoryTypeCount; i++) {
+        if ((requiredMemoryTypeBits & (1u << i)) == 0) {
+            // Not a suitable memory index
+            continue;
+        }
+
+        const VkMemoryPropertyFlags memPropertyFlags = memProps.memoryTypes[i].propertyFlags;
+
+        // Exact match, return immediately
+        if (memPropertyFlags == memoryProperty) {
+            return i;
+        }
+
+        // Valid memory index, but keep looking for an exact match
+        // TODO: this should compare against memoryProperty, but some existing tests
+        // are depending on this behavior.
+        const bool propertyValid = !memoryProperty || ((memPropertyFlags & memoryProperty) != 0);
+        if (propertyValid) {
+            secondBest = i;
+        }
+    }
+    return secondBest;
+}
+
+inline bool isImg(uint32_t vendorId) { return vendorId == GFXSTREAM_VENDOR_ID_IMGTEC; }
+inline bool isArm(uint32_t vendorId) { return vendorId == GFXSTREAM_VENDOR_ID_ARM; }
 
 }  // namespace vk_util
 }  // namespace vk

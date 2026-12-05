@@ -74,6 +74,10 @@ class VkDecoderGlobalState {
     // Note: currently not thread-safe
     static VkDecoderGlobalState* get();
 
+    // Like get(), but returns nullptr instead of aborting when Vulkan emulation
+    // was never initialized.
+    static VkDecoderGlobalState* tryGet();
+
     // For testing only - destroys the global instance of VkDecoderGlobalState.
     static void reset();
 
@@ -957,6 +961,19 @@ class VkDecoderGlobalState {
                                       VkFence fence);
     void on_vkQueueWaitIdleAsyncGOOGLE(gfxstream::base::BumpPool* pool,
                                        VkSnapshotApiCallHandle apiCallHandle, VkQueue queue);
+    void on_vkResetFencesAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                     VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                     uint32_t fenceCount, const VkFence* pFences);
+    void on_vkResetCommandPoolAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                          VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                          VkCommandPool commandPool, VkCommandPoolResetFlags flags);
+    void on_vkResetDescriptorPoolAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                             VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                             VkDescriptorPool descriptorPool,
+                                             VkDescriptorPoolResetFlags flags);
+    void on_vkResetEventAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                    VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                    VkEvent event);
     void on_vkQueueBindSparseAsyncGOOGLE(gfxstream::base::BumpPool* pool,
                                          VkSnapshotApiCallHandle apiCallHandle, VkQueue queue,
                                          uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo,
@@ -1103,6 +1120,13 @@ class VkDecoderGlobalState {
     // Must be called exactly once for each acquired fence. Returns VK_SUCCESS without waiting if
     // the fence could not be resolved, or if its device has been destroyed since.
     VkResult waitForSyncFdFence(const SyncFdFence& fence, uint64_t timeout);
+
+    // Waits for a sync exported by vkGetSemaphoreGOOGLE(), named by the sync id the guest
+    // passed to it. Returns VK_SUCCESS without waiting if the device has no such sync. A
+    // VkFence is never waited on here: see acquireSyncFdFence().
+    VkResult waitForExportedSemaphoreSync(Boxed<VkDevice> boxed_device, uint64_t syncId,
+                                          uint64_t timeout);
+    void cleanupContextExportedSemaphoreSyncs(uint32_t contextId);
 
     // Wait for present (vkQueueSignalReleaseImageANDROID). This explicitly
     // requires the image to be presented again versus how many times it's been

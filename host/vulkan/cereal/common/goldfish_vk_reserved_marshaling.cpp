@@ -6164,6 +6164,21 @@ void reservedunmarshal_VkFenceGetFdInfoKHR(VulkanStream* vkStream, VkStructureTy
 }
 
 #endif
+#ifdef VK_KHR_shader_bfloat16
+void reservedunmarshal_VkPhysicalDeviceShaderBfloat16FeaturesKHR(
+    VulkanStream* vkStream, VkStructureType rootType,
+    VkPhysicalDeviceShaderBfloat16FeaturesKHR* forUnmarshaling, uint8_t** ptr) {
+    readStreamBytes(ptr, &forUnmarshaling->sType, sizeof(VkStructureType));
+    if (rootType == VK_STRUCTURE_TYPE_MAX_ENUM) {
+        rootType = forUnmarshaling->sType;
+    }
+    forUnmarshaling->pNext = reservedunmarshal_pNext(vkStream, rootType, ptr);
+    readStreamBytes(ptr, &forUnmarshaling->shaderBFloat16Type, sizeof(VkBool32));
+    readStreamBytes(ptr, &forUnmarshaling->shaderBFloat16DotProduct, sizeof(VkBool32));
+    readStreamBytes(ptr, &forUnmarshaling->shaderBFloat16CooperativeMatrix, sizeof(VkBool32));
+}
+
+#endif
 #ifdef VK_KHR_pipeline_executable_properties
 void reservedunmarshal_VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR(
     VulkanStream* vkStream, VkStructureType rootType,
@@ -6373,6 +6388,51 @@ void reservedunmarshal_VkReleaseSwapchainImagesInfoKHR(
         readStreamBytes(ptr, (uint32_t*)forUnmarshaling->pImageIndices,
                         forUnmarshaling->imageIndexCount * sizeof(const uint32_t));
     }
+}
+
+#endif
+#ifdef VK_KHR_cooperative_matrix
+void reservedunmarshal_VkCooperativeMatrixPropertiesKHR(
+    VulkanStream* vkStream, VkStructureType rootType,
+    VkCooperativeMatrixPropertiesKHR* forUnmarshaling, uint8_t** ptr) {
+    readStreamBytes(ptr, &forUnmarshaling->sType, sizeof(VkStructureType));
+    if (rootType == VK_STRUCTURE_TYPE_MAX_ENUM) {
+        rootType = forUnmarshaling->sType;
+    }
+    forUnmarshaling->pNext = reservedunmarshal_pNext(vkStream, rootType, ptr);
+    readStreamBytes(ptr, &forUnmarshaling->MSize, sizeof(uint32_t));
+    readStreamBytes(ptr, &forUnmarshaling->NSize, sizeof(uint32_t));
+    readStreamBytes(ptr, &forUnmarshaling->KSize, sizeof(uint32_t));
+    readStreamBytes(ptr, &forUnmarshaling->AType, sizeof(VkComponentTypeKHR));
+    readStreamBytes(ptr, &forUnmarshaling->BType, sizeof(VkComponentTypeKHR));
+    readStreamBytes(ptr, &forUnmarshaling->CType, sizeof(VkComponentTypeKHR));
+    readStreamBytes(ptr, &forUnmarshaling->ResultType, sizeof(VkComponentTypeKHR));
+    readStreamBytes(ptr, &forUnmarshaling->saturatingAccumulation, sizeof(VkBool32));
+    readStreamBytes(ptr, &forUnmarshaling->scope, sizeof(VkScopeKHR));
+}
+
+void reservedunmarshal_VkPhysicalDeviceCooperativeMatrixFeaturesKHR(
+    VulkanStream* vkStream, VkStructureType rootType,
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR* forUnmarshaling, uint8_t** ptr) {
+    readStreamBytes(ptr, &forUnmarshaling->sType, sizeof(VkStructureType));
+    if (rootType == VK_STRUCTURE_TYPE_MAX_ENUM) {
+        rootType = forUnmarshaling->sType;
+    }
+    forUnmarshaling->pNext = reservedunmarshal_pNext(vkStream, rootType, ptr);
+    readStreamBytes(ptr, &forUnmarshaling->cooperativeMatrix, sizeof(VkBool32));
+    readStreamBytes(ptr, &forUnmarshaling->cooperativeMatrixRobustBufferAccess, sizeof(VkBool32));
+}
+
+void reservedunmarshal_VkPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    VulkanStream* vkStream, VkStructureType rootType,
+    VkPhysicalDeviceCooperativeMatrixPropertiesKHR* forUnmarshaling, uint8_t** ptr) {
+    readStreamBytes(ptr, &forUnmarshaling->sType, sizeof(VkStructureType));
+    if (rootType == VK_STRUCTURE_TYPE_MAX_ENUM) {
+        rootType = forUnmarshaling->sType;
+    }
+    forUnmarshaling->pNext = reservedunmarshal_pNext(vkStream, rootType, ptr);
+    readStreamBytes(ptr, &forUnmarshaling->cooperativeMatrixSupportedStages,
+                    sizeof(VkShaderStageFlags));
 }
 
 #endif
@@ -7758,6 +7818,19 @@ void reservedunmarshal_VkSamplerBorderColorComponentMappingCreateInfoEXT(
 }
 
 #endif
+#ifdef VK_EXT_non_seamless_cube_map
+void reservedunmarshal_VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT(
+    VulkanStream* vkStream, VkStructureType rootType,
+    VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT* forUnmarshaling, uint8_t** ptr) {
+    readStreamBytes(ptr, &forUnmarshaling->sType, sizeof(VkStructureType));
+    if (rootType == VK_STRUCTURE_TYPE_MAX_ENUM) {
+        rootType = forUnmarshaling->sType;
+    }
+    forUnmarshaling->pNext = reservedunmarshal_pNext(vkStream, rootType, ptr);
+    readStreamBytes(ptr, &forUnmarshaling->nonSeamlessCubeMap, sizeof(VkBool32));
+}
+
+#endif
 #ifdef VK_EXT_image_compression_control_swapchain
 void reservedunmarshal_VkPhysicalDeviceImageCompressionControlSwapchainFeaturesEXT(
     VulkanStream* vkStream, VkStructureType rootType,
@@ -8808,6 +8881,15 @@ void reservedunmarshal_extension_struct(VulkanStream* vkStream, VkStructureType 
             break;
         }
 #endif
+#ifdef VK_KHR_shader_bfloat16
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR: {
+            reservedunmarshal_VkPhysicalDeviceShaderBfloat16FeaturesKHR(
+                vkStream, rootType,
+                reinterpret_cast<VkPhysicalDeviceShaderBfloat16FeaturesKHR*>(structExtension_out),
+                ptr);
+            break;
+        }
+#endif
 #ifdef VK_KHR_pipeline_executable_properties
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR: {
             reservedunmarshal_VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR(
@@ -8857,6 +8939,24 @@ void reservedunmarshal_extension_struct(VulkanStream* vkStream, VkStructureType 
             reservedunmarshal_VkSwapchainPresentScalingCreateInfoKHR(
                 vkStream, rootType,
                 reinterpret_cast<VkSwapchainPresentScalingCreateInfoKHR*>(structExtension_out),
+                ptr);
+            break;
+        }
+#endif
+#ifdef VK_KHR_cooperative_matrix
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
+            reservedunmarshal_VkPhysicalDeviceCooperativeMatrixFeaturesKHR(
+                vkStream, rootType,
+                reinterpret_cast<VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(
+                    structExtension_out),
+                ptr);
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: {
+            reservedunmarshal_VkPhysicalDeviceCooperativeMatrixPropertiesKHR(
+                vkStream, rootType,
+                reinterpret_cast<VkPhysicalDeviceCooperativeMatrixPropertiesKHR*>(
+                    structExtension_out),
                 ptr);
             break;
         }
@@ -9528,6 +9628,16 @@ void reservedunmarshal_extension_struct(VulkanStream* vkStream, VkStructureType 
             reservedunmarshal_VkSamplerBorderColorComponentMappingCreateInfoEXT(
                 vkStream, rootType,
                 reinterpret_cast<VkSamplerBorderColorComponentMappingCreateInfoEXT*>(
+                    structExtension_out),
+                ptr);
+            break;
+        }
+#endif
+#ifdef VK_EXT_non_seamless_cube_map
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT: {
+            reservedunmarshal_VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT(
+                vkStream, rootType,
+                reinterpret_cast<VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT*>(
                     structExtension_out),
                 ptr);
             break;

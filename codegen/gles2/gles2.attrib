@@ -1523,3 +1523,373 @@ glIsEnablediEXT
 
 glGetError
     flag custom_decoder
+
+# Decoder parameter and buffer-size bounds validation
+glGetShaderInfoLog
+    decoder_check var_bufsize >= 0 && static_cast<uint64_t>(var_bufsize) <= size_infolog && (size_length == 0 || size_length >= sizeof(GLsizei))
+
+glGetProgramInfoLog
+    decoder_check var_bufsize >= 0 && static_cast<uint64_t>(var_bufsize) <= size_infolog && (size_length == 0 || size_length >= sizeof(GLsizei))
+
+glGetShaderSource
+    decoder_check var_bufsize >= 0 && static_cast<uint64_t>(var_bufsize) <= size_source && (size_length == 0 || size_length >= sizeof(GLsizei))
+
+glGetActiveAttrib
+    decoder_check var_bufsize >= 0 && (size_name == 0 || static_cast<uint64_t>(var_bufsize) <= size_name) && (size_length == 0 || size_length >= sizeof(GLsizei)) && (size_size == 0 || size_size >= sizeof(GLint)) && (size_type == 0 || size_type >= sizeof(GLenum))
+
+glGetActiveUniform
+    decoder_check var_bufsize >= 0 && (size_name == 0 || static_cast<uint64_t>(var_bufsize) <= size_name) && (size_length == 0 || size_length >= sizeof(GLsizei)) && (size_size == 0 || size_size >= sizeof(GLint)) && (size_type == 0 || size_type >= sizeof(GLenum))
+
+glGetAttachedShaders
+    decoder_check var_maxcount >= 0 && static_cast<uint64_t>(var_maxcount) * sizeof(GLuint) <= size_shaders && (size_count == 0 || size_count >= sizeof(GLsizei))
+
+glGetActiveUniformBlockName
+    decoder_check var_bufSize >= 0 && (size_uniformBlockName == 0 || static_cast<uint64_t>(var_bufSize) <= size_uniformBlockName) && (size_length == 0 || size_length >= sizeof(GLsizei))
+
+glGetActiveUniformsiv
+    decoder_check var_uniformCount >= 0 && static_cast<uint64_t>(var_uniformCount) * sizeof(GLuint) <= size_uniformIndices && static_cast<uint64_t>(var_uniformCount) * sizeof(GLint) <= size_params
+
+glGetUniformIndicesAEMU
+    decoder_check var_uniformCount >= 0 && var_packedLen >= 0 && static_cast<uint64_t>(var_packedLen) <= size_packedUniformNames && static_cast<uint64_t>(var_uniformCount) * sizeof(GLuint) <= size_uniformIndices
+
+glTransformFeedbackVaryingsAEMU
+    decoder_check var_count >= 0 && var_packedVaryingsLen <= size_packedVaryings && static_cast<uint64_t>(var_count) <= var_packedVaryingsLen
+
+glGetTransformFeedbackVarying
+    decoder_check var_bufSize >= 0 && (size_name == 0 || static_cast<uint64_t>(var_bufSize) <= size_name) && (size_length == 0 || size_length >= sizeof(GLsizei)) && size_size >= sizeof(GLsizei) && (size_type == 0 || size_type >= sizeof(GLenum))
+
+glGetSyncivAEMU
+    decoder_check var_bufSize >= 0 && static_cast<uint64_t>(var_bufSize) * sizeof(GLint) <= size_values && (size_length == 0 || size_length >= sizeof(GLsizei))
+
+glGetInternalformativ
+    decoder_check var_bufSize >= 0 && static_cast<uint64_t>(var_bufSize) * sizeof(GLint) <= size_params
+
+glProgramBinary
+    decoder_check var_length >= 0 && static_cast<uint64_t>(var_length) <= size_binary
+
+glGetProgramBinary
+    decoder_check var_bufSize >= 0 && static_cast<uint64_t>(var_bufSize) <= size_binary && size_binaryFormat >= sizeof(GLenum) && (size_length == 0 || size_length >= sizeof(GLsizei))
+
+glGetProgramPipelineInfoLog
+    decoder_check var_bufSize >= 0 && static_cast<uint64_t>(var_bufSize) <= size_infoLog && (size_length == 0 || size_length >= sizeof(GLsizei))
+
+glGetProgramResourceiv
+    decoder_check var_propCount >= 0 && static_cast<uint64_t>(var_propCount) * sizeof(GLenum) <= size_props && var_bufSize >= 0 && static_cast<uint64_t>(var_bufSize) * sizeof(GLint) <= size_params && (size_length == 0 || size_length >= sizeof(GLsizei))
+
+glGetProgramResourceName
+    decoder_check var_bufSize >= 0 && static_cast<uint64_t>(var_bufSize) <= size_name && (size_length == 0 || size_length >= sizeof(GLsizei))
+
+glReadnPixelsEXT
+    decoder_check var_bufSize >= 0 && static_cast<uint64_t>(var_bufSize) <= size_data
+
+glGetnUniformfvEXT
+    decoder_check var_bufSize >= 0 && static_cast<uint64_t>(var_bufSize) <= size_params
+
+glGetnUniformivEXT
+    decoder_check var_bufSize >= 0 && static_cast<uint64_t>(var_bufSize) <= size_params
+
+glGetCompressedTextureFormats
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * sizeof(GLint) <= size_formats
+
+glShaderString
+    decoder_check var_len >= 0 && static_cast<uint64_t>(var_len) <= size_string
+
+glCreateShaderProgramvAEMU
+    decoder_check var_count >= 0 && var_packedLen <= size_packedStrings
+
+glMapBufferRangeAEMU
+    decoder_check var_length >= 0 && static_cast<uint64_t>(var_length) <= size_mapped
+
+glUnmapBufferAEMU
+    decoder_check var_length >= 0 && (size_guest_buffer == 0 || static_cast<uint64_t>(var_length) <= size_guest_buffer) && size_out_res >= sizeof(GLboolean)
+
+glUnmapBufferAsyncAEMU
+    decoder_check var_length >= 0 && (size_guest_buffer == 0 || static_cast<uint64_t>(var_length) <= size_guest_buffer) && size_out_res >= sizeof(GLboolean)
+
+glFlushMappedBufferRangeAEMU
+    decoder_check var_length >= 0 && (size_guest_buffer == 0 || static_cast<uint64_t>(var_length) <= size_guest_buffer)
+
+glFlushMappedBufferRangeAEMU2
+    decoder_check var_length >= 0 && (size_guest_buffer == 0 || static_cast<uint64_t>(var_length) <= size_guest_buffer)
+
+glUnmapBufferDMA
+    decoder_check size_out_res >= sizeof(GLboolean)
+
+glUnmapBufferDirect
+    decoder_check size_out_res >= sizeof(GLboolean)
+
+glBufferData
+    decoder_check var_size >= 0 && (size_data == 0 || static_cast<uint64_t>(var_size) <= size_data)
+
+glBufferSubData
+    decoder_check var_size >= 0 && static_cast<uint64_t>(var_size) <= size_data
+
+glBufferDataSyncAEMU
+    decoder_check var_size >= 0 && (size_data == 0 || static_cast<uint64_t>(var_size) <= size_data)
+
+glCompressedTexImage2D
+    decoder_check var_imageSize >= 0 && (size_data == 0 || static_cast<uint64_t>(var_imageSize) <= size_data)
+
+glCompressedTexSubImage2D
+    decoder_check var_imageSize >= 0 && static_cast<uint64_t>(var_imageSize) <= size_data
+
+glCompressedTexImage3DOES
+    decoder_check var_imageSize >= 0 && (size_data == 0 || static_cast<uint64_t>(var_imageSize) <= size_data)
+
+glCompressedTexSubImage3DOES
+    decoder_check var_imageSize >= 0 && static_cast<uint64_t>(var_imageSize) <= size_data
+
+glCompressedTexImage3D
+    decoder_check var_imageSize >= 0 && (size_data == 0 || static_cast<uint64_t>(var_imageSize) <= size_data)
+
+glCompressedTexSubImage3D
+    decoder_check var_imageSize >= 0 && static_cast<uint64_t>(var_imageSize) <= size_data
+
+glGenBuffers
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_buffers
+
+glDeleteBuffers
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_buffers
+
+glGenFramebuffers
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_framebuffers
+
+glDeleteFramebuffers
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_framebuffers
+
+glGenRenderbuffers
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_renderbuffers
+
+glDeleteRenderbuffers
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_renderbuffers
+
+glGenTextures
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_textures
+
+glDeleteTextures
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_textures
+
+glGenVertexArraysOES
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_arrays
+
+glDeleteVertexArraysOES
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_arrays
+
+glGenVertexArrays
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_arrays
+
+glDeleteVertexArrays
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_arrays
+
+glGenTransformFeedbacks
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_ids
+
+glDeleteTransformFeedbacks
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_ids
+
+glGenSamplers
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_samplers
+
+glDeleteSamplers
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_samplers
+
+glGenQueries
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_queries
+
+glDeleteQueries
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_queries
+
+glGenProgramPipelines
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_pipelines
+
+glDeleteProgramPipelines
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLuint) <= size_pipelines
+
+glDrawBuffers
+    decoder_check var_n >= 0 && static_cast<uint64_t>(var_n) * sizeof(GLenum) <= size_bufs
+
+glInvalidateFramebuffer
+    decoder_check var_numAttachments >= 0 && static_cast<uint64_t>(var_numAttachments) * sizeof(GLenum) <= size_attachments
+
+glInvalidateSubFramebuffer
+    decoder_check var_numAttachments >= 0 && static_cast<uint64_t>(var_numAttachments) * sizeof(GLenum) <= size_attachments
+
+glDiscardFramebufferEXT
+    decoder_check var_numAttachments >= 0 && static_cast<uint64_t>(var_numAttachments) * sizeof(GLenum) <= size_attachments
+
+glVertexAttribPointerData
+    decoder_check var_datalen <= size_data
+
+glVertexAttribIPointerDataAEMU
+    decoder_check var_datalen <= size_data
+
+glDrawElementsData
+    decoder_check var_datalen <= size_data
+
+glDrawElementsDataNullAEMU
+    decoder_check var_datalen <= size_data
+
+glDrawElementsInstancedDataAEMU
+    decoder_check var_datalen >= 0 && static_cast<uint64_t>(var_datalen) <= size_indices
+
+glDrawRangeElementsDataAEMU
+    decoder_check var_datalen >= 0 && static_cast<uint64_t>(var_datalen) <= size_indices
+
+glDrawArraysIndirectDataAEMU
+    decoder_check var_datalen >= 4 * sizeof(GLuint) && var_datalen <= size_indirect
+
+glDrawElementsIndirectDataAEMU
+    decoder_check var_datalen >= 5 * sizeof(GLuint) && var_datalen <= size_indirect
+
+glUniform1fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * sizeof(GLfloat) <= size_v
+
+glUniform1iv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * sizeof(GLint) <= size_v
+
+glUniform2fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 2 * sizeof(GLfloat) <= size_v
+
+glUniform2iv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 2 * sizeof(GLint) <= size_v
+
+glUniform3fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 3 * sizeof(GLfloat) <= size_v
+
+glUniform3iv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 3 * sizeof(GLint) <= size_v
+
+glUniform4fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 4 * sizeof(GLfloat) <= size_v
+
+glUniform4iv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 4 * sizeof(GLint) <= size_v
+
+glUniformMatrix2fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 4 * sizeof(GLfloat) <= size_value
+
+glUniformMatrix3fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 9 * sizeof(GLfloat) <= size_value
+
+glUniformMatrix4fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 16 * sizeof(GLfloat) <= size_value
+
+glUniform1uiv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * sizeof(GLuint) <= size_value
+
+glUniform2uiv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 2 * sizeof(GLuint) <= size_value
+
+glUniform3uiv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 3 * sizeof(GLuint) <= size_value
+
+glUniform4uiv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 4 * sizeof(GLuint) <= size_value
+
+glUniformMatrix2x3fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 6 * sizeof(GLfloat) <= size_value
+
+glUniformMatrix3x2fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 6 * sizeof(GLfloat) <= size_value
+
+glUniformMatrix2x4fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 8 * sizeof(GLfloat) <= size_value
+
+glUniformMatrix4x2fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 8 * sizeof(GLfloat) <= size_value
+
+glUniformMatrix3x4fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 12 * sizeof(GLfloat) <= size_value
+
+glUniformMatrix4x3fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 12 * sizeof(GLfloat) <= size_value
+
+glProgramUniform1fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * sizeof(GLfloat) <= size_value
+
+glProgramUniform2fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 2 * sizeof(GLfloat) <= size_value
+
+glProgramUniform3fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 3 * sizeof(GLfloat) <= size_value
+
+glProgramUniform4fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 4 * sizeof(GLfloat) <= size_value
+
+glProgramUniform1iv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * sizeof(GLint) <= size_value
+
+glProgramUniform2iv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 2 * sizeof(GLint) <= size_value
+
+glProgramUniform3iv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 3 * sizeof(GLint) <= size_value
+
+glProgramUniform4iv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 4 * sizeof(GLint) <= size_value
+
+glProgramUniform1uiv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * sizeof(GLuint) <= size_value
+
+glProgramUniform2uiv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 2 * sizeof(GLuint) <= size_value
+
+glProgramUniform3uiv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 3 * sizeof(GLuint) <= size_value
+
+glProgramUniform4uiv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 4 * sizeof(GLuint) <= size_value
+
+glProgramUniformMatrix2fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 4 * sizeof(GLfloat) <= size_value
+
+glProgramUniformMatrix3fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 9 * sizeof(GLfloat) <= size_value
+
+glProgramUniformMatrix4fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 16 * sizeof(GLfloat) <= size_value
+
+glProgramUniformMatrix2x3fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 6 * sizeof(GLfloat) <= size_value
+
+glProgramUniformMatrix3x2fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 6 * sizeof(GLfloat) <= size_value
+
+glProgramUniformMatrix2x4fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 8 * sizeof(GLfloat) <= size_value
+
+glProgramUniformMatrix4x2fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 8 * sizeof(GLfloat) <= size_value
+
+glProgramUniformMatrix3x4fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 12 * sizeof(GLfloat) <= size_value
+
+glProgramUniformMatrix4x3fv
+    decoder_check var_count >= 0 && static_cast<uint64_t>(var_count) * 12 * sizeof(GLfloat) <= size_value
+
+glBindAttribLocation
+    decoder_check inptr_name.get() != nullptr && size_name > 0 && static_cast<const char*>(inptr_name.get())[size_name - 1] == '\0'
+
+glGetAttribLocation
+    decoder_check inptr_name.get() != nullptr && size_name > 0 && static_cast<const char*>(inptr_name.get())[size_name - 1] == '\0'
+    decoder_check_retval -1
+
+glGetUniformLocation
+    decoder_check inptr_name.get() != nullptr && size_name > 0 && static_cast<const char*>(inptr_name.get())[size_name - 1] == '\0'
+    decoder_check_retval -1
+
+glGetUniformBlockIndex
+    decoder_check inptr_uniformBlockName.get() != nullptr && size_uniformBlockName > 0 && static_cast<const char*>(inptr_uniformBlockName.get())[size_uniformBlockName - 1] == '\0'
+    decoder_check_retval 0xFFFFFFFFu
+
+glGetFragDataLocation
+    decoder_check inptr_name.get() != nullptr && size_name > 0 && static_cast<const char*>(inptr_name.get())[size_name - 1] == '\0'
+    decoder_check_retval -1
+
+glGetProgramResourceIndex
+    decoder_check inptr_name.get() != nullptr && size_name > 0 && static_cast<const char*>(inptr_name.get())[size_name - 1] == '\0'
+    decoder_check_retval 0xFFFFFFFFu
+
+glGetProgramResourceLocation
+    decoder_check inptr_name.get() != nullptr && size_name > 0 && static_cast<const char*>(inptr_name.get())[size_name - 1] == '\0'
+    decoder_check_retval -1

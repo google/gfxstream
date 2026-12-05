@@ -28,6 +28,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 
 #if GFXSTREAM_ENABLE_HOST_GLES
@@ -65,6 +66,7 @@
 #include "render-utils/snapshot_operations.h"
 #include "render_thread_info.h"
 #include "sync_thread.h"
+#include "vulkan/color_buffer_vk.h"
 #include "vulkan/display_vk.h"
 #include "vulkan/post_worker_vk.h"
 #include "vulkan/vk_common_operations.h"
@@ -514,7 +516,12 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     void createTrivialContext(HandleType shared, HandleType* contextOut,
                               HandleType* surfOut) NO_THREAD_SAFETY_ANALYSIS;
 
-    void setShuttingDown() { m_shuttingDown = true; }
+    void setShuttingDown() {
+        m_shuttingDown = true;
+        if (m_emulationVk) {
+            m_emulationVk->setShuttingDown();
+        }
+    }
     bool isShuttingDown() const { return m_shuttingDown; }
     bool compose(uint32_t bufferSize, void* buffer, bool post = true);
     // When false is returned, the callback won't be called. The callback will
@@ -1208,59 +1215,6 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     } mScreenBackgroundImage;
 };
 
-static void MaybeIncreaseFileDescriptorSoftLimit() {
-#if defined(__linux__)
-    // Cuttlefish with Gfxstream on Nvidia and SwiftShader often hits the default nofile
-    // soft limit (1024) when running large test suites.
-    struct rlimit nofileLimits = {
-        .rlim_cur = 0,
-        .rlim_max = 0,
-    };
-
-    int ret = getrlimit(RLIMIT_NOFILE, &nofileLimits);
-    if (ret) {
-        GFXSTREAM_ERROR("Warning: failed to query nofile limits.");
-        return;
-    }
-
-    const auto softLimit = nofileLimits.rlim_cur;
-    const auto hardLimit = nofileLimits.rlim_max;
-
-    constexpr const rlim_t kDesiredNofileSoftLimit = 4096;
-
-    if (softLimit < kDesiredNofileSoftLimit) {
-        if (softLimit == hardLimit) {
-            GFXSTREAM_ERROR("Warning: unable to raise nofile soft limit - already at hard limit.");
-            return;
-        }
-
-        if (kDesiredNofileSoftLimit > hardLimit) {
-            GFXSTREAM_ERROR(
-                "Warning: unable to raise nofile soft limit to desired %d - hard limit is %d.",
-                static_cast<int>(kDesiredNofileSoftLimit), static_cast<int>(hardLimit));
-        }
-
-        const rlim_t requestedSoftLimit = std::min(kDesiredNofileSoftLimit, hardLimit);
-
-        struct rlimit requestedNofileLimits = {
-            .rlim_cur = requestedSoftLimit,
-            .rlim_max = hardLimit,
-        };
-
-        ret = setrlimit(RLIMIT_NOFILE, &requestedNofileLimits);
-        if (ret) {
-            GFXSTREAM_ERROR("Warning: failed to raise nofile soft limit to %d: %s (%d)",
-                            static_cast<int>(requestedSoftLimit), strerror(errno), errno);
-            return;
-        }
-
-        GFXSTREAM_INFO("Raised nofile soft limit to %d.", static_cast<int>(requestedSoftLimit));
-    } else {
-        GFXSTREAM_INFO("Not raising nofile soft limit from %d.", static_cast<int>(softLimit));
-    }
-#endif
-}
-
 std::unique_ptr<FrameBuffer::Impl> FrameBuffer::Impl::Create(FrameBuffer* framebuffer,
                                                              uint32_t width, uint32_t height,
                                                              const FeatureSet& features,
@@ -1383,6 +1337,7 @@ std::unique_ptr<FrameBuffer::Impl> FrameBuffer::Impl::Create(FrameBuffer* frameb
 #endif
         } else {
             impl->m_vulkanEnabled = true;
+            impl->m_features = impl->m_emulationVk->getFeatures();
             if (impl->m_features.VulkanNativeSwapchain.enabled()) {
                 impl->m_vkInstance = impl->m_emulationVk->getInstance();
             }
@@ -1721,7 +1676,19 @@ FrameBuffer::Impl::~Impl() {
 }
 
 WorkerProcessingResult FrameBuffer::Impl::sendReadbackWorkerCmd(const Readback& readback) {
+    if (readback.cmd == ReadbackCmd::Exit) {
+        if (m_readbackWorker) {
+            m_readbackWorker->deinit();
+        }
+        return WorkerProcessingResult::Stop;
+    }
     ensureReadbackWorker();
+    if (!m_readbackWorker) {
+        GFXSTREAM_ERROR(
+            "Skipping readback command %d for display %u: GL ReadbackWorker unavailable",
+            static_cast<int>(readback.cmd), readback.displayId);
+        return WorkerProcessingResult::Continue;
+    }
     switch (readback.cmd) {
     case ReadbackCmd::Init:
         m_readbackWorker->init();
@@ -1862,7 +1829,7 @@ void FrameBuffer::Impl::setPostCallback(Renderer::OnPostCallback onPost, void* o
             GFXSTREAM_ERROR("display %d already configured for recording", displayId);
             return;
         }
-        if (!m_readbackThreadStarted.load(std::memory_order_acquire)) {
+        if (hasEmulationGl() && !m_readbackThreadStarted.load(std::memory_order_acquire)) {
             m_readbackThread.start();
             m_readbackThread.enqueue({ ReadbackCmd::Init });
             m_readbackThreadStarted.store(true, std::memory_order_release);
@@ -1879,13 +1846,17 @@ void FrameBuffer::Impl::setPostCallback(Renderer::OnPostCallback onPost, void* o
         m_onPost[displayId].height = h;
         m_onPost[displayId].img.resize(4ULL * allocW * allocH);
         m_onPost[displayId].readBgra = useBgraReadback;
-        std::future<void> completeFuture = m_readbackThread.enqueue(
-            {ReadbackCmd::AddRecordDisplay, displayId, nullptr, 0, allocW, allocH});
-        completeFuture.wait();
+        if (m_readbackThreadStarted.load(std::memory_order_acquire)) {
+            std::future<void> completeFuture = m_readbackThread.enqueue(
+                {ReadbackCmd::AddRecordDisplay, displayId, nullptr, 0, allocW, allocH});
+            completeFuture.wait();
+        }
     } else {
-        std::future<void> completeFuture = m_readbackThread.enqueue(
-            {ReadbackCmd::DelRecordDisplay, displayId});
-        completeFuture.wait();
+        if (m_readbackThreadStarted.load(std::memory_order_acquire)) {
+            std::future<void> completeFuture =
+                m_readbackThread.enqueue({ReadbackCmd::DelRecordDisplay, displayId});
+            completeFuture.wait();
+        }
         m_onPost.erase(displayId);
     }
 }
@@ -2627,6 +2598,10 @@ void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
     for (auto& cb : callbacks) {
         cb();
     }
+    if (m_emulationVk && puid <= UINT32_MAX) {
+        vk::VkDecoderGlobalState::get()->cleanupContextExportedSemaphoreSyncs(
+            static_cast<uint32_t>(puid));
+    }
 }
 
 std::vector<HandleType> FrameBuffer::Impl::cleanupProcGLObjects_locked(uint64_t puid, bool forced)
@@ -3048,6 +3023,48 @@ std::optional<uint32_t> FrameBuffer::Impl::resolvePostedDisplayId(
     return matchesInnerDisplay ? std::nullopt : std::optional<uint32_t>(kExternalFoldableDisplayId);
 }
 
+static bool readColorBufferVkForPost(uint32_t displayId, ColorBuffer* sourceColorBuffer,
+                                     vk::ColorBufferVk* colorBufferVk,
+                                     std::vector<uint8_t>& outPixels, bool readBgra) {
+    const GfxstreamFormat format = sourceColorBuffer->getFormat();
+    // VkEmulation::GetInternalFormatLocked promotes R8G8B8_UNORM to 4-bpp
+    // VK_FORMAT_R8G8B8A8_UNORM, so readToBytes produces 4-bpp RGBA bytes for it.
+    const bool isRgba4Bpp =
+        (format == GfxstreamFormat::R8G8B8A8_UNORM || format == GfxstreamFormat::R8G8B8X8_UNORM ||
+         format == GfxstreamFormat::R8G8B8_UNORM);
+    const bool isBgra4Bpp = (format == GfxstreamFormat::B8G8R8A8_UNORM);
+    if (!isRgba4Bpp && !isBgra4Bpp) {
+        GFXSTREAM_ERROR(
+            "Skipping onPost for display %u: unsupported Vulkan ColorBuffer:%u format %s",
+            displayId, sourceColorBuffer->getHndl(), ToString(format).c_str());
+        return false;
+    }
+    const uint32_t sourceWidth = sourceColorBuffer->getWidth();
+    const uint32_t sourceHeight = sourceColorBuffer->getHeight();
+    const uint64_t readBytes64 = uint64_t{4} * sourceWidth * sourceHeight;
+    if (readBytes64 > outPixels.size()) {
+        GFXSTREAM_ERROR(
+            "Skipping onPost for display %u: ColorBuffer:%u readback buffer too small "
+            "(%" PRIu64 " > %zu)",
+            displayId, sourceColorBuffer->getHndl(), readBytes64, outPixels.size());
+        return false;
+    }
+    const size_t readBytes = static_cast<size_t>(readBytes64);
+    sourceColorBuffer->touch();
+    if (!colorBufferVk->readToBytes(0, 0, sourceWidth, sourceHeight, outPixels.data(), readBytes)) {
+        GFXSTREAM_ERROR("Failed Vulkan readback for display %u (ColorBuffer:%u %ux%u)", displayId,
+                        sourceColorBuffer->getHndl(), sourceWidth, sourceHeight);
+        return false;
+    }
+    if ((isRgba4Bpp && readBgra) || (isBgra4Bpp && !readBgra)) {
+        uint8_t* pixels = outPixels.data();
+        for (size_t i = 0; i < readBytes; i += 4) {
+            std::swap(pixels[i], pixels[i + 2]);
+        }
+    }
+    return true;
+}
+
 // Reads `sourceColorBuffer` back into the host-side pixel buffer of one post
 // callback and invokes that callback once pixels are available.
 //
@@ -3089,6 +3106,15 @@ void FrameBuffer::Impl::deliverToPostCallback(uint32_t displayId, onPost& callba
         if (m_readbackWorker) {
             m_readbackWorker->doNextReadbackSync(sourceColorBuffer.get(), callbackEntry.img.data(),
                                                  callbackEntry.readBgra);
+        } else if (vk::ColorBufferVk* colorBufferVk = sourceColorBuffer->getColorBufferVk()) {
+            if (!readColorBufferVkForPost(displayId, sourceColorBuffer.get(), colorBufferVk,
+                                          callbackEntry.img, callbackEntry.readBgra)) {
+                return;
+            }
+        } else {
+            GFXSTREAM_ERROR("Skipping onPost for display %u: no GL or Vulkan readback backend",
+                            displayId);
+            return;
         }
         doPostCallback(callbackEntry.img.data(), displayId);
         return;
@@ -3183,6 +3209,11 @@ void FrameBuffer::Impl::getPixels(void* pixels, uint32_t bytes, uint32_t display
         GFXSTREAM_ERROR("Display %d not configured for recording yet", displayId);
         return;
     }
+    if (!m_readbackThreadStarted.load(std::memory_order_acquire)) {
+        GFXSTREAM_ERROR("Cannot read pixels for display %u: GL readback thread is not started",
+                        displayId);
+        return;
+    }
     std::future<void> completeFuture =
         m_readbackThread.enqueue({ReadbackCmd::GetPixels, displayId, pixels, bytes});
     completeFuture.wait();
@@ -3223,8 +3254,7 @@ void FrameBuffer::Impl::flushReadPipeline(int displayId) {
 
 void FrameBuffer::Impl::ensureReadbackWorker() {
 #if GFXSTREAM_ENABLE_HOST_GLES
-    if (!m_readbackWorker) {
-        ENSURE_GL_EMULATION_VOID();
+    if (!m_readbackWorker && m_emulationGl) {
         m_readbackWorker = m_emulationGl->getReadbackWorker();
     }
 #endif
@@ -4346,9 +4376,9 @@ std::future<void> FrameBuffer::Impl::blockPostWorker(std::future<void> continueS
 
 void FrameBuffer::Impl::asyncWaitForGpuVulkanWithCb(uint64_t deviceHandle, uint64_t fenceHandle,
                                                     FenceCompletionCallback cb) {
-    (void)deviceHandle;
     SyncThread::get()->triggerWaitVkWithCompletionCallback(
-        vk::Boxed<VkFence>::fromRaw(fenceHandle), std::move(cb));
+        vk::Boxed<VkDevice>::fromRaw(deviceHandle), vk::Boxed<VkFence>::fromRaw(fenceHandle),
+        std::move(cb));
 }
 
 void FrameBuffer::Impl::asyncWaitForGpuVulkanQsriWithCb(uint64_t image,
@@ -4401,12 +4431,14 @@ void FrameBuffer::Impl::setDisplayConfigs(int configId, int w, int h, int dpiX, 
             // width and height until the first frame of the new mode switches it in place.
             it->second.img.resize(requiredBytes);
             it->second.imageChanged();
-            std::future<void> delFuture =
-                m_readbackThread.enqueue({ReadbackCmd::DelRecordDisplay, 0});
-            delFuture.wait();
-            std::future<void> addFuture = m_readbackThread.enqueue(
-                {ReadbackCmd::AddRecordDisplay, 0, nullptr, 0, cfgW, cfgH});
-            addFuture.wait();
+            if (m_readbackThreadStarted.load(std::memory_order_acquire)) {
+                std::future<void> delFuture =
+                    m_readbackThread.enqueue({ReadbackCmd::DelRecordDisplay, 0});
+                delFuture.wait();
+                std::future<void> addFuture = m_readbackThread.enqueue(
+                    {ReadbackCmd::AddRecordDisplay, 0, nullptr, 0, cfgW, cfgH});
+                addFuture.wait();
+            }
         }
     }
     GFXSTREAM_INFO("Setting display: %d configuration to: %dx%d, dpi: %dx%d ", configId, w, h, dpiX,
@@ -4611,7 +4643,7 @@ void FrameBuffer::Impl::registerVulkanInstance(uint64_t id, std::string_view app
         if (position != std::string::npos) {
             process_name = process_name.substr(0, position);
         }
-    } else if(appName) {
+    } else if(appName.size()) {
         process_name = std::string(appName);
     }
     get_gfxstream_vm_operations().register_vulkan_instance(id, process_name.c_str());
@@ -5385,7 +5417,7 @@ void FrameBuffer::setDisplayLayout(int screenWidth, int screenHeight, const Rect
 
 #ifdef CONFIG_AEMU
 void FrameBuffer::registerVulkanInstance(uint64_t id, const char* appName) const {
-    mImpl->registerVulkanInstance(id, appName);
+    mImpl->registerVulkanInstance(id, appName ? appName : "");
 }
 
 void FrameBuffer::unregisterVulkanInstance(uint64_t id) const {

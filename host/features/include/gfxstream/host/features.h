@@ -145,6 +145,13 @@ struct FeatureSet {
         "memory and will be exportable via file descriptors.",
         &map,
     };
+    BoolFeatureInfo VulkanAsyncColorBufferImport = {
+        "VulkanAsyncColorBufferImport",
+        "If enabled, vkAllocateMemory() with VkImportColorBufferGOOGLE briefly waits for the "
+        "ColorBuffer to be imported, for render server workers where the import arrives "
+        "asynchronously on a separate channel.",
+        &map,
+    };
     BoolFeatureInfo VulkanExternalSync = {
         "VulkanExternalSync",
         "If enabled, Vulkan fences/semaphores will be allocated with external "
@@ -495,6 +502,9 @@ struct FeatureSet {
         &map,
     };
 };
+
+inline constexpr std::string_view kRendererFeaturesOverrideReason =
+    "Overridden via STREAM_RENDERER_PARAM_RENDERER_FEATURES";
 
 #define GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(set, feature, condition) \
     do {                                                                 \

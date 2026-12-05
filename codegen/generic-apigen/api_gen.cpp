@@ -961,6 +961,9 @@ int ApiGen::genDecoderHeader(const std::string& filename) {
 
     fprintf(fp, "struct %s : public %s_%s_context_t {\n\n", classname.c_str(), m_basename.c_str(),
             sideString(SERVER_SIDE));
+    fprintf(fp, "\tvoid (*onUnsupportedOpcode)(void* self, const char* opcodeName) = nullptr;\n");
+    fprintf(fp, "\tvoid (*onInvalidParam)(void* self, const char* opcodeName) = nullptr;\n");
+    fprintf(fp, "\tvoid (*onOutOfMemory)(void* self, const char* opcodeName) = nullptr;\n\n");
     fprintf(fp,
             "\tsize_t decode(void *buf, size_t bufsize, IOStream *stream, ChecksumCalculator* "
             "checksumCalc);\n");
@@ -1032,6 +1035,8 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
 
     fprintf(fp, "#include \"%s_dec.h\"\n", m_basename.c_str());
     fprintf(fp, "\n");
+    fprintf(fp, "#include <climits>\n");
+    fprintf(fp, "#include <cstdint>\n");
     fprintf(fp, "#include <cstring>\n");
     fprintf(fp, "#include <stdio.h>\n");
     fprintf(fp, "#include <string.h>\n");
@@ -1087,7 +1092,12 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
 \t\tuint32_t packetLen;\n\
 \t\tstd::memcpy(&packetLen, ptr + 4, sizeof(uint32_t));\n\
 \n\
-\t\tif (end - ptr < packetLen) return ptr - (unsigned char*)buf;\n");
+\t\tif (packetLen < 8) {\n\
+\t\t\tGFXSTREAM_ERROR(\"%s::decode: invalid packetLen %%u (< 8) for opcode %%u\\n\", packetLen, opcode);\n\
+\t\t\treturn ptr - (unsigned char*)buf;\n\
+\t\t}\n\
+\t\tif (end - ptr < packetLen) return ptr - (unsigned char*)buf;\n",
+            classname.c_str());
     if (changesChecksum) {
         fprintf(fp,
                 R"(        // Do this on every iteration, as some commands may change the checksum
@@ -1113,6 +1123,58 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
         };
         EntryPoint* e = &(*this)[f];
 
+        if (e->unsupported()) {
+            fprintf(fp, "\t\tcase OP_%s: {\n", e->name().c_str());
+            fprintf(fp, "\t\t\tgfxstream::base::beginTrace(\"%s decode\");\n", e->name().c_str());
+            // The parameters are not unpacked, but the trailing packet checksum must still be
+            // consumed so the host and guest checksum counters stay in sync.
+            fprintf(fp,
+                    "\t\t\tif (useChecksum) {\n"
+                    "\t\t\t\tif (packetLen - 8 < checksumSize) {\n"
+                    "\t\t\t\t\tGFXSTREAM_ERROR(\"%s::decode: OP_%s truncated packet \"\n"
+                    "\t\t\t\t\t\t\"(packetLen=%%u, checksumSize=%%zu)\\n\", packetLen, checksumSize);\n"
+                    "\t\t\t\t\tif (this->onInvalidParam) {\n"
+                    "\t\t\t\t\t\tthis->onInvalidParam(this, \"OP_%s\");\n"
+                    "\t\t\t\t\t}\n"
+                    "\t\t\t\t\tgfxstream::base::endTrace();\n"
+                    "\t\t\t\t\tbreak;\n"
+                    "\t\t\t\t}\n"
+                    "\t\t\t\tChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr,\n"
+                    "\t\t\t\t\tpacketLen - checksumSize, ptr + packetLen - checksumSize,\n"
+                    "\t\t\t\t\tchecksumSize, \"%s::decode, OP_%s: GL checksumCalculator failure\\n\");\n"
+                    "\t\t\t}\n",
+                    classname.c_str(), e->name().c_str(), e->name().c_str(), classname.c_str(),
+                    e->name().c_str());
+            fprintf(fp,
+                    "\t\t\tGFXSTREAM_ERROR(\"%s::decode: rejecting unsupported opcode OP_%s\\n\");\n",
+                    classname.c_str(), e->name().c_str());
+            fprintf(fp, "\t\t\tif (this->onUnsupportedOpcode) {\n");
+            fprintf(fp, "\t\t\t\tthis->onUnsupportedOpcode(this, \"OP_%s\");\n", e->name().c_str());
+            fprintf(fp, "\t\t\t}\n");
+            if (!e->retval().isVoid() && !e->retval().isPointer()) {
+                std::string retvalType = e->retval().type()->name();
+                fprintf(fp, "\t\t\t{\n");
+                fprintf(fp, "\t\t\t\tsize_t totalTmpSize = sizeof(%s) + checksumSize;\n",
+                        retvalType.c_str());
+                fprintf(fp, "\t\t\t\tunsigned char *tmpBuf = stream->alloc(totalTmpSize);\n");
+                fprintf(fp, "\t\t\t\tif (tmpBuf) {\n");
+                fprintf(fp,
+                        "\t\t\t\t\tif (useChecksum) {\n"
+                        "\t\t\t\t\t\tChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, "
+                        "&tmpBuf[0], totalTmpSize - checksumSize, "
+                        "&tmpBuf[totalTmpSize - checksumSize], checksumSize);\n"
+                        "\t\t\t\t\t}\n"
+                        "\t\t\t\t\tstream->flush();\n");
+                fprintf(fp, "\t\t\t\t}\n");
+                fprintf(fp, "\t\t\t}\n");
+            }
+            fprintf(fp, "\t\t\tSET_LASTCALL(\"%s\");\n", e->name().c_str());
+            fprintf(fp, "\t\t\tgfxstream::base::endTrace();\n");
+            fprintf(fp, "\t\t\tbreak;\n");
+            fprintf(fp, "\t\t}\n");
+            continue;
+        }
+
         // construct a printout string;
         std::string printString;
         for (size_t i = 0; i < e->vars().size(); i++) {
@@ -1122,9 +1184,34 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
                 printString += (v->isPointer() ? "%p(%u)" : v->type()->printFormat()) + " ";
         }
 
+        auto emitUnlockDma = [&](size_t upToExclusive, const char* indent) {
+            VarsArray& evars = e->vars();
+            for (size_t k = 0; k < upToExclusive && k < evars.size(); k++) {
+                Var* dv = &evars[k];
+                if (!dv->isVoid() && dv->isDMA()) {
+                    fprintf(fp, "%sstream->unlockDma(var_%s_guest_paddr);\n", indent,
+                            dv->name().c_str());
+                }
+            }
+        };
+
+        auto emitTruncatedAbort = [&](size_t dmaLimit) {
+            fprintf(fp,
+                    "\t\t\t\tGFXSTREAM_ERROR(\"%s::decode: OP_%s truncated packet "
+                    "(packetLen=%%u, curOffset=%%zu)\\n\", packetLen, curOffset);\n",
+                    classname.c_str(), e->name().c_str());
+            emitUnlockDma(dmaLimit, "\t\t\t\t");
+            fprintf(fp, "\t\t\t\tif (this->onInvalidParam) {\n");
+            fprintf(fp, "\t\t\t\t\tthis->onInvalidParam(this, \"OP_%s\");\n", e->name().c_str());
+            fprintf(fp, "\t\t\t\t}\n");
+            fprintf(fp, "\t\t\t\tgfxstream::base::endTrace();\n");
+            fprintf(fp, "\t\t\t\tbreak;\n");
+        };
+
         // TODO - add for return value;
         fprintf(fp, "\t\tcase OP_%s: {\n", e->name().c_str());
         fprintf(fp, "\t\t\tgfxstream::base::beginTrace(\"%s decode\");\n", e->name().c_str());
+        fprintf(fp, "\t\t\tsize_t curOffset = 8;\n");
 
 #if INSTRUMENT_TIMING_HOST
         fprintf(fp, "\t\t\tstruct timespec ts0, ts1, ts2;\n");
@@ -1133,6 +1220,27 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
         bool totalTmpBuffExist = false;
         std::string totalTmpBuffOffset = "0";
         std::string* tmpBufOffset = new std::string[e->vars().size()];
+        const bool hasDecoderChecks = !e->decoderChecks().empty();
+        // Aligned copies of unaligned wire buffers (GenericInputBuffer / GenericOutputBuffer) are
+        // heap-allocated for large sizes and are nullptr if that allocation fails.
+        bool hasBufferAllocChecks = false;
+#if USE_ALIGNED_BUFFERS
+        for (size_t j = 0; j < e->vars().size(); j++) {
+            Var* v = &e->vars()[j];
+            if (!v->isVoid() && v->isPointer() && !v->isDMA()) {
+                hasBufferAllocChecks = true;
+                break;
+            }
+        }
+#endif
+        std::string decoderGate;
+        if (hasDecoderChecks) {
+            decoderGate = "decoderParamsValid";
+        }
+        if (hasBufferAllocChecks) {
+            if (!decoderGate.empty()) decoderGate += " && ";
+            decoderGate += "decoderBuffersAllocated";
+        }
 
         // construct retval type string
         std::string retvalType;
@@ -1146,6 +1254,21 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
                 fprintf(fp, "\t\t\tclock_gettime(CLOCK_REALTIME, &ts2);\n");
             }
 #endif
+
+            if (pass == PASS_FunctionCall && !decoderGate.empty()) {
+                fprintf(fp, "\t\t\tif (!(%s)) {\n", decoderGate.c_str());
+                if (!e->decoderCheckRetval().empty() && !e->retval().isVoid() &&
+                    !e->retval().isPointer()) {
+                    // Report the API's error sentinel (e.g. -1 / GL_INVALID_INDEX) rather than
+                    // the zero-initialized reply, which is a valid location/index.
+                    fprintf(fp,
+                            "\t\t\t\t%s decoder_check_retval = (%s);\n"
+                            "\t\t\t\tstd::memcpy(&tmpBuf[%s], &decoder_check_retval, sizeof(%s));\n",
+                            retvalType.c_str(), e->decoderCheckRetval().c_str(),
+                            totalTmpBuffOffset.c_str(), retvalType.c_str());
+                }
+                fprintf(fp, "\t\t\t} else {\n");
+            }
 
             if (pass == PASS_FunctionCall && !e->retval().isVoid() && !e->retval().isPointer()) {
                 fprintf(fp, "\t\t\t%s function_call_retval = ", retvalType.c_str());
@@ -1177,7 +1300,6 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
                 }
             }
 
-            std::string varoffset = "8";  // skip the header
             VarsArray& evars = e->vars();
             // allocate memory for out pointers;
             for (size_t j = 0; j < evars.size(); j++) {
@@ -1198,45 +1320,63 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
 
                 if (v->isPointer() && v->isDMA()) {
                     if (pass == PASS_VariableDeclarations) {
+                        fprintf(fp, "\t\t\tif (packetLen - curOffset < 12) {\n");
+                        emitTruncatedAbort(j);
+                        fprintf(fp, "\t\t\t}\n");
                         fprintf(fp,
                                 "\t\t\tuint64_t var_%s_guest_paddr = Unpack<uint64_t,uint64_t>(ptr "
-                                "+ %s);\n"
-                                "\t\t\t%s var_%s = stream->getDmaForReading(var_%s_guest_paddr);\n",
-                                var_name, varoffset.c_str(), var_type_name, var_name, var_name);
+                                "+ curOffset);\n"
+                                "\t\t\t%s var_%s = stream->getDmaForReading(var_%s_guest_paddr);\n"
+                                "\t\t\tcurOffset += 8;\n",
+                                var_name, var_type_name, var_name, var_name);
                     }
                     if (pass == PASS_FunctionCall || pass == PASS_DebugPrint) {
                         fprintf(fp, "var_%s", var_name);
                     }
-                    varoffset += " + 8";
                 }
 
                 if (!v->isPointer()) {
                     if (pass == PASS_VariableDeclarations) {
-                        fprintf(fp, "\t\t\t%s var_%s = Unpack<%s,uint%u_t>(ptr + %s);\n",
+                        fprintf(fp, "\t\t\tif (packetLen - curOffset < %u) {\n", var_type_bytes);
+                        emitTruncatedAbort(j);
+                        fprintf(fp, "\t\t\t}\n");
+                        fprintf(fp,
+                                "\t\t\t%s var_%s = Unpack<%s,uint%u_t>(ptr + curOffset);\n"
+                                "\t\t\tcurOffset += %u;\n",
                                 var_type_name, var_name, var_type_name, var_type_bytes * 8U,
-                                varoffset.c_str());
+                                var_type_bytes);
                     }
 
                     if (pass == PASS_FunctionCall || pass == PASS_DebugPrint) {
                         fprintf(fp, "var_%s", var_name);
                     }
-                    varoffset += " + " + toString(var_type_bytes);
                     continue;
                 }
 
                 if (pass == PASS_VariableDeclarations) {
+                    if (!v->isDMA()) {
+                        fprintf(fp, "\t\t\tif (packetLen - curOffset < 4) {\n");
+                        emitTruncatedAbort(j);
+                        fprintf(fp, "\t\t\t}\n");
+                    }
                     fprintf(fp,
                             "\t\t\tuint32_t size_%s __attribute__((unused)) = "
-                            "Unpack<uint32_t,uint32_t>(ptr + %s);\n",
-                            var_name, varoffset.c_str());
+                            "Unpack<uint32_t,uint32_t>(ptr + curOffset);\n",
+                            var_name);
                 }
 
                 if (!v->isDMA()) {
                     if (v->pointerDir() & Var::POINTER_IN) {
                         if (pass == PASS_VariableDeclarations) {
+                            fprintf(fp, "\t\t\tif (packetLen - curOffset - 4 < size_%s) {\n",
+                                    var_name);
+                            emitTruncatedAbort(j);
+                            fprintf(fp, "\t\t\t}\n");
 #if USE_ALIGNED_BUFFERS
-                            fprintf(fp, "\t\t\tInputBuffer inptr_%s(ptr + %s + 4, size_%s);\n",
-                                    var_name, varoffset.c_str(), var_name);
+                            fprintf(fp, "\t\t\tInputBuffer inptr_%s(ptr + curOffset + 4, size_%s);\n",
+                                    var_name, var_name);
+                            fprintf(fp, "\t\t\tcurOffset += 4 + static_cast<size_t>(size_%s);\n",
+                                    var_name);
                             if (v->unpackExpression().size() > 0) {
                                 fprintf(fp,
                                         "\t\t\tvoid* inptr_%s_unpacked;\n"
@@ -1263,8 +1403,10 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
                                     var_name);
                         }
 #else   // !USE_ALIGNED_BUFFERS
-                            fprintf(fp, "unsigned char *inptr_%s = (ptr + %s + 4);\n", var_name,
-                                    varoffset.c_str());
+                            fprintf(fp, "unsigned char *inptr_%s = (ptr + curOffset + 4);\n",
+                                    var_name);
+                            fprintf(fp, "\t\t\tcurOffset += 4 + static_cast<size_t>(size_%s);\n",
+                                    var_name);
                         }
                         if (pass == PASS_FunctionCall && v->pointerDir() == Var::POINTER_IN) {
                             if (v->nullAllowed()) {
@@ -1281,10 +1423,12 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
                                     var_name);
                         }
 #endif  // !USE_ALIGNED_BUFFERS
-                        varoffset += " + 4 + size_";
-                        varoffset += var_name;
                     }
                     if (v->pointerDir() & Var::POINTER_OUT) {  // out pointer;
+                        if (pass == PASS_VariableDeclarations &&
+                            v->pointerDir() == Var::POINTER_OUT) {
+                            fprintf(fp, "\t\t\tcurOffset += 4;\n");
+                        }
                         if (pass == PASS_TmpBuffAlloc) {
                             if (!totalTmpBuffExist) {
                                 fprintf(fp, "\t\t\tsize_t totalTmpSize = size_%s;\n", var_name);
@@ -1302,8 +1446,12 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
                             // If both input and output variable, initialize with the input.
                             if (v->pointerDir() == Var::POINTER_INOUT) {
                                 fprintf(fp,
-                                        "\t\t\tmemcpy(outptr_%s.get(), inptr_%s.get(), size_%s);\n",
-                                        var_name, var_name, var_name);
+                                        "\t\t\tif (size_%s > 0 && outptr_%s.get() && "
+                                        "inptr_%s.get()) {\n"
+                                        "\t\t\t\tmemcpy(outptr_%s.get(), inptr_%s.get(), "
+                                        "size_%s);\n"
+                                        "\t\t\t}\n",
+                                        var_name, var_name, var_name, var_name, var_name, var_name);
                             }
 
                             if (v->hostPackExpression() != "") {
@@ -1356,28 +1504,80 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
                             }
                         } else if (pass == PASS_DebugPrint) {
                             fprintf(fp, "(%s)(outptr_%s), size_%s", var_type_name, var_name,
-                                    varoffset.c_str());
+                                    var_name);
                         }
 #endif  // !USE_ALIGNED_BUFFERS
-                        if (v->pointerDir() == Var::POINTER_OUT) {
-                            varoffset += " + 4";
-                        }
                     }
                 }
             }
 
             if (pass == PASS_Protocol) {
+                fprintf(fp, "\t\t\tif (useChecksum) {\n");
+                fprintf(fp, "\t\t\t\tif (packetLen - curOffset < checksumSize) {\n");
+                emitTruncatedAbort(evars.size());
+                fprintf(fp, "\t\t\t\t}\n");
                 fprintf(fp,
-                        "\t\t\tif (useChecksum) {\n"
-                        "\t\t\t\tChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, %s, "
-                        "ptr + %s, checksumSize,"
+                        "\t\t\t\tChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, "
+                        "curOffset, ptr + curOffset, checksumSize,"
                         "\n\t\t\t\t\t\"%s::decode,"
                         " OP_%s: GL checksumCalculator failure\\n\");\n"
                         "\t\t\t}\n",
-                        varoffset.c_str(), varoffset.c_str(), classname.c_str(), e->name().c_str());
+                        classname.c_str(), e->name().c_str());
 
-                varoffset += " + 4";
+                // Evaluate the guest-controlled size/count checks before the reply buffer is
+                // allocated so invalid parameters are reported first.
+                if (hasDecoderChecks) {
+                    fprintf(fp, "\t\t\tconst bool decoderParamsValid = ");
+                    const auto& checks = e->decoderChecks();
+                    for (size_t c = 0; c < checks.size(); ++c) {
+                        if (c > 0) fprintf(fp, " && ");
+                        fprintf(fp, "(%s)", checks[c].c_str());
+                    }
+                    fprintf(fp, ";\n");
+                    fprintf(fp, "\t\t\tif (!decoderParamsValid) {\n");
+                    fprintf(fp,
+                            "\t\t\t\tGFXSTREAM_ERROR(\"%s::decode: OP_%s invalid buffer/size "
+                            "parameters\\n\");\n",
+                            classname.c_str(), e->name().c_str());
+                    fprintf(fp, "\t\t\t\tif (this->onInvalidParam) {\n");
+                    fprintf(fp, "\t\t\t\t\tthis->onInvalidParam(this, \"OP_%s\");\n",
+                            e->name().c_str());
+                    fprintf(fp, "\t\t\t\t}\n");
+                    fprintf(fp, "\t\t\t}\n");
+                }
             }
+
+#if USE_ALIGNED_BUFFERS
+            if (pass == PASS_MemAlloc && hasBufferAllocChecks) {
+                fprintf(fp, "\t\t\tconst bool decoderBuffersAllocated = true");
+                for (size_t j = 0; j < evars.size(); j++) {
+                    Var* v = &evars[j];
+                    if (v->isVoid() || !v->isPointer() || v->isDMA()) {
+                        continue;
+                    }
+                    const char* var_name = v->name().c_str();
+                    if (v->pointerDir() & Var::POINTER_IN) {
+                        fprintf(fp, " && (size_%s == 0 || inptr_%s.get() != nullptr)", var_name,
+                                var_name);
+                    }
+                    if (v->pointerDir() & Var::POINTER_OUT) {
+                        fprintf(fp, " && (size_%s == 0 || outptr_%s.get() != nullptr)", var_name,
+                                var_name);
+                    }
+                }
+                fprintf(fp, ";\n");
+                fprintf(fp, "\t\t\tif (!decoderBuffersAllocated) {\n");
+                fprintf(fp,
+                        "\t\t\t\tGFXSTREAM_ERROR(\"%s::decode: OP_%s failed to allocate aligned "
+                        "buffer copies\\n\");\n",
+                        classname.c_str(), e->name().c_str());
+                fprintf(fp, "\t\t\t\tif (this->onOutOfMemory) {\n");
+                fprintf(fp, "\t\t\t\t\tthis->onOutOfMemory(this, \"OP_%s\");\n",
+                        e->name().c_str());
+                fprintf(fp, "\t\t\t\t}\n");
+                fprintf(fp, "\t\t\t}\n");
+            }
+#endif
 
             if (pass == PASS_FunctionCall || pass == PASS_DebugPrint) {
                 fprintf(fp, ");\n");
@@ -1389,19 +1589,11 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
                             "\t\t\tstd::memcpy(&tmpBuf[%s], &function_call_retval, sizeof(%s));\n",
                             totalTmpBuffOffset.c_str(), retvalType.c_str());
                     }
-
-                    // unlock all dma buffers that have been passed
-                    for (size_t j = 0; j < evars.size(); j++) {
-                        Var* v = &evars[j];
-                        if (v->isVoid()) {
-                            continue;
-                        }
-                        const char* var_name = v->name().c_str();
-                        if (v->isDMA()) {
-                            fprintf(fp, "\t\t\tstream->unlockDma(var_%s_guest_paddr);\n", var_name);
-                        }
-                    }
                 }
+            }
+
+            if (pass == PASS_FlushOutput && !decoderGate.empty()) {
+                fprintf(fp, "\t\t\t}\n");
             }
 
             if (pass == PASS_TmpBuffAlloc) {
@@ -1417,11 +1609,23 @@ int ApiGen::genDecoderImpl(const std::string& filename) {
                 if (totalTmpBuffExist) {
                     fprintf(fp,
                             "\t\t\ttotalTmpSize += checksumSize;\n"
-                            "\t\t\tunsigned char *tmpBuf = stream->alloc(totalTmpSize);\n");
+                            "\t\t\tunsigned char *tmpBuf = stream->alloc(totalTmpSize);\n"
+                            "\t\t\tif (!tmpBuf) {\n"
+                            "\t\t\t\tGFXSTREAM_ERROR(\"%s::decode: OP_%s failed to allocate "
+                            "%%zu reply bytes\\n\", totalTmpSize);\n",
+                            classname.c_str(), e->name().c_str());
+                    emitUnlockDma(evars.size(), "\t\t\t\t");
+                    fprintf(fp,
+                            "\t\t\t\tgfxstream::base::endTrace();\n"
+                            "\t\t\t\treturn ptr - (unsigned char*)buf;\n"
+                            "\t\t\t}\n");
                 }
             }
 
             if (pass == PASS_Epilog) {
+                // Unlock all dma buffers unconditionally (even if decoderParamsValid was false).
+                emitUnlockDma(evars.size(), "\t\t\t");
+
                 // send back out pointers data as well as retval
                 if (totalTmpBuffExist) {
                     fprintf(fp,

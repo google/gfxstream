@@ -1689,6 +1689,12 @@ DEFINE_ALIAS_FUNCTION(reservedunmarshal_VkMemoryDedicatedAllocateInfo,
                       reservedunmarshal_VkMemoryDedicatedAllocateInfoKHR)
 
 #endif
+#ifdef VK_KHR_shader_bfloat16
+void reservedunmarshal_VkPhysicalDeviceShaderBfloat16FeaturesKHR(
+    VulkanStream* vkStream, VkStructureType rootType,
+    VkPhysicalDeviceShaderBfloat16FeaturesKHR* forUnmarshaling, uint8_t** ptr);
+
+#endif
 #ifdef VK_KHR_get_memory_requirements2
 DEFINE_ALIAS_FUNCTION(reservedunmarshal_VkBufferMemoryRequirementsInfo2,
                       reservedunmarshal_VkBufferMemoryRequirementsInfo2KHR)
@@ -2047,6 +2053,20 @@ void reservedunmarshal_VkSwapchainPresentScalingCreateInfoKHR(
 void reservedunmarshal_VkReleaseSwapchainImagesInfoKHR(
     VulkanStream* vkStream, VkStructureType rootType,
     VkReleaseSwapchainImagesInfoKHR* forUnmarshaling, uint8_t** ptr);
+
+#endif
+#ifdef VK_KHR_cooperative_matrix
+void reservedunmarshal_VkCooperativeMatrixPropertiesKHR(
+    VulkanStream* vkStream, VkStructureType rootType,
+    VkCooperativeMatrixPropertiesKHR* forUnmarshaling, uint8_t** ptr);
+
+void reservedunmarshal_VkPhysicalDeviceCooperativeMatrixFeaturesKHR(
+    VulkanStream* vkStream, VkStructureType rootType,
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR* forUnmarshaling, uint8_t** ptr);
+
+void reservedunmarshal_VkPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    VulkanStream* vkStream, VkStructureType rootType,
+    VkPhysicalDeviceCooperativeMatrixPropertiesKHR* forUnmarshaling, uint8_t** ptr);
 
 #endif
 #ifdef VK_KHR_vertex_attribute_divisor
@@ -2734,6 +2754,12 @@ void reservedunmarshal_VkPhysicalDeviceBorderColorSwizzleFeaturesEXT(
 void reservedunmarshal_VkSamplerBorderColorComponentMappingCreateInfoEXT(
     VulkanStream* vkStream, VkStructureType rootType,
     VkSamplerBorderColorComponentMappingCreateInfoEXT* forUnmarshaling, uint8_t** ptr);
+
+#endif
+#ifdef VK_EXT_non_seamless_cube_map
+void reservedunmarshal_VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT(
+    VulkanStream* vkStream, VkStructureType rootType,
+    VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT* forUnmarshaling, uint8_t** ptr);
 
 #endif
 #ifdef VK_EXT_image_compression_control_swapchain

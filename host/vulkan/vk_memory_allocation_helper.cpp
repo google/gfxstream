@@ -160,14 +160,7 @@ VkResult selectImportGuestBlobStrategy(uint64_t blobId,
                                        const VkMemoryAllocationHelper& helper,
                                        const VkMemoryAllocationInputs& inputs,
                                        VkMemoryAllocationPlan* outPlan) {
-#if defined(__ANDROID__)
-    (void)helper;
-    outPlan->strategy = ImportGuestBlobStrategy{
-        .virtioGpuContextId = inputs.virtioGpuContextId,
-        .blobId = blobId,
-    };
-    return VK_SUCCESS;
-#elif defined(__linux__)
+#if defined(__linux__)
     if (!helper.canUseDmaBuf(inputs)) {
         GFXSTREAM_ERROR("dmabuf not supported");
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -404,20 +397,48 @@ VkResult executeResourceImport(uint32_t handle,
             .name = L"",
         };
 #elif defined(__ANDROID__)
-        auto* ahb =
-            static_cast<AHardwareBuffer*>(reinterpret_cast<void*>(dupHandleInfo->handle));
-        if (ahb == nullptr) {
+        if (dupHandleInfo->streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB) {
+            auto* ahb =
+                static_cast<AHardwareBuffer*>(reinterpret_cast<void*>(dupHandleInfo->handle));
+            if (ahb == nullptr) {
+                GFXSTREAM_ERROR(
+                    "Invalid AHardwareBuffer external memory handle for %s object, with "
+                    "internal handle: %d",
+                    isColorBuffer ? "ColorBuffer" : "Buffer", handle);
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            outNode->ownedAhb.reset(ahb);
+            outNode->pNextStruct = VkImportAndroidHardwareBufferInfoANDROID{
+                .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
+                .pNext = nullptr,
+                .buffer = ahb,
+            };
+        } else if (isPosixFdBlobStreamHandleType(dupHandleInfo->streamHandleType)) {
+            const int rawFd = dupHandleInfo->getFd();
+            if (rawFd < 0) {
+                GFXSTREAM_ERROR(
+                    "Invalid duplicated external memory descriptor (%d) for %s object, with "
+                    "internal handle: %d",
+                    rawFd, isColorBuffer ? "ColorBuffer" : "Buffer", handle);
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            outNode->ownedDescriptor = ManagedDescriptor(rawFd);
+            outNode->pNextStruct = VkImportMemoryFdInfoKHR{
+                .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+                .pNext = nullptr,
+                .handleType =
+                    (dupHandleInfo->streamHandleType == STREAM_HANDLE_TYPE_MEM_DMABUF)
+                        ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                        : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                .fd = rawFd,
+            };
+        } else {
             GFXSTREAM_ERROR(
-                "Invalid AHardwareBuffer external memory handle for %s object, with "
-                "internal handle: %d",
-                isColorBuffer ? "ColorBuffer" : "Buffer", handle);
+                "Unsupported external memory handle type 0x%x for %s object, with internal "
+                "handle: %d",
+                dupHandleInfo->streamHandleType, isColorBuffer ? "ColorBuffer" : "Buffer", handle);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
-        outNode->pNextStruct = VkImportAndroidHardwareBufferInfoANDROID{
-            .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
-            .pNext = nullptr,
-            .buffer = ahb,
-        };
 #else
         const int rawFd = dupHandleInfo->getFd();
         if (rawFd < 0) {
@@ -446,12 +467,7 @@ VkResult executeResourceImport(uint32_t handle,
 VkResult executeImportGuestBlob(const ImportGuestBlobStrategy& strategy,
                                 VkExternalMemoryProvider* provider,
                                 ExternalMemoryChainNode* outNode) {
-#if defined(__ANDROID__)
-    (void)strategy;
-    (void)provider;
-    (void)outNode;
-    return VK_SUCCESS;
-#elif defined(__linux__)
+#if defined(__linux__)
     std::optional<DescriptorType> rawDescriptorOpt =
         provider->removeBlobDescriptor(strategy.virtioGpuContextId, strategy.blobId);
     if (!rawDescriptorOpt || *rawDescriptorOpt < 0) {
@@ -836,6 +852,13 @@ bool VkMemoryAllocationPlan::isHostVisible() const {
 }
 
 uint32_t VkMemoryAllocationPlan::computeCaching() const {
+    if (const auto* sharedMem = std::get_if<HostVisibleSharedMemoryStrategy>(&strategy);
+        sharedMem && !sharedMem->allocateAsUdmabuf) {
+        // SystemBlob imports normal cached SharedMemory pages via VK_EXT_external_memory_host,
+        // so guest Stage-1/2 mappings must also use write-back caching regardless of whether
+        // the host Vulkan memory type reports HOST_CACHED_BIT.
+        return MAP_CACHE_CACHED;
+    }
     const VkMemoryPropertyFlags flags = hostMemoryInfo.memoryType.propertyFlags;
     if (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) {
         return MAP_CACHE_CACHED;

@@ -19,6 +19,7 @@
 #include <unordered_map>
 
 #include "vk_decoder.h"
+#include "vk_decoder_global_state.h"
 #include "vulkan_boxed_handles.h"
 #include "gfxstream/containers/EntityManager.h"
 
@@ -47,6 +48,78 @@ uint32_t GetOpcode(const VkSnapshotApiCallInfo& info) {
 }
 #endif
 
+// Wire format of OP_vkBindImageMemory (see VkEncoder::vkBindImageMemory / VkDecoder::decode):
+//   [opcode: u32][packetLen: u32][optional seqno: u32]
+//   [device: u64][image: u64][memory: u64][memoryOffset: u64]
+// Minimum packet size is 40 bytes without seqno or 44 bytes with seqno (when
+// VulkanQueueSubmitWithCommands is enabled); VkDecoder::decode advances by
+// packetLen and permits trailing bytes.
+constexpr size_t kBindImageMemoryPayloadBytes = 4 * sizeof(uint64_t);
+constexpr size_t kBindImageMemoryHeaderBytesNoSeqno = 2 * sizeof(uint32_t);
+constexpr size_t kBindImageMemoryHeaderBytesWithSeqno = 3 * sizeof(uint32_t);
+constexpr size_t kBindImageMemoryPacketSizeNoSeqno =
+    kBindImageMemoryHeaderBytesNoSeqno + kBindImageMemoryPayloadBytes;
+
+bool extractBindImageMemoryBoxedImage(const uint8_t* packet, size_t packetLenBytes,
+                                      DependencyGraph& graph, uint64_t* outBoxedImage) {
+    if (packetLenBytes < kBindImageMemoryPacketSizeNoSeqno) {
+        return false;
+    }
+    uint32_t opcode = 0;
+    uint32_t declaredPacketLen = 0;
+    memcpy(&opcode, packet, sizeof(uint32_t));
+    memcpy(&declaredPacketLen, packet + sizeof(uint32_t), sizeof(uint32_t));
+    if (opcode != OP_vkBindImageMemory || declaredPacketLen != packetLenBytes) {
+        return false;
+    }
+
+    auto isLiveImageNode = [&graph](uint64_t handle) {
+        return handle != 0 && graph.getNodeIdType(handle) == Tag_VkImage &&
+               graph.getDepNode(handle) != nullptr;
+    };
+
+    if (const VkDecoderGlobalState* globalState = VkDecoderGlobalState::tryGet()) {
+        const size_t headerBytes =
+            globalState->getFeatures().VulkanQueueSubmitWithCommands.enabled()
+                ? kBindImageMemoryHeaderBytesWithSeqno
+                : kBindImageMemoryHeaderBytesNoSeqno;
+        if (packetLenBytes < headerBytes + kBindImageMemoryPayloadBytes) {
+            return false;
+        }
+        uint64_t candidateImage = 0;
+        memcpy(&candidateImage, packet + headerBytes + sizeof(uint64_t), sizeof(uint64_t));
+        if (!isLiveImageNode(candidateImage)) {
+            return false;
+        }
+        *outBoxedImage = candidateImage;
+        return true;
+    }
+
+    // Standalone unit-test fallback when VkDecoderGlobalState is not initialized:
+    // validate handle tags across the payload at the candidate header offset.
+    auto tryReadAtHeaderOffset = [&](size_t headerBytes) {
+        if (packetLenBytes < headerBytes + kBindImageMemoryPayloadBytes) {
+            return false;
+        }
+        uint64_t candidateDevice = 0;
+        uint64_t candidateImage = 0;
+        uint64_t candidateMemory = 0;
+        memcpy(&candidateDevice, packet + headerBytes, sizeof(uint64_t));
+        memcpy(&candidateImage, packet + headerBytes + sizeof(uint64_t), sizeof(uint64_t));
+        memcpy(&candidateMemory, packet + headerBytes + 2 * sizeof(uint64_t), sizeof(uint64_t));
+        if (graph.getNodeIdType(candidateDevice) != Tag_VkDevice ||
+            graph.getNodeIdType(candidateMemory) != Tag_VkDeviceMemory ||
+            !isLiveImageNode(candidateImage)) {
+            return false;
+        }
+        *outBoxedImage = candidateImage;
+        return true;
+    };
+
+    return tryReadAtHeaderOffset(kBindImageMemoryHeaderBytesWithSeqno) ||
+           tryReadAtHeaderOffset(kBindImageMemoryHeaderBytesNoSeqno);
+}
+
 }  // namespace
 
 VkReconstruction::VkReconstruction() = default;
@@ -54,6 +127,7 @@ VkReconstruction::VkReconstruction() = default;
 void VkReconstruction::clear() {
     mGraph.clear();
     mApiCallManager.clear();
+    mAuthoritativeBindImageHandle = 0;
 }
 
 void VkReconstruction::saveReplayBuffers(gfxstream::Stream* stream) {
@@ -131,6 +205,7 @@ VkSnapshotApiCallHandle VkReconstruction::createApiCallInfo() {
 void VkReconstruction::removeHandleFromApiInfo(VkSnapshotApiCallHandle h, uint64_t toRemove) {}
 
 void VkReconstruction::destroyApiCallInfoIfUnused(VkSnapshotApiCallHandle handle) {
+    mAuthoritativeBindImageHandle = 0;
     VkSnapshotApiCallInfo* info = mApiCallManager.get(handle);
     if (!info) return;
 
@@ -160,9 +235,18 @@ void VkReconstruction::removeUnusedApiCalls(const std::vector<uint64_t>& unusedA
 
 void VkReconstruction::setApiTrace(VkSnapshotApiCallHandle apiCallHandle, const uint8_t* packet,
                                    size_t packetLenBytes) {
+    mAuthoritativeBindImageHandle = 0;
     VkSnapshotApiCallInfo* info = mApiCallManager.get(apiCallHandle);
     if (info && packet && packetLenBytes > 0) {
         info->packet.assign(packet, packet + packetLenBytes);
+        uint64_t boxedImage = 0;
+        if (info->createdHandles.size() == 1 &&
+            mGraph.getNodeIdType(info->createdHandles[0]) == Tag_VkBindMemory &&
+            extractBindImageMemoryBoxedImage(packet, packetLenBytes, mGraph, &boxedImage)) {
+            addHandleDependency(info->createdHandles.data(), info->createdHandles.size(),
+                                boxedImage);
+            mAuthoritativeBindImageHandle = info->createdHandles[0];
+        }
     }
 }
 
@@ -232,6 +316,13 @@ void VkReconstruction::addHandleDependency(const uint64_t* handles, uint32_t cou
     if (!handles) return;
 
     if (!parentHandle) return;
+
+    if (mAuthoritativeBindImageHandle != 0 && count == 1 &&
+        handles[0] == mAuthoritativeBindImageHandle &&
+        mGraph.getNodeIdType(parentHandle) == Tag_VkImage) {
+        mAuthoritativeBindImageHandle = 0;
+        return;
+    }
 
     mGraph.addNodeIdDependencies(handles, count, parentHandle);
 }

@@ -126,7 +126,9 @@ public:
             } else {
                 mPtr = malloc(size);
             }
-            memcpy(mPtr, input, size);
+            if (mPtr != nullptr && input != nullptr && size > 0) {
+                std::memcpy(mPtr, input, size);
+            }
         }
     }
 
@@ -158,9 +160,15 @@ public:
             mOrigBuff(ptr), mSize(size) {
         if (((uintptr_t)ptr & (Align - 1U)) == 0) {
             mPtr = ptr;
+            if (mPtr != nullptr && size > 0) {
+                std::memset(mPtr, 0, size);
+            }
         } else {
             if (size <= StackSize) {
                 mPtr = &mArray[0];
+                if (size > 0) {
+                    std::memset(mPtr, 0, size);
+                }
             } else {
                 mPtr = calloc(1, size);
             }
@@ -176,8 +184,8 @@ public:
     void* get() const { return mPtr; }
 
     void flush() {
-        if (mPtr != mOrigBuff) {
-            memcpy(mOrigBuff, mPtr, mSize);
+        if (mPtr != mOrigBuff && mPtr != nullptr && mOrigBuff != nullptr && mSize > 0) {
+            std::memcpy(mOrigBuff, mPtr, mSize);
         }
     }
 
@@ -196,5 +204,32 @@ private:
 // Pin the defaults for the commonly used type names
 using InputBuffer = GenericInputBuffer<>;
 using OutputBuffer = GenericOutputBuffer<>;
+
+// Returns true if |list|, an array of 32-bit (key, value) attribute pairs that is |byteSize|
+// bytes long, contains |terminator| at a key position before its end, so that a consumer
+// scanning for |terminator| (e.g. EGL_NONE) never reads past |byteSize|. An empty list
+// (|byteSize| == 0) is accepted; callers must substitute their own terminated list for it.
+inline bool IsAttribListTerminated(const void* list, size_t byteSize, int32_t terminator) {
+    if (byteSize == 0) {
+        return true;
+    }
+    if (list == nullptr) {
+        return false;
+    }
+    const size_t count = byteSize / sizeof(int32_t);
+    const unsigned char* bytes = static_cast<const unsigned char*>(list);
+    for (size_t i = 0; i < count; i += 2) {
+        int32_t key = 0;
+        std::memcpy(&key, bytes + i * sizeof(int32_t), sizeof(key));
+        if (key == terminator) {
+            return true;
+        }
+        if (i + 1 >= count) {
+            // A key without a value.
+            return false;
+        }
+    }
+    return false;
+}
 
 }  // namespace gfxstream

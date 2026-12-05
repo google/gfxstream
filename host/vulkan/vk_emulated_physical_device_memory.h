@@ -25,6 +25,18 @@ namespace gfxstream {
 namespace host {
 namespace vk {
 
+void configureAndroidHostMemoryTransport(gfxstream::host::FeatureSet* features,
+                                         bool supportsExternalMemoryHost, bool canUseUdmabuf,
+                                         bool hostCpuCacheCoherent);
+
+// Returns `desiredPropertyFlags` when at least one memory type in `requiredMemoryTypeBits`
+// advertises any of `desiredPropertyFlags`; otherwise relaxes the filter to 0 so callers (such as
+// linear external ColorBuffers backed by a host-visible-only heap) still select a valid bit from
+// `requiredMemoryTypeBits` per VUID-VkMemoryAllocateInfo-memoryTypeIndex-02385.
+VkMemoryPropertyFlags FilterCompatibleMemoryPropertyFlags(
+    const VkPhysicalDeviceMemoryProperties& memProps, uint32_t requiredMemoryTypeBits,
+    VkMemoryPropertyFlags desiredPropertyFlags);
+
 // A physical device may have memory types that are not desirable or are not
 // supportable by the host renderer. This class helps to track the original
 // host memory types, helps to track the emulated memory types shared with the
@@ -83,9 +95,10 @@ class EmulatedPhysicalDeviceMemoryProperties {
     // (e.g. vkGetAndroidHardwareBufferPropertiesANDROID()).
     uint32_t mGuestColorBufferMemoryTypeIndex;
 
-    // The memory type index reported to the guest for tiled images on Apple with system
-    // blobs: device local only, so that the host never imports shared memory for them.
-    std::optional<uint32_t> mGuestAppleSystemBlobMemoryTypeIndex;
+    // The memory type index reported to the guest for tiled images when
+    // SystemBlob is enabled and all host memory types are host visible:
+    // device local only, so that the host never imports shared memory for them.
+    std::optional<uint32_t> mGuestSystemBlobImageMemoryTypeIndex;
 };
 
 }  // namespace vk

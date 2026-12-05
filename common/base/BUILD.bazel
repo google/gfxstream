@@ -38,7 +38,10 @@ objc_library(
     ],
     # These sources use manual reference counting (retain/release, CFRelease),
     # so disable ARC which objc_library enables by default.
-    copts = ["-fno-objc-arc"],
+    copts = [
+        "-fno-objc-arc",
+        "-std=c++20",
+    ],
     sdk_frameworks = [
         "IOKit",
         "AppKit",
@@ -157,6 +160,7 @@ cc_test(
         "HybridEntityManager_unittest.cpp",
         "LruCache_unittest.cpp",
         "ManagedDescriptor_unittest.cpp",
+        "PathUtils_unittest.cpp",
         "SharedMemory_unittest.cpp",
         "StringFormat_unittest.cpp",
         "TypeTraits_unittest.cpp",

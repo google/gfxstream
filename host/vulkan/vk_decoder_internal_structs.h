@@ -60,6 +60,14 @@ namespace vk {
 template <class TDispatch>
 class ExternalFencePool {
    public:
+    enum class PooledFenceState {
+        // Fence may have pending GPU work or be signaled; vkGetFenceStatus must confirm VK_SUCCESS.
+        kPendingOrSignaled,
+        // Fence is known to be unsignaled with no pending GPU work (never submitted since
+        // creation or last reset).
+        kIdleUnsignaled,
+    };
+
     ExternalFencePool(TDispatch* dispatch, VkDevice device)
         : m_vk(dispatch), mDevice(device), mMaxSize(5) {}
 
@@ -71,9 +79,9 @@ class ExternalFencePool {
         }
     }
 
-    void add(VkFence fence) {
+    void add(VkFence fence, PooledFenceState state = PooledFenceState::kPendingOrSignaled) {
         gfxstream::base::AutoLock lock(mLock);
-        mPool.push_back(fence);
+        mPool.push_back({fence, state});
         if (mPool.size() > mMaxSize) {
             GFXSTREAM_INFO("External fence pool for %p has increased to size %d", mDevice,
                            mPool.size());
@@ -81,54 +89,90 @@ class ExternalFencePool {
         }
     }
 
-    // Returns a signaled fence from the pool, skipping fences for which `canReuse` returns false.
+    // Returns a reusable fence from the pool matching `pCreateInfo`, skipping fences for which
+    // `canReuse` returns false.
     VkFence pop(const VkFenceCreateInfo* pCreateInfo,
                 const std::function<bool(VkFence)>& canReuse = nullptr) {
         VkFence fence = VK_NULL_HANDLE;
+        bool needsReset = false;
+        const bool wantSignaled = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
         {
             gfxstream::base::AutoLock lock(mLock);
-            auto it = std::find_if(mPool.begin(), mPool.end(), [&](const VkFence& fence) {
-                if (canReuse && !canReuse(fence)) {
-                    return false;
-                }
-                VkResult status = m_vk->vkGetFenceStatus(mDevice, fence);
-                if (status != VK_SUCCESS) {
-                    if (status != VK_NOT_READY) {
-                        VK_CHECK(status);
+            auto it = mPool.end();
+            if (!wantSignaled) {
+                it = std::find_if(mPool.begin(), mPool.end(), [&](const PooledFence& entry) {
+                    return entry.state == PooledFenceState::kIdleUnsignaled &&
+                           (!canReuse || canReuse(entry.fence));
+                });
+            }
+            if (it == mPool.end()) {
+                it = std::find_if(mPool.begin(), mPool.end(), [&](const PooledFence& entry) {
+                    if (entry.state != PooledFenceState::kPendingOrSignaled) {
+                        return false;
                     }
+                    if (canReuse && !canReuse(entry.fence)) {
+                        return false;
+                    }
+                    VkResult status = m_vk->vkGetFenceStatus(mDevice, entry.fence);
+                    if (status != VK_SUCCESS) {
+                        if (status != VK_NOT_READY) {
+                            VK_CHECK(status);
+                        }
 
-                    // Status is valid, but fence is not yet signaled
-                    return false;
-                }
-                return true;
-            });
+                        // Status is valid, but fence is not yet signaled
+                        return false;
+                    }
+                    return true;
+                });
+                needsReset = !wantSignaled;
+            }
             if (it == mPool.end()) {
                 return VK_NULL_HANDLE;
             }
 
-            fence = *it;
+            fence = it->fence;
             mPool.erase(it);
         }
 
-        if (!(pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT)) {
+        if (needsReset) {
             VK_CHECK(m_vk->vkResetFences(mDevice, 1, &fence));
         }
 
         return fence;
     }
 
+    bool remove(VkFence fence) {
+        gfxstream::base::AutoLock lock(mLock);
+        auto it = std::find_if(mPool.begin(), mPool.end(),
+                               [fence](const PooledFence& entry) { return entry.fence == fence; });
+        if (it == mPool.end()) {
+            return false;
+        }
+        mPool.erase(it);
+        return true;
+    }
+
     std::vector<VkFence> popAll() {
         gfxstream::base::AutoLock lock(mLock);
-        std::vector<VkFence> popped = mPool;
+        std::vector<VkFence> popped;
+        popped.reserve(mPool.size());
+        for (const auto& entry : mPool) {
+            popped.push_back(entry.fence);
+        }
         mPool.clear();
         return popped;
     }
 
    private:
+    struct PooledFence {
+        VkFence fence;
+        PooledFenceState state;
+    };
+
     TDispatch* m_vk;
     VkDevice mDevice;
     gfxstream::base::Lock mLock;
-    std::vector<VkFence> mPool;
+    std::vector<PooledFence> mPool;
     size_t mMaxSize;
 };
 
@@ -145,8 +189,9 @@ struct MemoryInfo {
     // and unmap the mapped memory; only the owner of the mapped memory
     // should call unmap.
     bool needUnmap = false;
+    bool isHostVisible = false;
     // When ptr is null, it means the VkDeviceMemory object
-    // was not allocated with the HOST_VISIBLE property.
+    // is not currently mapped on the host (either non-HOST_VISIBLE or lazily unmapped).
     void* ptr = nullptr;
     VkDeviceSize size;
     // GLDirectMem info
@@ -171,7 +216,6 @@ struct MemoryInfo {
     std::optional<HandleType> boundBuffer;
     // ColorBuffer, provided via vkAllocateMemory().
     std::optional<HandleType> boundColorBuffer;
-    std::unordered_map<VkBuffer, BoundMemoryRange> bufferMemoryRanges;
     std::unordered_map<VkImage, BoundMemoryRange> optimalImageMemoryRanges;
 };
 
@@ -227,6 +271,13 @@ struct ExternalFenceInfo {
     VkExternalFenceHandleTypeFlagBits supportedFenceHandleTypes;
 };
 
+struct AsyncDeviceWaitState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    uint32_t activeOps = 0;
+    bool closing = false;
+};
+
 struct DeviceInfo {
     std::unordered_map<uint32_t, std::vector<VkQueue>> queues;
     std::vector<std::string> enabledExtensionNames;
@@ -242,8 +293,11 @@ struct DeviceInfo {
     std::unique_ptr<ExternalFencePool<VulkanDispatch>> externalFencePool = nullptr;
     std::unique_ptr<GpuDecompressionPipelineManager> decompPipelines = nullptr;
     DeviceOpTrackerPtr deviceOpTracker = nullptr;
+    std::shared_ptr<AsyncDeviceWaitState> asyncWaitState = std::make_shared<AsyncDeviceWaitState>();
     std::optional<uint32_t> virtioGpuContextId;
     uint32_t maxImageDimension2D = 0;  // Physical device limit cached for efficient validation
+    // Host-mapped allocations tracked for emulated-coherent cache maintenance.
+    std::unordered_set<VkDeviceMemory> emulatedCoherentMemories;
 
     bool needEmulatedDecompression(VkFormat format) {
         return (emulateTextureEtc2 && isEtc2(format)) ||
@@ -354,6 +408,9 @@ struct ImageInfo {
     VkDevice device;
     Boxed<VkImage> boxed;
     VkImageCreateInfo imageCreateInfoShallow;
+    // Usage requested before snapshot transfer usage (`kSnapshotTransferUsage`) was injected on
+    // the original optimal-tiling image.
+    std::optional<VkImageUsageFlags> preSnapshotUsage;
     std::unique_ptr<AndroidNativeBufferInfo> anbInfo;
     // Compression info, only valid if texture needs emulated decompression
     std::unique_ptr<CompressedImageInfo> compressInfo;
@@ -535,6 +592,11 @@ struct FenceInfo {
     };
     std::shared_ptr<WaitState> waitState = std::make_shared<WaitState>();
 
+    bool isNotWaitable() const {
+        std::lock_guard<std::mutex> lock(waitState->mutex);
+        return waitState->state == State::kNotWaitable;
+    }
+
     void setState(State state) {
         {
             std::lock_guard<std::mutex> lock(waitState->mutex);
@@ -547,11 +609,41 @@ struct FenceInfo {
     }
 
     bool external = false;
+    uint64_t generation = 0;
+    uint32_t pendingExportWaits = 0;
+    bool recycleWhenExportWaitsDone = false;
 
     // If this fence was used in an additional host operation that must be waited
     // upon before destruction (e.g. as part of a vkAcquireImageANDROID() call),
     // the waitable that tracking that host operation.
     std::optional<DeviceOpWaitable> latestUse;
+};
+
+struct ExportedSemaphoreSyncKey {
+    VkDevice device = VK_NULL_HANDLE;
+    uint64_t syncId = 0;
+
+    bool operator==(const ExportedSemaphoreSyncKey& other) const {
+        return device == other.device && syncId == other.syncId;
+    }
+
+    struct Hash {
+        size_t operator()(const ExportedSemaphoreSyncKey& k) const {
+            return std::hash<VkDevice>{}(k.device) ^
+                   (std::hash<uint64_t>{}(k.syncId) + 0x9e3779b97f4a7c15ULL +
+                    (std::hash<VkDevice>{}(k.device) << 6) +
+                    (std::hash<VkDevice>{}(k.device) >> 2));
+        }
+    };
+};
+
+struct ExportedSemaphoreSyncInfo {
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t contextId = 0;
+    VulkanDispatch* vk = nullptr;
+    VkFence underlying = VK_NULL_HANDLE;
+    std::shared_ptr<void> fenceLifetime;
+    bool tracksOrigFenceWait = false;
 };
 
 struct SemaphoreInfo {
@@ -563,6 +655,9 @@ struct SemaphoreInfo {
     // upon before destruction (e.g. as part of a vkAcquireImageANDROID() call),
     // the waitable that tracking that host operation.
     std::optional<DeviceOpWaitable> latestUse;
+    VkFence latestFence = VK_NULL_HANDLE;
+    uint64_t latestFenceGeneration = 0;
+    std::weak_ptr<void> latestFenceLifetime;
 
     bool isSignaled{false};        // only valid for binary semaphore
     uint64_t lastSignalValue = 0;  // Only valid when the virtual queue feature is enabled
@@ -824,6 +919,9 @@ struct InstanceObjects {
         std::unordered_map<VkSemaphore, SemaphoreInfo> semaphores;
         std::unordered_map<VkShaderModule, ShaderModuleInfo> shaderModules;
         std::unordered_map<VkSamplerYcbcrConversion, SamplerYcbcrConversionInfo> samplerYcbcrConversions;
+        std::unordered_map<ExportedSemaphoreSyncKey, ExportedSemaphoreSyncInfo,
+                           ExportedSemaphoreSyncKey::Hash>
+            exportedSemaphoreSyncs;
     };
     std::vector<DeviceObjects> devices;
 };

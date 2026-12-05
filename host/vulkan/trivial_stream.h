@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "gfxstream/host/iostream.h"
@@ -33,6 +34,9 @@ class TrivialStream : public IOStream {
         size_t allocSize = (m_bufsize < minSize ? minSize : m_bufsize);
         if (mWriteBuffer.size() < allocSize) {
             mWriteBuffer.resize(allocSize);
+        }
+        if (allocSize > 0) {
+            std::memset(mWriteBuffer.data(), 0, allocSize);
         }
         return mWriteBuffer.data();
     }

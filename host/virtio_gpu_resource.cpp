@@ -14,6 +14,9 @@
 
 #include "virtio_gpu_resource.h"
 
+#if defined(__ANDROID__)
+#include <android/hardware_buffer.h>
+#endif
 #include <drm/drm_fourcc.h>
 
 #include <cinttypes>
@@ -137,25 +140,62 @@ VirtioGpuResourceType GetResourceType(const struct stream_renderer_import_data& 
     return VirtioGpuResourceType::COLOR_BUFFER;
 }
 
-// Fills `outHandle` from an exported descriptor, consolidating the platform
-// `#ifdef`s: on Android the descriptor is an opaque handle taken by value; on
-// other platforms it is a ManagedDescriptor whose ownership is released to the
-// VMM. Returns 0 on success, -EINVAL if the descriptor could not be obtained.
+#if defined(__ANDROID__)
+struct AhbDrmFormatInfo {
+    uint32_t drmFourcc;
+    uint32_t bytesPerPixel;
+};
+
+std::optional<AhbDrmFormatInfo> GetAhbDrmFormatInfo(uint32_t ahbFormat) {
+    switch (ahbFormat) {
+        case AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_ABGR8888, 4};
+        case AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_XBGR8888, 4};
+        case AHARDWAREBUFFER_FORMAT_R8G8B8_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_BGR888, 3};
+        case AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_RGB565, 2};
+        case 5:  // AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM (VNDK / HAL_PIXEL_FORMAT_BGRA_8888)
+            return AhbDrmFormatInfo{DRM_FORMAT_ARGB8888, 4};
+        case AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT:
+            return AhbDrmFormatInfo{DRM_FORMAT_ABGR16161616F, 8};
+        case AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_ABGR2101010, 4};
+        case AHARDWAREBUFFER_FORMAT_R8_UNORM:
+            return AhbDrmFormatInfo{DRM_FORMAT_R8, 1};
+        default:
+            return std::nullopt;
+    }
+}
+#endif
+
+// Fills `outHandle` from an exported descriptor: owned descriptors are
+// transferred out of ManagedDescriptor to the VMM, while non-owning platform
+// handles (such as Android AHardwareBuffer*) are passed by value. Returns 0 on
+// success, -EINVAL if the descriptor could not be obtained.
 int fillExportHandle(struct stream_renderer_handle* outHandle, BlobDescriptorType& descriptorInfo) {
-#ifdef __ANDROID__
-    auto rawDescriptor = descriptorInfo.handle;
-#else
-    auto rawDescriptorOpt = descriptorInfo.descriptor.release();
-    if (!rawDescriptorOpt) {
+    if (!outHandle) {
         return -EINVAL;
     }
-    auto rawDescriptor = *rawDescriptorOpt;
-#endif
+    if (auto* managed = std::get_if<ManagedDescriptor>(&descriptorInfo.descriptor)) {
+        auto rawDescriptorOpt = managed->release();
+        if (!rawDescriptorOpt) {
+            return -EINVAL;
+        }
+        auto rawDescriptor = *rawDescriptorOpt;
 #ifdef _WIN32
-    outHandle->os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(rawDescriptor));
+        outHandle->os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(rawDescriptor));
 #else
-    outHandle->os_handle = static_cast<int64_t>(rawDescriptor);
+        if (rawDescriptor < 0) {
+            return -EINVAL;
+        }
+        outHandle->os_handle = static_cast<int64_t>(rawDescriptor);
 #endif
+        outHandle->handle_type = descriptorInfo.streamHandleType;
+        return 0;
+    }
+    outHandle->os_handle = std::get<ExternalHandleType>(descriptorInfo.descriptor);
     outHandle->handle_type = descriptorInfo.streamHandleType;
     return 0;
 }
@@ -272,12 +312,18 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
     } else if (features.ExternalBlob.enabled() &&
                createBlobArgs->blob_mem == STREAM_BLOB_MEM_GUEST &&
                (createBlobArgs->blob_flags & STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE)) {
-#if defined(__ANDROID__)
-        ExternalObjectManager::get()->addBlobDescriptorInfo(
-            contextId, createBlobArgs->blob_id, handle->os_handle, handle->handle_type, 0,
-            std::nullopt);
-#elif defined(__linux__) || defined(__QNX__)
-        ManagedDescriptor managedHandle(handle->os_handle);
+#if defined(__linux__) || defined(__QNX__)
+        if (!handle || handle->os_handle < 0 ||
+            handle->os_handle > std::numeric_limits<int>::max()) {
+            GFXSTREAM_ERROR(
+                "Failed to create blob: invalid guest handle (context=%u, resource=%u, "
+                "blob=%" PRIu64 ", os_handle=%" PRId64 ", expected [0, %d]).",
+                contextId, resourceId, static_cast<uint64_t>(createBlobArgs->blob_id),
+                handle ? static_cast<int64_t>(handle->os_handle) : int64_t{-1},
+                std::numeric_limits<int>::max());
+            return std::nullopt;
+        }
+        ManagedDescriptor managedHandle(static_cast<DescriptorType>(handle->os_handle));
         ExternalObjectManager::get()->addBlobDescriptorInfo(
             contextId, createBlobArgs->blob_id, std::move(managedHandle), handle->handle_type, 0,
             std::nullopt);
@@ -323,14 +369,54 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
         return std::nullopt;
     }
 
-    const auto resourceType = GetResourceType(*importData);
+    struct stream_renderer_import_data resolvedImportData = *importData;
+    const bool isPlatformAhb =
+#if defined(__ANDROID__)
+        (importHandle->handle_type == STREAM_HANDLE_TYPE_PLATFORM_AHB);
+#else
+        false;
+#endif
+#if defined(__ANDROID__)
+    if (isPlatformAhb && !(resolvedImportData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_INFO) &&
+        reinterpret_cast<void*>(static_cast<uintptr_t>(importHandle->os_handle)) != nullptr) {
+        auto* ahb = static_cast<AHardwareBuffer*>(
+            reinterpret_cast<void*>(static_cast<uintptr_t>(importHandle->os_handle)));
+        AHardwareBuffer_Desc ahbDesc = {};
+        AHardwareBuffer_describe(ahb, &ahbDesc);
+        auto fmtInfo = GetAhbDrmFormatInfo(ahbDesc.format);
+        if (!fmtInfo) {
+            GFXSTREAM_ERROR(
+                "Failed to import AHB resource %u: unsupported AHardwareBuffer format %u.",
+                resourceId, ahbDesc.format);
+            return std::nullopt;
+        }
+        const uint64_t strideBytes =
+            static_cast<uint64_t>(ahbDesc.stride) * static_cast<uint64_t>(fmtInfo->bytesPerPixel);
+        if (strideBytes > UINT32_MAX) {
+            GFXSTREAM_ERROR("Failed to import AHB resource %u: stride overflow (%" PRIu64 ").",
+                            resourceId, strideBytes);
+            return std::nullopt;
+        }
+        resolvedImportData.flags |= STREAM_RENDERER_IMPORT_FLAG_3D_INFO;
+        resolvedImportData.info_3d.width = ahbDesc.width;
+        resolvedImportData.info_3d.height = ahbDesc.height;
+        resolvedImportData.info_3d.drm_fourcc = fmtInfo->drmFourcc;
+        resolvedImportData.info_3d.strides[0] = static_cast<uint32_t>(strideBytes);
+    }
+#endif
+
+    // Platform AHB handles are always imported as ColorBuffers (importBuffer does not support
+    // AHB), including 1D R8 AHBs that GetResourceType would otherwise classify as BUFFER.
+    const auto resourceType = isPlatformAhb ? VirtioGpuResourceType::COLOR_BUFFER
+                                            : GetResourceType(resolvedImportData);
     if (resourceType == VirtioGpuResourceType::BUFFER) {
-        if (!FrameBuffer::getFB()->importBuffer(resourceId, importHandle, importData)) {
+        if (!FrameBuffer::getFB()->importBuffer(resourceId, importHandle, &resolvedImportData)) {
             GFXSTREAM_ERROR("Failed to import buffer %u into FrameBuffer.", resourceId);
             return std::nullopt;
         }
     } else if (resourceType == VirtioGpuResourceType::COLOR_BUFFER) {
-        if (!FrameBuffer::getFB()->importColorBuffer(resourceId, importHandle, importData)) {
+        if (!FrameBuffer::getFB()->importColorBuffer(resourceId, importHandle,
+                                                     &resolvedImportData)) {
             GFXSTREAM_ERROR("Failed to import color buffer %u into FrameBuffer.", resourceId);
             return std::nullopt;
         }
@@ -565,6 +651,65 @@ int VirtioGpuResource::TransferRead(uint64_t offset, stream_renderer_box* box,
     } else if (mResourceType == VirtioGpuResourceType::BUFFER) {
         ret = ReadFromBufferToLinear(offset, box);
     } else if (mResourceType == VirtioGpuResourceType::COLOR_BUFFER) {
+        // VMM display fallback (e.g. non-AHB DMA_BUF ColorBuffers) calls TransferRead with
+        // caller-supplied target iovs on ColorBuffers that have no guest AttachIov backing.
+        // Prefer importing the dmabuf directly in the Wayland bridge or crosvm GPU display and
+        // blitting to an AHB instead of falling back to CPU TransferRead when supported.
+        // Lazily allocate a linear staging buffer only when caller-supplied iovs are valid
+        // and large enough to hold the full ColorBuffer transfer.
+        if (mIovs.empty() && iovs && mCreateArgs) {
+            if (box->w == 0U || box->h == 0U || box->x > mCreateArgs->width ||
+                box->y > mCreateArgs->height || box->w > mCreateArgs->width - box->x ||
+                box->h > mCreateArgs->height - box->y) {
+                GFXSTREAM_ERROR(
+                    "Failed to transfer: invalid box (%u,%u,%u,%u) for resource %d (%ux%u).",
+                    box->x, box->y, box->w, box->h, mId, mCreateArgs->width, mCreateArgs->height);
+                return -EINVAL;
+            }
+            size_t totalIovSize = 0;
+            for (const auto& iov : *iovs) {
+                if (iov.iov_len > 0 && !iov.iov_base) {
+                    GFXSTREAM_ERROR("Failed to transfer: null caller iov base for resource %d.",
+                                    mId);
+                    return -EINVAL;
+                }
+                if (!SafeAddSizeT(totalIovSize, iov.iov_len, &totalIovSize)) {
+                    GFXSTREAM_ERROR(
+                        "Failed to transfer: caller iov length overflows for resource %d.", mId);
+                    return -EINVAL;
+                }
+            }
+            const size_t requiredSize =
+                GetTransferSize(mCreateArgs->format, mCreateArgs->width, mCreateArgs->height, 0, 0,
+                                mCreateArgs->width, mCreateArgs->height);
+            const size_t transferStart =
+                GetTransferOffset(mCreateArgs->format, mCreateArgs->width, mCreateArgs->height,
+                                  box->x, box->y, box->w, box->h);
+            const size_t transferLength =
+                GetTransferSize(mCreateArgs->format, mCreateArgs->width, mCreateArgs->height,
+                                box->x, box->y, box->w, box->h);
+            size_t requiredIovSize = 0;
+            if (!ToGfxstreamFormat(mCreateArgs->format) || requiredSize == 0 ||
+                requiredSize == std::numeric_limits<size_t>::max() ||
+                requiredSize > std::numeric_limits<uint32_t>::max() ||
+                transferStart == std::numeric_limits<size_t>::max() || transferLength == 0 ||
+                transferLength == std::numeric_limits<size_t>::max() ||
+                !SafeAddSizeT(transferStart, transferLength, &requiredIovSize) ||
+                requiredIovSize > requiredSize || requiredIovSize > totalIovSize) {
+                GFXSTREAM_ERROR(
+                    "Failed to transfer: invalid or undersized caller iovs for resource %d "
+                    "(total=%zu, required_iov=%zu, surface=%zu).",
+                    mId, totalIovSize, requiredIovSize, requiredSize);
+                return -EINVAL;
+            }
+            if (!FrameBuffer::getFB()) {
+                GFXSTREAM_ERROR("Failed to transfer: FrameBuffer is not initialized.");
+                return -EINVAL;
+            }
+            if (mLinear.empty()) {
+                mLinear.resize(requiredSize, 0);
+            }
+        }
         ret = ReadFromColorBufferToLinear(offset, box);
     } else {
         GFXSTREAM_ERROR("Failed to transfer: unhandled resource type.");
@@ -754,16 +899,20 @@ int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_rende
         return -EINVAL;
     }
 
+    FrameBuffer* fb = FrameBuffer::getFB();
+    if (!fb) {
+        GFXSTREAM_ERROR("Failed to transfer: FrameBuffer is not initialized.");
+        return -EINVAL;
+    }
+
     // We always xfer the whole thing again from GL
     // since it's fiddly to calc / copy-out subregions
     if (IsYuvFormat(format)) {
-        FrameBuffer::getFB()->readColorBufferYUV(mCreateArgs->handle, 0, 0, mCreateArgs->width,
-                                                 mCreateArgs->height, mLinear.data(),
-                                                 mLinear.size());
+        fb->readColorBufferYUV(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
+                               mLinear.data(), mLinear.size());
     } else {
-        FrameBuffer::getFB()->readColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width,
-                                              mCreateArgs->height, format, mLinear.data(),
-                                              mLinear.size());
+        fb->readColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
+                            format, mLinear.data(), mLinear.size());
     }
 
     return 0;
