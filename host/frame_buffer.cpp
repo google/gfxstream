@@ -3631,11 +3631,14 @@ HandleType pickCaptureLayer(const void* buffer) {
     }
 
     // Layer order is bottom to top, so the last qualifying layer is the
-    // topmost one. Only stream it directly when it is opaque; a transparent
-    // window (e.g. the launcher over the wallpaper) needs the composed frame.
+    // topmost one. Stream it directly when it is opaque, or when it is the
+    // only full-screen layer (a game surface with nothing beneath it). A
+    // transparent window over the wallpaper (launcher) needs the composed
+    // frame.
     const int64_t threshold = maxArea - maxArea / 5;
     HandleType best = 0;
     bool opaque = false;
+    int64_t fullScreenBelow = 0;
     for (uint32_t i = 0; i < numLayers; ++i) {
         const ComposeLayer& layer = layers[i];
         if (layer.composeMode == HWC2_COMPOSITION_SOLID_COLOR || !layer.cbHandle) {
@@ -3645,11 +3648,14 @@ HandleType pickCaptureLayer(const void* buffer) {
                 static_cast<int64_t>(layer.displayFrame.right - layer.displayFrame.left) *
                 (layer.displayFrame.bottom - layer.displayFrame.top);
         if (area >= threshold) {
+            if (best != 0) {
+                fullScreenBelow += 1;
+            }
             best = layer.cbHandle;
             opaque = layer.blendMode == HWC2_BLEND_MODE_NONE && layer.alpha >= 0.999f;
         }
     }
-    return opaque ? best : 0;
+    return (opaque || fullScreenBelow == 0) ? best : 0;
 }
 
 }  // namespace
