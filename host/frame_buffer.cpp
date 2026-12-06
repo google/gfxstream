@@ -931,6 +931,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     EGLNativeWindowType m_subWin = {};
     HandleType m_lastPostedColorBuffer = 0;
+    // Set when the last post streamed an HWC layer instead of a composed target.
+    bool m_captureLayerActive = false;
     float m_zRot = 0;
     float m_px = 0;
     float m_py = 0;
@@ -3349,6 +3351,49 @@ int FrameBuffer::Impl::getScreenshot(unsigned int nChannels, unsigned int* width
         return -1;
     }
 
+    // A streamed HWC layer has its own aspect ratio; scale it to fit the
+    // requested size instead of stretching it to the display dimensions.
+    if (m_captureLayerActive && displayId == 0) {
+        uint32_t cw = colorBuffer->getWidth();
+        uint32_t ch = colorBuffer->getHeight();
+        int maxW = desiredWidth > 0 ? desiredWidth : (int)w;
+        int maxH = desiredHeight > 0 ? desiredHeight : (int)h;
+        if (cw > 0 && ch > 0 && maxW > 0 && maxH > 0) {
+            double scale = std::min((double)maxW / cw, (double)maxH / ch);
+            int outW = std::max(1, (int)(cw * scale));
+            int outH = std::max(1, (int)(ch * scale));
+            constexpr unsigned int kMaxDim = 1 << 16;
+            *width = outW;
+            *height = outH;
+            if (*width <= 0 || *width > kMaxDim || *height <= 0 || *height > kMaxDim) {
+                *cPixels = 0;
+                return -1;
+            }
+            const uint64_t needed64 = (uint64_t)nChannels * outW * outH;
+            if (needed64 > SIZE_MAX || *cPixels < (size_t)needed64) {
+                *cPixels = needed64;
+                return Renderer::GET_SCREENSHOT_RESULT_PIXELS_SIZE;
+            }
+            *cPixels = needed64;
+            GfxstreamFormat format = nChannels == 3 ? GfxstreamFormat::R8G8B8_UNORM
+                                                    : GfxstreamFormat::R8G8B8A8_UNORM;
+            Post scrCmd;
+            scrCmd.cmd = PostCmd::Screenshot;
+            scrCmd.screenshot.cb = colorBuffer.get();
+            scrCmd.screenshot.screenwidth = outW;
+            scrCmd.screenshot.screenheight = outH;
+            scrCmd.screenshot.rotation = GFXSTREAM_ROTATION_0;
+            scrCmd.screenshot.pixelsFormat = format;
+            scrCmd.screenshot.pixels = pixels;
+            scrCmd.screenshot.rect = Rect{{0, 0}, {0, 0}};
+            scrCmd.colorTransform = GetColorTransformForColorBuffer(cb);
+            std::future<void> completeFuture = sendPostWorkerCmd(std::move(scrCmd));
+            mutex.unlock();
+            completeFuture.wait();
+            return 0;
+        }
+    }
+
     // Find screen resolution based on desired resolution and display layout
     std::optional<Compositor::DisplayLayout> displayLayout = m_compositor->getDisplayLayout();
     int screenWidth = (desiredWidth != 0)
@@ -3622,12 +3667,15 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
         switch (composeDevice->version) {
             case 1: {
                 HandleType postHandle = composeDevice->targetHandle;
+                bool capture = false;
                 if (isCaptureLayerEnabled()) {
                     HandleType captureLayer = pickCaptureLayer(composeDevice);
                     if (captureLayer) {
                         postHandle = captureLayer;
+                        capture = true;
                     }
                 }
+                m_captureLayerActive = capture;
                 post(postHandle, true);
                 break;
             }
@@ -3640,12 +3688,15 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
                 // overwriting the primary or foldable main window.
                 if (shouldPostColorBufferToMainDisplay(composeDeviceV2->displayId)) {
                     HandleType postHandle = composeDeviceV2->targetHandle;
+                    bool capture = false;
                     if (composeDeviceV2->displayId == 0 && isCaptureLayerEnabled()) {
                         HandleType captureLayer = pickCaptureLayer(composeDeviceV2);
                         if (captureLayer) {
                             postHandle = captureLayer;
+                            capture = true;
                         }
                     }
+                    m_captureLayerActive = capture;
                     PostResult res = postImplSync(postHandle, true,
                                                   /*repaint=*/false, composeDeviceV2->displayId);
                     if (res.postedToMainDisplay) {
