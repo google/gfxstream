@@ -3610,8 +3610,10 @@ HandleType pickCaptureLayer(const void* buffer) {
         return 0;
     }
 
-    HandleType best = 0;
-    int64_t bestArea = 0;
+    // Pick the topmost layer that still covers (nearly) the whole display.
+    // The largest area alone tends to be the wallpaper underneath a
+    // full-screen launcher window.
+    int64_t maxArea = 0;
     for (uint32_t i = 0; i < numLayers; ++i) {
         const ComposeLayer& layer = layers[i];
         if (layer.composeMode == HWC2_COMPOSITION_SOLID_COLOR || !layer.cbHandle) {
@@ -3620,8 +3622,27 @@ HandleType pickCaptureLayer(const void* buffer) {
         int64_t area =
                 static_cast<int64_t>(layer.displayFrame.right - layer.displayFrame.left) *
                 (layer.displayFrame.bottom - layer.displayFrame.top);
-        if (area > bestArea) {
-            bestArea = area;
+        if (area > maxArea) {
+            maxArea = area;
+        }
+    }
+    if (maxArea <= 0) {
+        return 0;
+    }
+
+    // Layer order is bottom to top, so the last qualifying layer is the
+    // topmost one.
+    const int64_t threshold = maxArea - maxArea / 5;
+    HandleType best = 0;
+    for (uint32_t i = 0; i < numLayers; ++i) {
+        const ComposeLayer& layer = layers[i];
+        if (layer.composeMode == HWC2_COMPOSITION_SOLID_COLOR || !layer.cbHandle) {
+            continue;
+        }
+        int64_t area =
+                static_cast<int64_t>(layer.displayFrame.right - layer.displayFrame.left) *
+                (layer.displayFrame.bottom - layer.displayFrame.top);
+        if (area >= threshold) {
             best = layer.cbHandle;
         }
     }
