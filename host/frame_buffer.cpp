@@ -17,6 +17,8 @@
 #include "frame_buffer.h"
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <atomic>
 #include <string.h>
 #if defined(__linux__)
 #include <sys/resource.h>
@@ -3525,6 +3527,64 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
     return false;
 }
 
+namespace {
+
+std::atomic<bool> g_captureLayerLogged{false};
+
+void logCaptureLayer(HandleType colorBuffer) {
+    bool expected = false;
+    if (g_captureLayerLogged.compare_exchange_strong(expected, true)) {
+        fprintf(stderr, "[gfxstream] GFXSTREAM_CAPTURE_LAYER active: streaming layer cb=%u\n",
+                colorBuffer);
+    }
+}
+
+// When GFXSTREAM_CAPTURE_LAYER is set, skip host composition and stream the
+// largest layer (the app's surface) directly. The SurfaceFlinger present path
+// otherwise blocks the guest render thread waiting for a composed frame.
+bool isCaptureLayerEnabled() {
+    static const bool enabled = [] {
+        const char* value = getenv("GFXSTREAM_CAPTURE_LAYER");
+        return value != nullptr && value[0] != '\0' && strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+HandleType pickCaptureLayer(const void* buffer) {
+    const ComposeLayer* layers = nullptr;
+    uint32_t numLayers = 0;
+    const auto* device = static_cast<const ComposeDevice*>(buffer);
+    if (device->version == 1) {
+        numLayers = device->numLayers;
+        layers = device->layer;
+    } else if (device->version == 2) {
+        const auto* deviceV2 = static_cast<const ComposeDevice_v2*>(buffer);
+        numLayers = deviceV2->numLayers;
+        layers = deviceV2->layer;
+    } else {
+        return 0;
+    }
+
+    HandleType best = 0;
+    int64_t bestArea = 0;
+    for (uint32_t i = 0; i < numLayers; ++i) {
+        const ComposeLayer& layer = layers[i];
+        if (layer.composeMode == HWC2_COMPOSITION_SOLID_COLOR || !layer.cbHandle) {
+            continue;
+        }
+        int64_t area =
+                static_cast<int64_t>(layer.displayFrame.right - layer.displayFrame.left) *
+                (layer.displayFrame.bottom - layer.displayFrame.top);
+        if (area > bestArea) {
+            bestArea = area;
+            best = layer.cbHandle;
+        }
+    }
+    return best;
+}
+
+}  // namespace
+
 bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost) {
     std::promise<void> promise;
     std::future<void> completeFuture = promise.get_future();
@@ -3561,7 +3621,14 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
 
         switch (composeDevice->version) {
             case 1: {
-                post(composeDevice->targetHandle, true);
+                HandleType postHandle = composeDevice->targetHandle;
+                if (isCaptureLayerEnabled()) {
+                    HandleType captureLayer = pickCaptureLayer(composeDevice);
+                    if (captureLayer) {
+                        postHandle = captureLayer;
+                    }
+                }
+                post(postHandle, true);
                 break;
             }
             case 2: {
@@ -3572,7 +3639,14 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
                 // unchanged for both displays while avoiding non-main displays
                 // overwriting the primary or foldable main window.
                 if (shouldPostColorBufferToMainDisplay(composeDeviceV2->displayId)) {
-                    PostResult res = postImplSync(composeDeviceV2->targetHandle, true,
+                    HandleType postHandle = composeDeviceV2->targetHandle;
+                    if (composeDeviceV2->displayId == 0 && isCaptureLayerEnabled()) {
+                        HandleType captureLayer = pickCaptureLayer(composeDeviceV2);
+                        if (captureLayer) {
+                            postHandle = captureLayer;
+                        }
+                    }
+                    PostResult res = postImplSync(postHandle, true,
                                                   /*repaint=*/false, composeDeviceV2->displayId);
                     if (res.postedToMainDisplay) {
                         setGuestPostedAFrame();
@@ -3596,6 +3670,16 @@ AsyncResult FrameBuffer::Impl::composeWithCallback(uint32_t bufferSize, void* bu
 
     switch (p->version) {
         case 1: {
+            if (isCaptureLayerEnabled()) {
+                HandleType captureLayer = pickCaptureLayer(buffer);
+                if (captureLayer) {
+                    logCaptureLayer(captureLayer);
+                    std::shared_future<void> ready =
+                            std::async(std::launch::deferred, [] {}).share();
+                    callback(ready);
+                    return AsyncResult::OK_AND_CALLBACK_SCHEDULED;
+                }
+            }
             Post composeCmd;
             composeCmd.composeVersion = 1;
             composeCmd.composeBuffer.resize(bufferSize);
@@ -3609,6 +3693,16 @@ AsyncResult FrameBuffer::Impl::composeWithCallback(uint32_t bufferSize, void* bu
         case 2: {
             // support for multi-display
             ComposeDevice_v2* p2 = (ComposeDevice_v2*)buffer;
+            if (p2->displayId == 0 && isCaptureLayerEnabled()) {
+                HandleType captureLayer = pickCaptureLayer(p2);
+                if (captureLayer) {
+                    logCaptureLayer(captureLayer);
+                    std::shared_future<void> ready =
+                            std::async(std::launch::deferred, [] {}).share();
+                    callback(ready);
+                    return AsyncResult::OK_AND_CALLBACK_SCHEDULED;
+                }
+            }
             if (p2->displayId != 0) {
                 mutex.unlock();
                 setDisplayColorBuffer(p2->displayId, p2->targetHandle);
