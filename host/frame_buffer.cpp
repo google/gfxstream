@@ -3631,9 +3631,11 @@ HandleType pickCaptureLayer(const void* buffer) {
     }
 
     // Layer order is bottom to top, so the last qualifying layer is the
-    // topmost one.
+    // topmost one. Only stream it directly when it is opaque; a transparent
+    // window (e.g. the launcher over the wallpaper) needs the composed frame.
     const int64_t threshold = maxArea - maxArea / 5;
     HandleType best = 0;
+    bool opaque = false;
     for (uint32_t i = 0; i < numLayers; ++i) {
         const ComposeLayer& layer = layers[i];
         if (layer.composeMode == HWC2_COMPOSITION_SOLID_COLOR || !layer.cbHandle) {
@@ -3644,9 +3646,10 @@ HandleType pickCaptureLayer(const void* buffer) {
                 (layer.displayFrame.bottom - layer.displayFrame.top);
         if (area >= threshold) {
             best = layer.cbHandle;
+            opaque = layer.blendMode == HWC2_BLEND_MODE_NONE && layer.alpha >= 0.999f;
         }
     }
-    return best;
+    return opaque ? best : 0;
 }
 
 }  // namespace
