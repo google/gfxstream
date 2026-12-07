@@ -2308,25 +2308,27 @@ class VkDecoderGlobalState::Impl {
             }
         }
         VkResult res = VK_ERROR_INITIALIZATION_FAILED;
+        bool useCore11 = false;
+        bool useKhr = false;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+            auto* physdevInfo = gfxstream::base::find(mPhysdevInfo, physicalDevice);
+            if (!physdevInfo) {
+                return res;
+            }
 
-        auto* physdevInfo = gfxstream::base::find(mPhysdevInfo, physicalDevice);
-        if (!physdevInfo) {
-            return res;
+            auto* instanceInfo = gfxstream::base::find(mInstanceInfo, physdevInfo->instance);
+            if (!instanceInfo) {
+                return res;
+            }
+
+            useCore11 = instanceInfo->apiVersion >= VK_MAKE_VERSION(1, 1, 0) &&
+                        physdevInfo->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0);
+            useKhr = !useCore11 &&
+                     hasInstanceExtension(physdevInfo->instance,
+                                          VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
         }
-
-        auto* instanceInfo = gfxstream::base::find(mInstanceInfo, physdevInfo->instance);
-        if (!instanceInfo) {
-            return res;
-        }
-
-        const bool useCore11 = instanceInfo->apiVersion >= VK_MAKE_VERSION(1, 1, 0) &&
-                               physdevInfo->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0);
-        const bool useKhr = !useCore11 &&
-                            hasInstanceExtension(
-                                physdevInfo->instance,
-                                VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
 
         if (useCore11) {
             res = vk->vkGetPhysicalDeviceImageFormatProperties2(physicalDevice, pImageFormatInfo,
