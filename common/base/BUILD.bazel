@@ -165,6 +165,7 @@ cc_test(
         "StringFormat_unittest.cpp",
         "TypeTraits_unittest.cpp",
         "WorkerThread_unittest.cpp",
+        "heap_memory_unittest.cpp",
     ] + select({
         "@platforms//os:windows": [
             "Win32UnicodeString_unittest.cpp",

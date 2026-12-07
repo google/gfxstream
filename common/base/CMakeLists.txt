@@ -169,6 +169,7 @@ if (ENABLE_VKCEREAL_TESTS)
                    ArraySize_unittest.cpp
                    BumpPool_unittest.cpp
                    FileMatcher_unittest.cpp
+                   heap_memory_unittest.cpp
                    LruCache_unittest.cpp
                    ManagedDescriptor_unittest.cpp
                    PathUtils_unittest.cpp
