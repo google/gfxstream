@@ -17131,6 +17131,115 @@ TEST_F(VkDecoderGlobalStateShadowedConsumerTest,
 }
 
 
+struct ImageFormatProperties2Hook {
+    static inline PFN_vkGetPhysicalDeviceImageFormatProperties2 sReal = nullptr;
+    static inline VkPhysicalDevice sTargetPhysDev = VK_NULL_HANDLE;
+    static inline std::atomic<bool> sBlockedOnce{false};
+    static inline std::promise<void>* sEntered = nullptr;
+    static inline std::shared_future<void>* sAllowReturn = nullptr;
+    static inline std::future_status sAllowStatus = std::future_status::timeout;
+
+    static VKAPI_ATTR VkResult VKAPI_CALL call(VkPhysicalDevice physDev,
+                                               const VkPhysicalDeviceImageFormatInfo2* pInfo,
+                                               VkImageFormatProperties2* pProps) {
+        if (physDev == sTargetPhysDev && !sBlockedOnce.exchange(true)) {
+            sEntered->set_value();
+            sAllowStatus = sAllowReturn->wait_for(std::chrono::seconds(15));
+        }
+        return sReal(physDev, pInfo, pProps);
+    }
+};
+
+TEST_F(VkDecoderGlobalStateTest,
+       GetPhysicalDeviceImageFormatProperties2ReleasesMutexDuringHostCall) {
+    createInstanceAndDevice();
+
+    VulkanDispatch* physDevVk = dispatch_VkPhysicalDevice(Boxed<VkPhysicalDevice>(mBoxedPhysDev));
+    ASSERT_NE(physDevVk, nullptr);
+    const VkPhysicalDevice unboxedPhysDev =
+        unbox_VkPhysicalDevice(Boxed<VkPhysicalDevice>(mBoxedPhysDev));
+    VkPhysicalDeviceProperties physDevProps = {};
+    physDevVk->vkGetPhysicalDeviceProperties(unboxedPhysDev, &physDevProps);
+    if (physDevProps.apiVersion < VK_MAKE_VERSION(1, 1, 0) ||
+        !physDevVk->vkGetPhysicalDeviceImageFormatProperties2) {
+        GTEST_SKIP() << "Host Vulkan driver does not expose core 1.1 "
+                        "vkGetPhysicalDeviceImageFormatProperties2";
+    }
+
+    std::promise<void> hostCallEntered;
+    std::promise<void> allowHostCallReturn;
+    std::shared_future<void> allowFuture = allowHostCallReturn.get_future().share();
+    bool unblocked = false;
+    auto unblockHostCall = [&]() {
+        if (!unblocked) {
+            unblocked = true;
+            allowHostCallReturn.set_value();
+        }
+    };
+
+    ImageFormatProperties2Hook::sReal = physDevVk->vkGetPhysicalDeviceImageFormatProperties2;
+    ImageFormatProperties2Hook::sTargetPhysDev = unboxedPhysDev;
+    ImageFormatProperties2Hook::sBlockedOnce.store(false);
+    ImageFormatProperties2Hook::sEntered = &hostCallEntered;
+    ImageFormatProperties2Hook::sAllowReturn = &allowFuture;
+    ImageFormatProperties2Hook::sAllowStatus = std::future_status::timeout;
+    physDevVk->vkGetPhysicalDeviceImageFormatProperties2 = &ImageFormatProperties2Hook::call;
+
+    VkResult queryRes = VK_ERROR_UNKNOWN;
+    std::thread queryThread([&]() {
+        gfxstream::base::BumpPool localPool;
+        const VkPhysicalDeviceImageFormatInfo2 info = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .type = VK_IMAGE_TYPE_2D,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+        };
+        VkImageFormatProperties2 props = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+        };
+        queryRes = mState->on_vkGetPhysicalDeviceImageFormatProperties2(
+            &localPool, kInvalidSnapshotApiCallHandle, mBoxedPhysDev, &info, &props);
+    });
+
+    const auto enteredStatus = hostCallEntered.get_future().wait_for(std::chrono::seconds(5));
+    std::future_status concurrentStatus = std::future_status::timeout;
+    if (enteredStatus == std::future_status::ready) {
+        // Thread 2 calls a method that acquires mMutex. If
+        // on_vkGetPhysicalDeviceImageFormatProperties2 held mMutex across the host Vulkan call,
+        // this would block until timeout.
+        std::promise<void> concurrentDone;
+        auto concurrentFuture = concurrentDone.get_future();
+        std::thread concurrentThread([&]() {
+            gfxstream::base::BumpPool localPool;
+            VkFormatProperties2 fmtProps = {
+                .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+            };
+            mState->on_vkGetPhysicalDeviceFormatProperties2(
+                &localPool, kInvalidSnapshotApiCallHandle, mBoxedPhysDev, VK_FORMAT_R8G8B8A8_UNORM,
+                &fmtProps);
+            concurrentDone.set_value();
+        });
+        concurrentStatus = concurrentFuture.wait_for(std::chrono::seconds(5));
+        unblockHostCall();
+        concurrentThread.join();
+    } else {
+        unblockHostCall();
+    }
+
+    queryThread.join();
+
+    physDevVk->vkGetPhysicalDeviceImageFormatProperties2 = ImageFormatProperties2Hook::sReal;
+    ImageFormatProperties2Hook::sEntered = nullptr;
+    ImageFormatProperties2Hook::sAllowReturn = nullptr;
+
+    EXPECT_EQ(std::future_status::ready, enteredStatus);
+    EXPECT_EQ(std::future_status::ready, concurrentStatus);
+    EXPECT_EQ(std::future_status::ready, ImageFormatProperties2Hook::sAllowStatus);
+    EXPECT_EQ(VK_SUCCESS, queryRes);
+}
+
+
 }  // namespace
 }  // namespace vk
 }  // namespace host
