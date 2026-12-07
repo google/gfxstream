@@ -1907,6 +1907,243 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
     EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
 }
 
+// A gate between a test and a driver entry it replaced: waitOpen() blocks until open().
+class DeviceLostTestGate {
+   public:
+    void open() {
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            mOpen = true;
+        }
+        mCv.notify_all();
+    }
+
+    void waitOpen() {
+        std::unique_lock<std::mutex> lock(mMutex);
+        mCv.wait(lock, [this] { return mOpen; });
+    }
+
+    bool waitOpenFor(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mMutex);
+        return mCv.wait_for(lock, timeout, [this] { return mOpen; });
+    }
+
+   private:
+    std::mutex mMutex;
+    std::condition_variable mCv;
+    bool mOpen = false;
+};
+
+// Runs `fn` when it goes out of scope, also when an ASSERT_* returns from the test early.
+class DeviceLostTestScopeExit {
+   public:
+    explicit DeviceLostTestScopeExit(std::function<void()> fn) : mFn(std::move(fn)) {}
+    ~DeviceLostTestScopeExit() { mFn(); }
+
+   private:
+    std::function<void()> mFn;
+};
+
+struct DeviceLostTestDevice {
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue boxedQueue = VK_NULL_HANDLE;
+    VulkanDispatch* vk = nullptr;
+};
+
+// Creates one more device on `boxedPhysDev`, the way createInstanceAndDevice() creates the first
+// one. The caller destroys it with on_vkDestroyDevice().
+DeviceLostTestDevice createDeviceLostTestDevice(VkDecoderGlobalState* state,
+                                                gfxstream::base::BumpPool* pool,
+                                                VkPhysicalDevice boxedPhysDev) {
+    const float queuePriority = 1.0f;
+    const VkDeviceQueueCreateInfo queueCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = 0,
+        .queueCount = 1,
+        .pQueuePriorities = &queuePriority,
+    };
+    const VkDeviceCreateInfo deviceCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queueCi,
+    };
+    DeviceLostTestDevice dev;
+    EXPECT_EQ(VK_SUCCESS,
+              state->on_vkCreateDevice(pool, kInvalidSnapshotApiCallHandle, boxedPhysDev, &deviceCi,
+                                       nullptr, &dev.boxedDevice));
+    if (dev.boxedDevice == VK_NULL_HANDLE) {
+        return dev;
+    }
+    dev.device = unbox_VkDevice(Boxed<VkDevice>(dev.boxedDevice));
+    state->on_vkGetDeviceQueue(pool, kInvalidSnapshotApiCallHandle, dev.boxedDevice, 0, 0,
+                               &dev.boxedQueue);
+    dev.vk = dispatch_VkDevice(Boxed<VkDevice>(dev.boxedDevice));
+    return dev;
+}
+
+// Creates a fence the way the guest does. `outBoxedFence` receives the boxed handle.
+VkResult createDeviceLostTestFence(VkDecoderGlobalState* state, gfxstream::base::BumpPool* pool,
+                                   VkDevice boxedDevice, bool exportSyncFd, bool signaled,
+                                   VkFence* outBoxedFence) {
+    VkExportFenceCreateInfo exportCi = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    VkFenceCreateInfo createInfo = {
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = exportSyncFd ? &exportCi : nullptr,
+        .flags = signaled ? VK_FENCE_CREATE_SIGNALED_BIT : 0u,
+    };
+    return state->on_vkCreateFence(pool, kInvalidSnapshotApiCallHandle, boxedDevice, &createInfo,
+                                   nullptr, outBoxedFence);
+}
+
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
+       WaitForSyncFdFenceDeviceLostDoesNotPoisonRecycledVkDeviceHandle) {
+    // A driver handle can be given to a new device as soon as vkDestroyDevice() has returned.
+    // waitForSyncFdFence() marks the device of its fence lost when the driver says so, and has
+    // to do that while it still keeps on_vkDestroyDevice() from destroying that device: once
+    // the handle can be recycled, the mark would land on whichever device has it by then.
+    createInstanceAndDevice();
+    ASSERT_NE(VK_NULL_HANDLE, mBoxedQueue);
+
+    // The device of the fixture is only used to keep the state lock of the decoder taken:
+    // resetting an exportable fence creates its replacement in the driver under that lock.
+    VkFence boxedHolderFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              createDeviceLostTestFence(mState, &mPool, mBoxedDevice, /*exportSyncFd=*/true,
+                                        /*signaled=*/false, &boxedHolderFence));
+    const VkFence holderFence = unbox_VkFence(Boxed<VkFence>(boxedHolderFence));
+    VulkanDispatch* holderVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(nullptr, holderVk);
+    const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+
+    // The device that gets lost, with a signaled exportable fence and a sync fd exported from it.
+    DeviceLostTestDevice lost = createDeviceLostTestDevice(mState, &mPool, mBoxedPhysDev);
+    ASSERT_NE(VK_NULL_HANDLE, lost.boxedDevice);
+    ASSERT_NE(nullptr, lost.vk);
+    VkFence boxedLostFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              createDeviceLostTestFence(mState, &mPool, lost.boxedDevice, /*exportSyncFd=*/true,
+                                        /*signaled=*/true, &boxedLostFence));
+    const VkDecoderGlobalState::SyncFdFence syncFdFence =
+        mState->acquireSyncFdFence(Boxed<VkFence>(boxedLostFence));
+    ASSERT_NE(VK_NULL_HANDLE, syncFdFence.fence);
+
+    struct Gates {
+        // The sync fd wait is in vkWaitForFences() of the driver, which then waits for
+        // allowWaitReturn and returns VK_ERROR_DEVICE_LOST.
+        DeviceLostTestGate enteredWait;
+        DeviceLostTestGate allowWaitReturn;
+        // on_vkDestroyDevice() has taken the device out of the decoder and canceled its fences.
+        DeviceLostTestGate enteredWaitIdle;
+        // The driver has destroyed the device.
+        DeviceLostTestGate deviceDestroyed;
+        // on_vkResetFences() is in vkCreateFence() of the driver with the state lock taken,
+        // where it waits for releaseStateLock.
+        DeviceLostTestGate holdingStateLock;
+        DeviceLostTestGate releaseStateLock;
+    };
+    // Static and shared, not a local: the replaced entries of the lost device are still called
+    // by TearDown() when the test returns before it has destroyed that device.
+    static std::shared_ptr<Gates> sGates;
+    static PFN_vkDestroyDevice sRealDestroyDevice = nullptr;
+    static VulkanDispatch sRealHolderVk;
+    sGates = std::make_shared<Gates>();
+    Gates& gates = *sGates;
+    sRealDestroyDevice = lost.vk->vkDestroyDevice ? lost.vk->vkDestroyDevice : mVk->vkDestroyDevice;
+    sRealHolderVk = *holderVk;
+    // Declared before the threads below, so that it runs after they are joined.
+    DeviceLostTestScopeExit restoreHolderDispatch([&] { *holderVk = sRealHolderVk; });
+
+    lost.vk->vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32,
+                                  uint64_t) -> VkResult {
+        sGates->enteredWait.open();
+        sGates->allowWaitReturn.waitOpen();
+        return VK_ERROR_DEVICE_LOST;
+    };
+    lost.vk->vkDeviceWaitIdle = [](VkDevice) -> VkResult {
+        sGates->enteredWaitIdle.open();
+        return VK_ERROR_DEVICE_LOST;
+    };
+    lost.vk->vkDestroyDevice = [](VkDevice device, const VkAllocationCallbacks* allocator) {
+        sRealDestroyDevice(device, allocator);
+        sGates->deviceDestroyed.open();
+    };
+    holderVk->vkCreateFence = [](VkDevice device, const VkFenceCreateInfo* createInfo,
+                                 const VkAllocationCallbacks* allocator,
+                                 VkFence* outFence) -> VkResult {
+        sGates->holdingStateLock.open();
+        sGates->releaseStateLock.waitOpen();
+        return sRealHolderVk.vkCreateFence(device, createInfo, allocator, outFence);
+    };
+
+    gfxstream::base::BumpPool destroyPool;
+    gfxstream::base::BumpPool resetPool;
+    std::future<VkResult> waitFuture;
+    std::future<void> destroyFuture;
+    std::future<VkResult> resetFuture;
+    // Declared after the futures, so that it runs before they join their threads: nothing may
+    // stay blocked in a replaced driver entry when the test returns early.
+    DeviceLostTestScopeExit openGates([&] {
+        gates.allowWaitReturn.open();
+        gates.releaseStateLock.open();
+    });
+
+    waitFuture = std::async(std::launch::async, [&] {
+        return mState->waitForSyncFdFence(syncFdFence, 5'000'000'000ULL);
+    });
+    ASSERT_TRUE(gates.enteredWait.waitOpenFor(std::chrono::seconds(2)));
+
+    // Destroy the device while the wait is in the driver. The destroy cannot finish before the
+    // wait has returned.
+    destroyFuture = std::async(std::launch::async, [&] {
+        mState->on_vkDestroyDevice(&destroyPool, kInvalidSnapshotApiCallHandle, lost.boxedDevice,
+                                   nullptr);
+    });
+    ASSERT_TRUE(gates.enteredWaitIdle.waitOpenFor(std::chrono::seconds(2)));
+
+    // Take the state lock, then let the driver report the lost device to the waiter.
+    resetFuture = std::async(std::launch::async, [&] {
+        return mState->on_vkResetFences(&resetPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 1,
+                                        &holderFence);
+    });
+    ASSERT_TRUE(gates.holdingStateLock.waitOpenFor(std::chrono::seconds(2)));
+    gates.allowWaitReturn.open();
+
+    // The waiter needs the state lock to mark the device lost. Until it has done so, the device
+    // must stay in the driver, so that its handle cannot be recycled yet.
+    EXPECT_FALSE(gates.deviceDestroyed.waitOpenFor(std::chrono::milliseconds(150)));
+
+    gates.releaseStateLock.open();
+    ASSERT_EQ(std::future_status::ready, resetFuture.wait_for(std::chrono::seconds(2)));
+    EXPECT_EQ(VK_SUCCESS, resetFuture.get());
+    ASSERT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)));
+    destroyFuture.get();
+    ASSERT_EQ(std::future_status::ready, waitFuture.wait_for(std::chrono::seconds(2)));
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST, waitFuture.get());
+    EXPECT_TRUE(gates.deviceDestroyed.waitOpenFor(std::chrono::milliseconds(0)));
+
+    // A device created afterwards, which the driver may give the handle of the lost one, is not
+    // lost: the status of its fence comes from the driver.
+    DeviceLostTestDevice fresh = createDeviceLostTestDevice(mState, &mPool, mBoxedPhysDev);
+    ASSERT_NE(VK_NULL_HANDLE, fresh.boxedDevice);
+    VkFence boxedFreshFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              createDeviceLostTestFence(mState, &mPool, fresh.boxedDevice, /*exportSyncFd=*/false,
+                                        /*signaled=*/false, &boxedFreshFence));
+    const VkFence freshFence = unbox_VkFence(Boxed<VkFence>(boxedFreshFence));
+    EXPECT_EQ(VK_NOT_READY, mState->on_vkGetFenceStatus(&mPool, kInvalidSnapshotApiCallHandle,
+                                                        fresh.boxedDevice, freshFence));
+    mState->on_vkDestroyFence(&mPool, kInvalidSnapshotApiCallHandle, fresh.boxedDevice, freshFence,
+                              nullptr);
+    delete_VkFence(Boxed<VkFence>(boxedFreshFence));
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, fresh.boxedDevice, nullptr);
+
+    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
 class VkDecoderGlobalStateSnapshotImageFlagsTest : public VkDecoderGlobalStateTest {
    protected:
     static constexpr VkImageUsageFlags kTransferUsage =
@@ -5128,7 +5365,6 @@ class VkDecoderGlobalStateBindlessDescriptorTest : public VkDecoderGlobalStateTe
         sNextHandle = 0xe100'0000ULL;
         sFailNextAlloc = false;
         sLastSeenDriverVarCount = 0;
-        sLastDriverUpdatedDstSet = VK_NULL_HANDLE;
 
         VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
         ASSERT_NE(deviceVk, nullptr);
@@ -5173,13 +5409,8 @@ class VkDecoderGlobalStateBindlessDescriptorTest : public VkDecoderGlobalStateTe
                                             const VkDescriptorSet*) -> VkResult {
             return VK_SUCCESS;
         };
-        deviceVk->vkUpdateDescriptorSets = [](VkDevice, uint32_t writeCount,
-                                              const VkWriteDescriptorSet* pWrites, uint32_t,
-                                              const VkCopyDescriptorSet*) {
-            if (writeCount > 0 && pWrites != nullptr) {
-                sLastDriverUpdatedDstSet = pWrites[0].dstSet;
-            }
-        };
+        deviceVk->vkUpdateDescriptorSets = [](VkDevice, uint32_t, const VkWriteDescriptorSet*,
+                                              uint32_t, const VkCopyDescriptorSet*) {};
         deviceVk->vkCreateImage = [](VkDevice, const VkImageCreateInfo*,
                                      const VkAllocationCallbacks*, VkImage* pImage) -> VkResult {
             *pImage = reinterpret_cast<VkImage>(++sNextHandle);
@@ -5204,7 +5435,6 @@ class VkDecoderGlobalStateBindlessDescriptorTest : public VkDecoderGlobalStateTe
     static inline uint64_t sNextHandle = 0xe100'0000ULL;
     static inline bool sFailNextAlloc = false;
     static inline uint32_t sLastSeenDriverVarCount = 0;
-    static inline VkDescriptorSet sLastDriverUpdatedDstSet = VK_NULL_HANDLE;
 };
 
 TEST_F(VkDecoderGlobalStateBindlessDescriptorTest,
