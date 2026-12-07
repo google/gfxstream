@@ -18,8 +18,12 @@
 namespace gfxstream {
 namespace base {
 
+// An aligned block of host heap memory.
 class HeapMemory {
    public:
+    // Allocates `size` bytes, rounded up to a multiple of `alignment`, and zero-fills them: the
+    // block can be mapped into the guest, which must not see earlier contents of the host heap.
+    // getAddr() returns nullptr if the allocation failed.
     HeapMemory(size_t alignment, size_t size);
     ~HeapMemory();
 

@@ -19,6 +19,7 @@
 #endif
 
 #include <stdlib.h>
+#include <string.h>
 
 #include <algorithm>
 #include <limits>
@@ -46,6 +47,11 @@ HeapMemory::HeapMemory(size_t alignment, size_t size) {
 #else
     mAddr = aligned_alloc(alignment, size);
 #endif
+    if (mAddr) {
+        // The block can be mapped into the guest as it is (host-visible Vulkan memory with
+        // VulkanAllocateHostMemory), so it must not carry what the host heap held before.
+        memset(mAddr, 0, size);
+    }
 }
 
 HeapMemory::~HeapMemory() { reset(); }
