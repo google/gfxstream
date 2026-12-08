@@ -17,6 +17,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <optional>
 
@@ -53,6 +54,10 @@ class RenderThread : public gfxstream::base::Thread {
     // Returns true iff the thread has finished.
     bool isFinished() const { return mFinished.load(std::memory_order_relaxed); }
     void waitForFinished();
+    // Waits up to |timeout| for the thread to finish without forcing decoders
+    // to stop, allowing already-received commands to drain. Returns true if the
+    // thread finished before |timeout| elapsed.
+    bool waitForFinishedGracefully(std::chrono::milliseconds timeout);
 
     void pausePreSnapshot();
     void resume();

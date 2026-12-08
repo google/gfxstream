@@ -51,12 +51,14 @@
 #include "host/gl/emulation_gl.h"
 #include "host/gl/yuv_converter.h"
 #include "host/vulkan/trivial_stream.h"
+#include "goldfish_vk_marshaling.h"
 #include "host/renderControl_dec/renderControl_opcodes.h"
 #undef OP_last
 #include "render_channel_impl.h"
 #include "render_control.h"
 #include "render_thread_info.h"
 #include "renderer_impl.h"
+#include "virtio_gpu_context.h"
 #include "gfxstream/host/address_space_device.h"
 #include "render-utils/address_space_operations.h"
 
@@ -1959,6 +1961,565 @@ TEST_F(RenderThreadDeadlockTest, RendererImplAsgFailedLoadCleansUpParkedPostLoad
     EXPECT_TRUE(badThread->isFinished());
     EXPECT_EQ(unavailableReadCalls.load(), 0);
     renderer->addressSpaceGraphicsConsumerDestroy(badConsumer);
+}
+
+namespace seqno_drain_test {
+
+constexpr auto kWaitTimeout = std::chrono::seconds(3);
+constexpr auto kSettleDelay = std::chrono::milliseconds(50);
+
+std::vector<uint8_t> BuildVkTraceAsyncPacket(uint32_t seqno, uint64_t traceId) {
+    std::vector<uint8_t> pkt(20, 0);
+    const uint32_t opcode = OP_vkTraceAsyncGOOGLE;
+    const uint32_t packetLen = static_cast<uint32_t>(pkt.size());
+    std::memcpy(pkt.data(), &opcode, sizeof(opcode));
+    std::memcpy(pkt.data() + 4, &packetLen, sizeof(packetLen));
+    std::memcpy(pkt.data() + 8, &seqno, sizeof(seqno));
+    std::memcpy(pkt.data() + 12, &traceId, sizeof(traceId));
+    return pkt;
+}
+
+std::vector<uint8_t> BuildVkEnumerateInstanceVersionPacket(uint32_t seqno) {
+    std::vector<uint8_t> pkt(16, 0);
+    const uint32_t opcode = OP_vkEnumerateInstanceVersion;
+    const uint32_t packetLen = static_cast<uint32_t>(pkt.size());
+    const uint32_t apiVersionIn = 0;
+    std::memcpy(pkt.data(), &opcode, sizeof(opcode));
+    std::memcpy(pkt.data() + 4, &packetLen, sizeof(packetLen));
+    std::memcpy(pkt.data() + 8, &seqno, sizeof(seqno));
+    std::memcpy(pkt.data() + 12, &apiVersionIn, sizeof(apiVersionIn));
+    return pkt;
+}
+
+asg_context AttachAsgView(char* ringStorage) {
+    char* writeBuffer = ringStorage + kAsgConsumerRingStorageSize;
+    asg_context ctx = {};
+    ctx.to_host = reinterpret_cast<struct ring_buffer*>(
+        ringStorage + offsetof(struct asg_ring_storage, to_host));
+    ctx.to_host_large_xfer.ring = reinterpret_cast<struct ring_buffer*>(
+        ringStorage + offsetof(struct asg_ring_storage, to_host_large_xfer));
+    ctx.from_host_large_xfer.ring = reinterpret_cast<struct ring_buffer*>(
+        ringStorage + offsetof(struct asg_ring_storage, from_host_large_xfer));
+    ctx.buffer = writeBuffer;
+    ctx.buffer_size = kAsgWriteBufferSize;
+    ctx.host_state = reinterpret_cast<asg_host_state*>(&ctx.to_host->state);
+    ctx.ring_config = reinterpret_cast<asg_ring_config*>(ctx.to_host->config);
+    ring_buffer_init_view_only(&ctx.to_host_large_xfer.view,
+                               reinterpret_cast<uint8_t*>(writeBuffer), kAsgWriteBufferSize);
+    ring_buffer_init_view_only(&ctx.from_host_large_xfer.view,
+                               reinterpret_cast<uint8_t*>(writeBuffer), kAsgWriteBufferSize);
+    return ctx;
+}
+
+void SendAsgBytes(const std::function<void()>& notifyHost, asg_context& ctx, uint32_t& writeOffset,
+                  const void* data, uint32_t len) {
+    ASSERT_LE(writeOffset + len, ctx.buffer_size);
+    std::memcpy(ctx.buffer + writeOffset, data, len);
+    asg_type1_xfer xfer = {.offset = writeOffset, .size = len};
+    writeOffset += len;
+    ASSERT_EQ(1, ring_buffer_write(ctx.to_host, &xfer, sizeof(xfer), 1));
+    notifyHost();
+}
+
+bool WaitAsgToHostDrained(const asg_context& ctx, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (ring_buffer_available_read(ctx.to_host, 0) != 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+bool WaitAsgReplyBytes(asg_context& ctx, size_t expectedBytes, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (ring_buffer_available_read(ctx.from_host_large_xfer.ring,
+                                      &ctx.from_host_large_xfer.view) < expectedBytes) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::vector<uint8_t> reply(expectedBytes, 0);
+    return ring_buffer_view_read(ctx.from_host_large_xfer.ring, &ctx.from_host_large_xfer.view,
+                                 reply.data(), reply.size(), 1) == 1;
+}
+
+bool PerformAsgHandshake(const std::function<void()>& notifyHost, asg_context& ctx,
+                         uint32_t& writeOffset) {
+    struct {
+        uint32_t flags = 0;
+        uint32_t opcode = OP_rcGetRendererVersion;
+        uint32_t packetLen = 8;
+    } msg;
+    static_assert(sizeof(msg) == 12);
+    SendAsgBytes(notifyHost, ctx, writeOffset, &msg, sizeof(msg));
+    return WaitAsgReplyBytes(ctx, sizeof(GLint), kWaitTimeout);
+}
+
+struct AsgTestEndpoint {
+    std::vector<char> mem;
+    asg_context ctx = {};
+    address_space_device_control_ops ops = {};
+    uint32_t handle = 0;
+    uint32_t writeOffset = 0;
+
+    AsgTestEndpoint(address_space_device_control_ops asgOps, uint32_t ctxId, const char* name)
+        : mem(kAsgConsumerRingStorageSize + kAsgWriteBufferSize, 0), ops(asgOps) {
+        AddressSpaceCreateInfo ci = {};
+        ci.handle = ops.gen_handle();
+        ci.type = ADDRESS_SPACE_CONTEXT_TYPE_VIRTIO_GPU_GRAPHICS;
+        ci.createRenderThread = true;
+        ci.externalAddr = mem.data();
+        ci.externalAddrSize = mem.size();
+        ci.virtioGpuContextId = ctxId;
+        ci.contextName = name;
+        ci.contextNameSize = static_cast<uint32_t>(std::strlen(name));
+        ops.create_instance(ci);
+        handle = ci.handle;
+        ctx = AttachAsgView(mem.data());
+    }
+
+    void notify() {
+        AddressSpaceDevicePingInfo ping = {.metadata = ASG_NOTIFY_AVAILABLE};
+        ops.ping_at_hva(handle, &ping);
+    }
+
+    bool performHandshake() {
+        return PerformAsgHandshake([this] { notify(); }, ctx, writeOffset);
+    }
+
+    void sendBytes(const void* data, uint32_t len) {
+        SendAsgBytes([this] { notify(); }, ctx, writeOffset, data, len);
+    }
+
+    bool waitToHostDrained(std::chrono::milliseconds timeout) const {
+        return WaitAsgToHostDrained(ctx, timeout);
+    }
+
+    bool waitReplyBytes(size_t expectedBytes, std::chrono::milliseconds timeout) {
+        return WaitAsgReplyBytes(ctx, expectedBytes, timeout);
+    }
+};
+
+struct AsgProcessGuard {
+    FrameBuffer* fb = nullptr;
+    uint32_t ctxId = 0;
+    bool signalDeadOnExit = true;
+
+    ~AsgProcessGuard() {
+        if (fb && signalDeadOnExit) {
+            fb->signalGuestProcessDead(ctxId);
+        }
+        GetAsgOperations().clear();
+        AddressSpaceGraphicsContext::clear();
+        AddressSpaceGraphicsContext::setConsumer({});
+        if (fb) {
+            fb->waitForAllPendingCleanups(std::chrono::seconds(2));
+        }
+    }
+};
+
+struct ScopedJoinThread {
+    std::thread thread;
+    std::function<void()> onTeardown;
+
+    ~ScopedJoinThread() {
+        if (onTeardown) {
+            onTeardown();
+        }
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+};
+
+void InstallRendererConsumer(const std::shared_ptr<RendererImpl>& renderer) {
+    AddressSpaceGraphicsContext::setConsumer(ConsumerInterface{
+        .create = [renderer](const AsgConsumerCreateInfo& info, Stream* loadStream) {
+            return renderer->addressSpaceGraphicsConsumerCreate(info, loadStream);
+        },
+        .destroy = [renderer](void* consumer) {
+            renderer->addressSpaceGraphicsConsumerDestroy(consumer);
+        },
+        .preSave = [renderer](void* consumer) {
+            renderer->addressSpaceGraphicsConsumerPreSave(consumer);
+        },
+        .globalPreSave = [renderer]() { renderer->pauseAllPreSave(); },
+        .save = [renderer](void* consumer, Stream* stream) {
+            renderer->addressSpaceGraphicsConsumerSave(consumer, stream);
+        },
+        .globalPostSave = [renderer]() { renderer->resumeAll(); },
+        .postSave = [renderer](void* consumer) {
+            renderer->addressSpaceGraphicsConsumerPostSave(consumer);
+        },
+        .postLoad = [renderer](void* consumer) {
+            renderer->addressSpaceGraphicsConsumerRegisterPostLoadRenderThread(consumer);
+        },
+        .globalPreLoad = []() {},
+        .reloadRingConfig = [renderer](void* consumer) {
+            renderer->addressSpaceGraphicsConsumerReloadRingConfig(consumer);
+        },
+        .waitForPause = [renderer](void* consumer) {
+            return renderer->addressSpaceGraphicsConsumerWaitForPause(consumer);
+        },
+        .cancelPreSave = [renderer](void* consumer) {
+            renderer->addressSpaceGraphicsConsumerCancelPreSave(consumer);
+        },
+    });
+}
+
+}  // namespace seqno_drain_test
+
+TEST_F(RenderThreadDeadlockTest, AsgDestroyDrainsOutOfOrderVkPacketForLiveProcess) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+    }
+
+    constexpr uint32_t kCtxId = 12371;
+    fb->createGraphicsProcessResources(kCtxId);
+    auto renderer = std::make_shared<RendererImpl>();
+    seqno_drain_test::InstallRendererConsumer(renderer);
+    auto ops = GetAsgOperations();
+
+    seqno_drain_test::AsgTestEndpoint exitingThread(ops, kCtxId, "deqp-exiting");
+    seqno_drain_test::AsgTestEndpoint siblingThread(ops, kCtxId, "deqp-sibling");
+    // Declared after endpoints so ASG RenderThreads stop before backing memory is freed.
+    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
+
+    ASSERT_TRUE(exitingThread.performHandshake());
+    ASSERT_TRUE(siblingThread.performHandshake());
+
+    auto* seqnoPtr = fb->getProcessResources(kCtxId)->getSequenceNumberPtr();
+    ASSERT_EQ(0u, seqnoPtr->load());
+
+    // Exiting guest thread flushes async seqno=2 while sibling still holds seqno=1, then waits
+    // until host RingStream::type1Read() empties to_host (matching ~AddressSpaceStream) before
+    // releasing its virtio-gpu ring blob.
+    const auto asyncSeqno2 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/102);
+    exitingThread.sendBytes(asyncSeqno2.data(), static_cast<uint32_t>(asyncSeqno2.size()));
+    ASSERT_TRUE(exitingThread.waitToHostDrained(seqno_drain_test::kWaitTimeout));
+
+    std::atomic<bool> destroyStarted{false};
+    std::atomic<bool> destroyDone{false};
+    auto destroyPromise = std::make_shared<std::promise<void>>();
+    std::future<void> destroyFuture = destroyPromise->get_future();
+    seqno_drain_test::ScopedJoinThread destroyWorker{
+        std::thread([ops, handle = exitingThread.handle, &destroyStarted, &destroyDone,
+                     destroyPromise]() {
+            destroyStarted.store(true, std::memory_order_release);
+            ops.destroy_handle(handle);
+            destroyDone.store(true, std::memory_order_release);
+            destroyPromise->set_value();
+        }),
+        [fb, &destroyDone]() {
+            if (!destroyDone.load(std::memory_order_acquire)) {
+                fb->signalGuestProcessDead(kCtxId);
+            }
+        },
+    };
+
+    const auto startDeadline = std::chrono::steady_clock::now() + seqno_drain_test::kWaitTimeout;
+    while (!destroyStarted.load(std::memory_order_acquire)) {
+        ASSERT_LT(std::chrono::steady_clock::now(), startDeadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+    EXPECT_FALSE(destroyDone.load(std::memory_order_acquire))
+        << "ASG destroy skipped pending out-of-order seqno=2 for a live process";
+
+    // Sibling now submits seqno=1 and synchronous seqno=3; exitingThread must execute seqno=2
+    // before exiting so seqno=3 does not deadlock behind a skipped sequence number.
+    const auto asyncSeqno1 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/1, /*traceId=*/101);
+    const auto syncSeqno3 = seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(/*seqno=*/3);
+    std::vector<uint8_t> siblingBatch;
+    siblingBatch.insert(siblingBatch.end(), asyncSeqno1.begin(), asyncSeqno1.end());
+    siblingBatch.insert(siblingBatch.end(), syncSeqno3.begin(), syncSeqno3.end());
+    siblingThread.sendBytes(siblingBatch.data(), static_cast<uint32_t>(siblingBatch.size()));
+
+    EXPECT_EQ(std::future_status::ready, destroyFuture.wait_for(seqno_drain_test::kWaitTimeout))
+        << "Exiting ASG handle did not finish draining after seqno=1 arrived";
+    EXPECT_TRUE(siblingThread.waitReplyBytes(sizeof(uint32_t) + sizeof(VkResult),
+                                             seqno_drain_test::kWaitTimeout))
+        << "Sibling thread stalled waiting for skipped seqno=2 before seqno=3";
+    const auto seqnoDeadline = std::chrono::steady_clock::now() + seqno_drain_test::kWaitTimeout;
+    while (seqnoPtr->load(std::memory_order_acquire) < 3u &&
+           std::chrono::steady_clock::now() < seqnoDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(3u, seqnoPtr->load(std::memory_order_acquire));
+}
+
+TEST_F(RenderThreadDeadlockTest, AsgDestroyUnblocksPromptlyWhenGuestProcessDies) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+    }
+
+    constexpr uint32_t kCtxId = 12372;
+    fb->createGraphicsProcessResources(kCtxId);
+    auto renderer = std::make_shared<RendererImpl>();
+    seqno_drain_test::InstallRendererConsumer(renderer);
+    auto ops = GetAsgOperations();
+
+    seqno_drain_test::AsgTestEndpoint stuckThread(ops, kCtxId, "dying-proc-thread");
+    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
+
+    ASSERT_TRUE(stuckThread.performHandshake());
+
+    const auto asyncSeqno2 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/202);
+    stuckThread.sendBytes(asyncSeqno2.data(), static_cast<uint32_t>(asyncSeqno2.size()));
+    ASSERT_TRUE(stuckThread.waitToHostDrained(seqno_drain_test::kWaitTimeout));
+
+    std::atomic<bool> destroyStarted{false};
+    std::atomic<bool> destroyDone{false};
+    auto destroyPromise = std::make_shared<std::promise<void>>();
+    std::future<void> destroyFuture = destroyPromise->get_future();
+    seqno_drain_test::ScopedJoinThread destroyWorker{
+        std::thread([ops, handle = stuckThread.handle, &destroyStarted, &destroyDone,
+                     destroyPromise]() {
+            destroyStarted.store(true, std::memory_order_release);
+            ops.destroy_handle(handle);
+            destroyDone.store(true, std::memory_order_release);
+            destroyPromise->set_value();
+        }),
+        [fb, &destroyDone]() {
+            if (!destroyDone.load(std::memory_order_acquire)) {
+                fb->signalGuestProcessDead(kCtxId);
+            }
+        },
+    };
+
+    const auto startDeadline = std::chrono::steady_clock::now() + seqno_drain_test::kWaitTimeout;
+    while (!destroyStarted.load(std::memory_order_acquire)) {
+        ASSERT_LT(std::chrono::steady_clock::now(), startDeadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+    EXPECT_FALSE(destroyDone.load(std::memory_order_acquire));
+
+    // Context teardown marks the guest process dead synchronously, which must unblock the
+    // graceful drain well before the 5 s fallback timeout.
+    fb->signalGuestProcessDead(kCtxId);
+    guard.signalDeadOnExit = false;
+
+    EXPECT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)))
+        << "ASG destroy did not unblock promptly after guest process death";
+}
+
+TEST_F(RenderThreadDeadlockTest, RenderThreadWaitForFinishedGracefullyTimesOutWithoutStoppingDecoders) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+    }
+
+    constexpr uint32_t kCtxId = 12373;
+    fb->createGraphicsProcessResources(kCtxId);
+
+    std::mutex threadMu;
+    RenderThread* capturedThread = nullptr;
+    AddressSpaceGraphicsContext::setConsumer(ConsumerInterface{
+        .create = [&threadMu, &capturedThread](const AsgConsumerCreateInfo& info,
+                                               Stream* loadStream) -> ConsumerHandle {
+            auto* thread = new RenderThread(info, loadStream);
+            {
+                std::lock_guard<std::mutex> lock(threadMu);
+                capturedThread = thread;
+            }
+            thread->start();
+            return static_cast<ConsumerHandle>(thread);
+        },
+        .destroy = [](ConsumerHandle consumer) {
+            auto* thread = static_cast<RenderThread*>(consumer);
+            thread->waitForFinished();
+            {
+                gfxstream::base::AutoLock driverLock(*graphicsDriverLock());
+                thread->sendExitSignal();
+                thread->wait();
+            }
+            delete thread;
+        },
+        .preSave = [](ConsumerHandle) {},
+        .globalPreSave = []() {},
+        .save = [](ConsumerHandle, Stream*) {},
+        .globalPostSave = []() {},
+        .postSave = [](ConsumerHandle) {},
+        .postLoad = [](ConsumerHandle) {},
+        .globalPreLoad = []() {},
+        .reloadRingConfig = [](ConsumerHandle) {},
+    });
+
+    std::vector<char> asgMemory(kAsgConsumerRingStorageSize + kAsgWriteBufferSize, 0);
+    AddressSpaceCreateInfo createInfo = {};
+    createInfo.handle = 1;
+    createInfo.type = ADDRESS_SPACE_CONTEXT_TYPE_VIRTIO_GPU_GRAPHICS;
+    createInfo.createRenderThread = true;
+    createInfo.externalAddr = asgMemory.data();
+    createInfo.externalAddrSize = asgMemory.size();
+    createInfo.virtioGpuContextId = kCtxId;
+    createInfo.contextName = "graceful-timeout";
+    createInfo.contextNameSize = 16;
+
+    auto asg = std::make_unique<AddressSpaceGraphicsContext>(createInfo);
+    struct LocalGuard {
+        FrameBuffer* fb = nullptr;
+        uint32_t ctxId = 0;
+        std::unique_ptr<AddressSpaceGraphicsContext>* asg = nullptr;
+        ~LocalGuard() {
+            if (fb) {
+                fb->signalGuestProcessDead(ctxId);
+            }
+            if (asg) {
+                asg->reset();
+            }
+            AddressSpaceGraphicsContext::clear();
+            AddressSpaceGraphicsContext::setConsumer({});
+            if (fb) {
+                fb->waitForAllPendingCleanups(std::chrono::seconds(2));
+            }
+        }
+    } guard{fb, kCtxId, &asg};
+
+    RenderThread* thread = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(threadMu);
+        thread = capturedThread;
+    }
+    ASSERT_NE(nullptr, thread);
+
+    asg_context guestCtx = seqno_drain_test::AttachAsgView(asgMemory.data());
+    uint32_t writeOffset = 0;
+    auto notify = [&asg]() {
+        AddressSpaceDevicePingInfo ping = {.metadata = ASG_NOTIFY_AVAILABLE};
+        asg->perform(&ping);
+    };
+    ASSERT_TRUE(seqno_drain_test::PerformAsgHandshake(notify, guestCtx, writeOffset));
+
+    const auto asyncSeqno2 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/302);
+    seqno_drain_test::SendAsgBytes(notify, guestCtx, writeOffset, asyncSeqno2.data(),
+                                   static_cast<uint32_t>(asyncSeqno2.size()));
+    ASSERT_TRUE(seqno_drain_test::WaitAsgToHostDrained(guestCtx, seqno_drain_test::kWaitTimeout));
+
+    // Bounded graceful wait must time out without forcing decoders to stop or skipping seqno=2.
+    EXPECT_FALSE(thread->waitForFinishedGracefully(std::chrono::milliseconds(50)));
+    EXPECT_FALSE(thread->isFinished());
+
+    // Advance seqno=1 and verify the thread still decodes seqno=2 (proving waitForFinishedGracefully
+    // left mDecodersShouldStop false).
+    auto* seqnoPtr = fb->getProcessResources(kCtxId)->getSequenceNumberPtr();
+    seqnoPtr->store(1u, std::memory_order_release);
+    const auto seqnoDeadline = std::chrono::steady_clock::now() + seqno_drain_test::kWaitTimeout;
+    while (seqnoPtr->load(std::memory_order_acquire) < 2u &&
+           std::chrono::steady_clock::now() < seqnoDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(2u, seqnoPtr->load(std::memory_order_acquire));
+
+    // Queue another blocked packet (seqno=4 without seqno=3) and verify forced waitForFinished()
+    // via ASG destruction unblocks and exits cleanly.
+    const auto asyncSeqno4 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/4, /*traceId=*/304);
+    seqno_drain_test::SendAsgBytes(notify, guestCtx, writeOffset, asyncSeqno4.data(),
+                                   static_cast<uint32_t>(asyncSeqno4.size()));
+    ASSERT_TRUE(seqno_drain_test::WaitAsgToHostDrained(guestCtx, seqno_drain_test::kWaitTimeout));
+    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+
+    std::atomic<bool> destroyDone{false};
+    auto destroyPromise = std::make_shared<std::promise<void>>();
+    std::future<void> destroyFuture = destroyPromise->get_future();
+    seqno_drain_test::ScopedJoinThread destroyWorker{
+        std::thread([asgToDestroy = std::move(asg), &destroyDone, destroyPromise]() mutable {
+            asgToDestroy.reset();
+            destroyDone.store(true, std::memory_order_release);
+            destroyPromise->set_value();
+        }),
+        [fb, &destroyDone]() {
+            if (!destroyDone.load(std::memory_order_acquire)) {
+                fb->signalGuestProcessDead(kCtxId);
+            }
+        },
+    };
+    EXPECT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)));
+}
+
+TEST_F(RenderThreadDeadlockTest, VirtioGpuContextDestroyUnblocksStuckAsgHandlePromptly) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+    }
+
+    constexpr uint32_t kCtxId = 12374;
+    constexpr uint32_t kResourceId = 1;
+    auto renderer = std::make_shared<RendererImpl>();
+    seqno_drain_test::InstallRendererConsumer(renderer);
+    auto ops = GetAsgOperations();
+
+    FeatureSet blobFeatures = {};
+    struct stream_renderer_create_blob blobArgs = {
+        .blob_mem = STREAM_BLOB_MEM_HOST3D,
+        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+        .blob_id = 0,
+        .size = kAsgConsumerRingStorageSize + kAsgWriteBufferSize,
+    };
+    auto resourceOpt = VirtioGpuResource::Create(blobFeatures, /*pageSize=*/4096, kCtxId,
+                                                 kResourceId, /*createArgs=*/nullptr, &blobArgs,
+                                                 /*handle=*/nullptr);
+    ASSERT_TRUE(resourceOpt.has_value());
+
+    auto contextOpt =
+        VirtioGpuContext::Create(renderer, kCtxId, "ctx-destroy-seqno", /*capsetId=*/0);
+    ASSERT_TRUE(contextOpt.has_value());
+    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
+
+    ASSERT_EQ(0, contextOpt->CreateAddressSpaceGraphicsInstance(ops, *resourceOpt));
+    const auto asgIt = contextOpt->AsgInstances().find(kResourceId);
+    ASSERT_NE(asgIt, contextOpt->AsgInstances().end());
+    const uint32_t asgHandle = asgIt->second;
+
+    void* mappedAddr = nullptr;
+    uint64_t mappedSize = 0;
+    ASSERT_EQ(0, resourceOpt->Map(&mappedAddr, &mappedSize));
+    ASSERT_NE(nullptr, mappedAddr);
+
+    asg_context guestCtx = seqno_drain_test::AttachAsgView(static_cast<char*>(mappedAddr));
+    uint32_t writeOffset = 0;
+    auto notify = [ops, asgHandle]() {
+        AddressSpaceDevicePingInfo ping = {.metadata = ASG_NOTIFY_AVAILABLE};
+        ops.ping_at_hva(asgHandle, &ping);
+    };
+    ASSERT_TRUE(seqno_drain_test::PerformAsgHandshake(notify, guestCtx, writeOffset));
+
+    const auto asyncSeqno2 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/402);
+    seqno_drain_test::SendAsgBytes(notify, guestCtx, writeOffset, asyncSeqno2.data(),
+                                   static_cast<uint32_t>(asyncSeqno2.size()));
+    ASSERT_TRUE(seqno_drain_test::WaitAsgToHostDrained(guestCtx, seqno_drain_test::kWaitTimeout));
+    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+
+    // VirtioGpuContext::Destroy() must mark the process dead before destroying remaining ASG
+    // handles so a RenderThread stuck on a missing seqno exits promptly instead of waiting 5 s.
+    std::atomic<bool> destroyDone{false};
+    auto destroyPromise = std::make_shared<std::promise<void>>();
+    std::future<void> destroyFuture = destroyPromise->get_future();
+    seqno_drain_test::ScopedJoinThread destroyWorker{
+        std::thread([&contextOpt, ops, &destroyDone, destroyPromise]() {
+            EXPECT_EQ(0, contextOpt->Destroy(ops));
+            destroyDone.store(true, std::memory_order_release);
+            destroyPromise->set_value();
+        }),
+        [fb, &destroyDone]() {
+            if (!destroyDone.load(std::memory_order_acquire)) {
+                fb->signalGuestProcessDead(kCtxId);
+            }
+        },
+    };
+    ASSERT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)))
+        << "VirtioGpuContext::Destroy did not unblock stuck ASG handle promptly";
+    guard.signalDeadOnExit = false;
 }
 
 TEST_F(FrameBufferTest, CleanupProcGLObjects) {

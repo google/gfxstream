@@ -14,6 +14,7 @@
 
 #include "virtio_gpu_context.h"
 
+#include "frame_buffer.h"
 #include "gfxstream/common/logging.h"
 
 namespace gfxstream {
@@ -37,9 +38,17 @@ std::optional<VirtioGpuContext> VirtioGpuContext::Create(RendererPtr renderer,
 }
 
 int VirtioGpuContext::Destroy(const address_space_device_control_ops& asgOps) {
+    if (!mAddressSpaceHandles.empty()) {
+        // The guest process is gone; mark it dead before destroying any
+        // remaining ASG handles so RenderThreads blocked on an earlier seqno
+        // exit promptly instead of waiting for the graceful drain timeout.
+        if (auto* fb = FrameBuffer::getFB()) {
+            if (auto processResources = fb->getProcessResources(mId)) {
+                processResources->setGuestProcessDead(true);
+            }
+        }
+    }
     for (const auto& [_, handle] : mAddressSpaceHandles) {
-        // Note: this can hang as is but this has only been observed to
-        // happen during shutdown. See b/329287602#comment8.
         asgOps.destroy_handle(handle);
     }
 
