@@ -4776,6 +4776,221 @@ TEST_F(FrameBufferTest, RcSetProcessMetadataBoundsKeyAndValue) {
     EXPECT_EQ("xy", *mRenderThreadInfo->m_processName);
 }
 
+// Reproduces b/593774949 (Media3 DefaultShaderProgramPixelTest / PresentationPixelTest):
+// A texture allocated with glTexImage2D(..., nullptr) in a new EGL context and partially rendered
+// via an FBO without glClear() must not expose stale pixel data left behind in recycled backing
+// memory from a previously destroyed EGL context.
+TEST_F(FrameBufferTest, UninitializedTextureZeroInitializedAcrossContexts) {
+    auto gl = LazyLoadedGLESv2Dispatch::get();
+    constexpr GLsizei kWidth = 256;
+    constexpr GLsizei kHeight = 256;
+
+    static constexpr char kVertShader[] = R"(
+        attribute vec2 aPos;
+        void main() {
+            gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+    )";
+    static constexpr char kRedFragShader[] = R"(
+        precision mediump float;
+        void main() {
+            gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0);
+        }
+    )";
+    static constexpr char kFragShader[] = R"(
+        precision mediump float;
+        void main() {
+            gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0);
+        }
+    )";
+    static constexpr GLfloat kFullQuad[] = {
+        -1.0f, -1.0f,
+         1.0f, -1.0f,
+        -1.0f,  1.0f,
+         1.0f,  1.0f,
+    };
+    // Quad covering only the right half of the FBO (NDC x in [0, 1], y in [-1, 1]).
+    static constexpr GLfloat kRightHalfQuad[] = {
+        0.0f, -1.0f,
+        1.0f, -1.0f,
+        0.0f,  1.0f,
+        1.0f,  1.0f,
+    };
+
+    // Keep a normal GL_TEXTURE_2D alive in another context (as Android apps/SystemUI always do)
+    // so ANGLE's Vulkan VMA pool retains its VkDeviceMemory block rather than unmapping it back
+    // to the OS kernel when Context 1's texture is freed.
+    HandleType pinnedCtx = mFb->createEmulatedEglContext(0, 0, GLESApi_3_0);
+    HandleType pinnedSurf = mFb->createEmulatedEglWindowSurface(0, kWidth, kHeight);
+    ASSERT_NE(0u, pinnedCtx);
+    ASSERT_NE(0u, pinnedSurf);
+    ASSERT_TRUE(mFb->bindContext(pinnedCtx, pinnedSurf, pinnedSurf));
+    GLuint pinnedTex = 0;
+    gl->glGenTextures(1, &pinnedTex);
+    gl->glBindTexture(GL_TEXTURE_2D, pinnedTex);
+    gl->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kWidth, kHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     nullptr);
+    GLuint pinnedFbo = 0;
+    gl->glGenFramebuffers(1, &pinnedFbo);
+    gl->glBindFramebuffer(GL_FRAMEBUFFER, pinnedFbo);
+    gl->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pinnedTex, 0);
+    gl->glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    gl->glClear(GL_COLOR_BUFFER_BIT);
+    uint8_t pinnedPixel[4] = {};
+    gl->glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pinnedPixel);
+    ASSERT_EQ(255, pinnedPixel[2]);
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+
+    // Context 1: allocate textures, attach to an FBO, render solid red into them and read back
+    // (forcing ANGLE to materialize and write the VkImage memory), then destroy the context so
+    // their underlying allocations return to ANGLE's VMA suballocator pool.
+    {
+        HandleType ctx1 = mFb->createEmulatedEglContext(0, 0, GLESApi_3_0);
+        HandleType surf1 = mFb->createEmulatedEglWindowSurface(0, kWidth, kHeight);
+        ASSERT_NE(0u, ctx1);
+        ASSERT_NE(0u, surf1);
+        ASSERT_TRUE(mFb->bindContext(ctx1, surf1, surf1));
+
+        GLint redProg = compileAndLinkShaderProgram(kVertShader, kRedFragShader);
+        ASSERT_GT(redProg, 0);
+        GLint redPosLoc = gl->glGetAttribLocation(redProg, "aPos");
+        ASSERT_GE(redPosLoc, 0);
+        GLuint vbo1 = 0;
+        gl->glGenBuffers(1, &vbo1);
+        gl->glBindBuffer(GL_ARRAY_BUFFER, vbo1);
+        gl->glBufferData(GL_ARRAY_BUFFER, sizeof(kFullQuad), kFullQuad, GL_STATIC_DRAW);
+
+        for (int i = 0; i < 4; ++i) {
+            GLuint tex1 = 0;
+            gl->glGenTextures(1, &tex1);
+            gl->glBindTexture(GL_TEXTURE_2D, tex1);
+            gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kWidth, kHeight, 0, GL_RGBA,
+                             GL_UNSIGNED_BYTE, nullptr);
+
+            GLuint fbo1 = 0;
+            gl->glGenFramebuffers(1, &fbo1);
+            gl->glBindFramebuffer(GL_FRAMEBUFFER, fbo1);
+            gl->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex1,
+                                       0);
+            ASSERT_EQ(GL_FRAMEBUFFER_COMPLETE, gl->glCheckFramebufferStatus(GL_FRAMEBUFFER));
+
+            gl->glUseProgram(redProg);
+            gl->glViewport(0, 0, kWidth, kHeight);
+            gl->glEnableVertexAttribArray(redPosLoc);
+            gl->glVertexAttribPointer(redPosLoc, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+            gl->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            gl->glFinish();
+
+            uint8_t checkRed[4] = {};
+            gl->glReadPixels(kWidth / 4, kHeight / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, checkRed);
+            ASSERT_EQ(255, checkRed[0]);
+
+            gl->glDisableVertexAttribArray(redPosLoc);
+            gl->glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl->glDeleteFramebuffers(1, &fbo1);
+            gl->glDeleteTextures(1, &tex1);
+            gl->glFinish();
+        }
+        gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
+        gl->glDeleteBuffers(1, &vbo1);
+        gl->glUseProgram(0);
+        gl->glDeleteProgram(redProg);
+        ASSERT_EQ(GL_NO_ERROR, gl->glGetError());
+
+        EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+        mFb->destroyEmulatedEglContext(ctx1);
+        mFb->destroyEmulatedEglWindowSurface(surf1);
+    }
+
+    // Context 2: create a fresh uninitialized texture of the same size, attach it to an FBO, and
+    // draw only into the right half WITHOUT calling glClear(). The undrawn left half must be
+    // zero-initialized rather than containing stale red pixels from Context 1.
+    {
+        HandleType ctx2 = mFb->createEmulatedEglContext(0, 0, GLESApi_3_0);
+        HandleType surf2 = mFb->createEmulatedEglWindowSurface(0, kWidth, kHeight);
+        ASSERT_NE(0u, ctx2);
+        ASSERT_NE(0u, surf2);
+        ASSERT_TRUE(mFb->bindContext(ctx2, surf2, surf2));
+
+        GLint prog = compileAndLinkShaderProgram(kVertShader, kFragShader);
+        ASSERT_GT(prog, 0);
+        GLint posLoc = gl->glGetAttribLocation(prog, "aPos");
+        ASSERT_GE(posLoc, 0);
+
+        GLuint vbo = 0;
+        gl->glGenBuffers(1, &vbo);
+        gl->glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        gl->glBufferData(GL_ARRAY_BUFFER, sizeof(kRightHalfQuad), kRightHalfQuad, GL_STATIC_DRAW);
+
+        for (int iter = 0; iter < 4; ++iter) {
+            GLuint tex2 = 0;
+            gl->glGenTextures(1, &tex2);
+            gl->glBindTexture(GL_TEXTURE_2D, tex2);
+            gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kWidth, kHeight, 0, GL_RGBA,
+                             GL_UNSIGNED_BYTE, nullptr);
+
+            GLuint fbo2 = 0;
+            gl->glGenFramebuffers(1, &fbo2);
+            gl->glBindFramebuffer(GL_FRAMEBUFFER, fbo2);
+            gl->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex2,
+                                       0);
+            ASSERT_EQ(GL_FRAMEBUFFER_COMPLETE, gl->glCheckFramebufferStatus(GL_FRAMEBUFFER));
+
+            gl->glUseProgram(prog);
+            gl->glViewport(0, 0, kWidth, kHeight);
+            gl->glEnableVertexAttribArray(posLoc);
+            gl->glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+            gl->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            gl->glFinish();
+            ASSERT_EQ(GL_NO_ERROR, gl->glGetError());
+
+            uint8_t leftPixel[4] = {0xAA, 0xAA, 0xAA, 0xAA};
+            gl->glReadPixels(kWidth / 4, kHeight / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, leftPixel);
+            EXPECT_EQ(0, leftPixel[0])
+                << "iter " << iter << ": Undrawn left half leaked stale pixel from Context 1";
+            EXPECT_EQ(0, leftPixel[1]) << "iter " << iter;
+            EXPECT_EQ(0, leftPixel[2]) << "iter " << iter;
+            EXPECT_EQ(0, leftPixel[3]) << "iter " << iter;
+
+            uint8_t rightPixel[4] = {0, 0, 0, 0};
+            gl->glReadPixels(3 * kWidth / 4, kHeight / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                             rightPixel);
+            EXPECT_EQ(0, rightPixel[0]) << "iter " << iter;
+            EXPECT_EQ(255, rightPixel[1]) << "iter " << iter;
+            EXPECT_EQ(0, rightPixel[2]) << "iter " << iter;
+            EXPECT_EQ(255, rightPixel[3]) << "iter " << iter;
+
+            gl->glDisableVertexAttribArray(posLoc);
+            gl->glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl->glDeleteFramebuffers(1, &fbo2);
+            gl->glDeleteTextures(1, &tex2);
+            gl->glFinish();
+        }
+
+        gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
+        gl->glDeleteBuffers(1, &vbo);
+        gl->glUseProgram(0);
+        gl->glDeleteProgram(prog);
+
+        EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+        mFb->destroyEmulatedEglContext(ctx2);
+        mFb->destroyEmulatedEglWindowSurface(surf2);
+    }
+
+    ASSERT_TRUE(mFb->bindContext(pinnedCtx, pinnedSurf, pinnedSurf));
+    gl->glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl->glDeleteFramebuffers(1, &pinnedFbo);
+    gl->glDeleteTextures(1, &pinnedTex);
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(pinnedCtx);
+    mFb->destroyEmulatedEglWindowSurface(pinnedSurf);
+}
+
+
 }  // namespace
 }  // namespace host
 }  // namespace gfxstream
