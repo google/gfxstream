@@ -122,9 +122,14 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     gfxstream::host::GlobalState* getGlobalState();
 
     // Wait for a FrameBuffer instance to be initialized and ready to use.
-    // This function blocks the caller until there is a valid initialized
-    // object in getFB() and
-    static void waitUntilInitialized();
+    // Returns true if FrameBuffer initialized successfully, or false if
+    // initialization failed or |timeout| expired.
+    static bool waitUntilInitialized(
+        std::optional<std::chrono::milliseconds> timeout = std::chrono::seconds(60));
+
+    // Signal any threads blocked in waitUntilInitialized() that FrameBuffer
+    // initialization has failed.
+    static void signalInitializationFailed();
 
     // Return the emulated GPU display width in pixels.
     int getWidth() const;

@@ -148,13 +148,23 @@ static constexpr uint32_t kFramebufferSnapshotMagicNumber = 0xC0FFEEEE;
 
 // A condition variable needed to wait for framebuffer initialization.
 struct InitializedGlobals {
-    gfxstream::base::Lock lock;
-    gfxstream::base::ConditionVariable condVar;
+    std::mutex lock;
+    std::condition_variable condVar;
 };
 
-// |sInitialized| caches the initialized framebuffer state - this way
-// happy path doesn't need to lock the mutex.
-static std::atomic<bool> sInitialized{false};
+enum class FrameBufferInitState : int {
+    kPending = 0,
+    kInitialized = 1,
+    kFailed = 2,
+};
+
+// |sInitState| caches the framebuffer initialization state - this way
+// the happy path doesn't need to lock the mutex.
+static std::atomic<FrameBufferInitState> sInitState{FrameBufferInitState::kPending};
+
+static bool isFrameBufferInitialized() {
+    return sInitState.load(std::memory_order_acquire) == FrameBufferInitState::kInitialized;
+}
 
 static InitializedGlobals* sGlobals() {
     static InitializedGlobals* g = new InitializedGlobals;
@@ -518,7 +528,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
                               HandleType* surfOut) NO_THREAD_SAFETY_ANALYSIS;
 
     void setShuttingDown() {
-        m_shuttingDown = true;
+        m_shuttingDown.store(true, std::memory_order_release);
+        FrameBuffer::signalInitializationFailed();
         if (m_emulationVk) {
             m_emulationVk->setShuttingDown();
         }
@@ -1971,7 +1982,7 @@ bool FrameBuffer::Impl::setupSubWindow(FBNativeWindowType p_window, int wx, int 
         shouldCreateSubWindow || shouldMoveSubWindow || m_zRot != zRot || m_dpr != dpr ||
         m_windowContentFullWidth != fbw || m_windowContentFullHeight != fbh;
     if (!shouldCreateSubWindow && !shouldMoveSubWindow && !redrawSubwindow) {
-        assert(sInitialized.load(std::memory_order_relaxed));
+        assert(isFrameBufferInitialized());
         GFXSTREAM_DEBUG("Exit setupSubWindow (nothing to do)");
         return true;
     }
@@ -2125,9 +2136,11 @@ bool FrameBuffer::Impl::setupSubWindow(FBNativeWindowType p_window, int wx, int 
     // even aborted run; if we don't mark the framebuffer as initialized here
     // its users will hang forever; if we do mark it, they will crash - which
     // is a better outcome (crash report == bug fixed).
-    AutoLock lock(sGlobals()->lock);
-    sInitialized.store(true, std::memory_order_relaxed);
-    sGlobals()->condVar.broadcastAndUnlock(&lock);
+    {
+        std::lock_guard<std::mutex> lock(sGlobals()->lock);
+        sInitState.store(FrameBufferInitState::kInitialized, std::memory_order_release);
+    }
+    sGlobals()->condVar.notify_all();
 
     GFXSTREAM_DEBUG("Exit setupSubWindow (successful setup)");
     return success;
@@ -2139,9 +2152,14 @@ bool FrameBuffer::Impl::removeSubWindow() {
         return false;
     }
 
-    AutoLock lock(sGlobals()->lock);
-    sInitialized.store(false, std::memory_order_relaxed);
-    sGlobals()->condVar.broadcastAndUnlock(&lock);
+    {
+        std::lock_guard<std::mutex> lock(sGlobals()->lock);
+        const FrameBufferInitState nextState = m_shuttingDown.load(std::memory_order_acquire)
+                                                   ? FrameBufferInitState::kFailed
+                                                   : FrameBufferInitState::kPending;
+        sInitState.store(nextState, std::memory_order_release);
+    }
+    sGlobals()->condVar.notify_all();
 
     std::unique_ptr<ScopedPromise> postWorkerContinueSignal;
     std::future<void> postWorkerContinueSignalFuture;
@@ -3366,7 +3384,7 @@ Renderer::FlushReadPixelPipeline FrameBuffer::Impl::getFlushReadPixelPipeline() 
 
 bool FrameBuffer::Impl::repost(bool needLockAndBind) {
     GFXSTREAM_DEBUG("Reposting framebuffer.");
-    if (m_lastPostedColorBuffer && sInitialized.load(std::memory_order_relaxed)) {
+    if (m_lastPostedColorBuffer && isFrameBufferInitialized()) {
         GFXSTREAM_DEBUG("Has last posted colorbuffer and is initialized; post.");
         PostResult res = postImplSync(m_lastPostedColorBuffer, needLockAndBind, true);
         if (res.postedToMainDisplay) {
@@ -3379,7 +3397,7 @@ bool FrameBuffer::Impl::repost(bool needLockAndBind) {
         return true;
     }
     GFXSTREAM_DEBUG("No repost: no last posted color buffer");
-    if (!sInitialized.load(std::memory_order_relaxed)) {
+    if (!isFrameBufferInitialized()) {
         GFXSTREAM_DEBUG("No repost: initialization is not finished.");
     }
     return false;
@@ -4668,7 +4686,7 @@ void FrameBuffer::Impl::setScreenMask(int width, int height, const uint8_t* rgba
 
 void FrameBuffer::Impl::setScreenBackground(int width, int height, const uint8_t* rgbaData) {
     // Avoid processing the call before initializing or after finalizing the framebuffer
-    if (!sInitialized.load(std::memory_order_relaxed)) {
+    if (!isFrameBufferInitialized()) {
         GFXSTREAM_DEBUG("%s called in an invalid state.", __func__);
         return;
     }
@@ -5209,36 +5227,76 @@ bool FrameBuffer::initialize(int width, int height, const FeatureSet& features, 
         return true;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(sGlobals()->lock);
+        sInitState.store(FrameBufferInitState::kPending, std::memory_order_release);
+    }
+
     std::unique_ptr<FrameBuffer> framebuffer(new FrameBuffer());
 
     framebuffer->mImpl =
         FrameBuffer::Impl::Create(framebuffer.get(), width, height, features, useSubWindow);
     if (!framebuffer->mImpl) {
         GFXSTREAM_ERROR("Failed to initialize FrameBuffer().");
+        signalInitializationFailed();
         return false;
     }
 
     sFrameBuffer = framebuffer.release();
 
     {
-        AutoLock lock(sGlobals()->lock);
-        sInitialized.store(true, std::memory_order_release);
-        sGlobals()->condVar.broadcastAndUnlock(&lock);
+        std::lock_guard<std::mutex> lock(sGlobals()->lock);
+        sInitState.store(FrameBufferInitState::kInitialized, std::memory_order_release);
     }
+    sGlobals()->condVar.notify_all();
 
     return true;
 }
 
 /*static*/
-void FrameBuffer::waitUntilInitialized() {
-    if (sInitialized.load(std::memory_order_relaxed)) {
-        return;
+void FrameBuffer::signalInitializationFailed() {
+    {
+        std::lock_guard<std::mutex> lock(sGlobals()->lock);
+        if (sInitState.load(std::memory_order_acquire) == FrameBufferInitState::kInitialized) {
+            return;
+        }
+        sInitState.store(FrameBufferInitState::kFailed, std::memory_order_release);
+    }
+    sGlobals()->condVar.notify_all();
+}
+
+/*static*/
+bool FrameBuffer::waitUntilInitialized(std::optional<std::chrono::milliseconds> timeout) {
+    const FrameBufferInitState fastState = sInitState.load(std::memory_order_acquire);
+    if (fastState == FrameBufferInitState::kInitialized) {
+        return true;
+    }
+    if (fastState == FrameBufferInitState::kFailed) {
+        return false;
     }
 
-    {
-        AutoLock l(sGlobals()->lock);
-        sGlobals()->condVar.wait(&l, [] { return sInitialized.load(std::memory_order_acquire); });
+    std::unique_lock<std::mutex> l(sGlobals()->lock);
+    auto isSettled = []() {
+        return sInitState.load(std::memory_order_acquire) != FrameBufferInitState::kPending;
+    };
+    if (timeout.has_value()) {
+        if (!sGlobals()->condVar.wait_for(l, *timeout, isSettled)) {
+            GFXSTREAM_ERROR(
+                "FrameBuffer::waitUntilInitialized: timed out after %lld ms waiting for "
+                "FrameBuffer initialization.",
+                static_cast<long long>(timeout->count()));
+            return false;
+        }
+    } else {
+        sGlobals()->condVar.wait(l, isSettled);
     }
+
+    const FrameBufferInitState finalState = sInitState.load(std::memory_order_acquire);
+    if (finalState != FrameBufferInitState::kInitialized) {
+        GFXSTREAM_ERROR("FrameBuffer::waitUntilInitialized: FrameBuffer initialization failed.");
+        return false;
+    }
+    return true;
 }
 
 /*static*/
@@ -5249,7 +5307,8 @@ void FrameBuffer::finalize() {
         delete framebuffer;
     }
 
-    sInitialized.store(false, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(sGlobals()->lock);
+    sInitState.store(FrameBufferInitState::kPending, std::memory_order_release);
 }
 
 /*static*/

@@ -5912,6 +5912,127 @@ TEST_F(FrameBufferTest, UninitializedTextureZeroInitializedAcrossContexts) {
     mFb->destroyEmulatedEglWindowSurface(pinnedSurf);
 }
 
+TEST(FrameBufferInitWaitTest, WaitUntilInitializedTimesOutWhenPending) {
+    ASSERT_EQ(nullptr, FrameBuffer::getFB());
+    FrameBuffer::finalize();
+
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(FrameBuffer::waitUntilInitialized(std::chrono::milliseconds(50)));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
+}
+
+TEST(FrameBufferInitWaitTest, WaitUntilInitializedUnblocksWhenInitializationFails) {
+    ASSERT_EQ(nullptr, FrameBuffer::getFB());
+    FrameBuffer::finalize();
+
+    std::atomic<bool> waiterFinished{false};
+    std::atomic<bool> waitResult{true};
+    std::thread waiter([&]() {
+        waitResult.store(FrameBuffer::waitUntilInitialized(std::chrono::seconds(5)));
+        waiterFinished.store(true);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(waiterFinished.load());
+
+    const auto start = std::chrono::steady_clock::now();
+    FrameBuffer::signalInitializationFailed();
+    waiter.join();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_TRUE(waiterFinished.load());
+    EXPECT_FALSE(waitResult.load());
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
+    // Subsequent wait sees failed state immediately without blocking.
+    EXPECT_FALSE(FrameBuffer::waitUntilInitialized(std::chrono::seconds(5)));
+
+    FrameBuffer::finalize();
+}
+
+TEST(FrameBufferInitWaitTest, RenderWindowDestructionAfterFailedInitPreservesFailedState) {
+    ASSERT_EQ(nullptr, FrameBuffer::getFB());
+    FrameBuffer::finalize();
+
+    FeatureSet features = {};
+    features.Vulkan.setEnabled(false);
+    features.GuestVulkanOnly.setEnabled(true);
+
+    for (bool useThread : {false, true}) {
+        {
+            RenderWindow rw(/*width=*/64, /*height=*/64, features, useThread,
+                            /*use_sub_window=*/false);
+            EXPECT_FALSE(rw.isValid());
+        }
+        // ~RenderWindow() issued CMD_FINALIZE; because FrameBuffer was never created,
+        // sInitState must stay kFailed so waitUntilInitialized() fails immediately instead
+        // of stalling for the full timeout.
+        const auto start = std::chrono::steady_clock::now();
+        EXPECT_FALSE(FrameBuffer::waitUntilInitialized(std::chrono::seconds(5)));
+        EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
+    }
+
+    FrameBuffer::finalize();
+}
+
+TEST(FrameBufferInitWaitTest, SetShuttingDownUnblocksWaitUntilInitializedAfterRemoveSubWindow) {
+    ASSERT_THAT(gfxstream::testing::SetupGraphicsTestEnvironment(), ::testing::IsTrue());
+    ASSERT_EQ(nullptr, FrameBuffer::getFB());
+    FrameBuffer::finalize();
+
+    FeatureSet features = {};
+    if (gfxstream::testing::IsGraphicsTestEnvironmentProvidingGlesDriver()) {
+        features.EglOnEgl.setEnabled(!shouldUseHostGpu());
+    } else if (gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver()) {
+        features.Vulkan.setEnabled(true);
+        features.GuestVulkanOnly.setEnabled(true);
+    } else {
+        GTEST_SKIP() << "Skipping test: no GLES or Vulkan test driver available.";
+    }
+
+    ASSERT_TRUE(FrameBuffer::initialize(/*width=*/64, /*height=*/64, features,
+                                        /*useSubWindow=*/true));
+    FrameBuffer* fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    EXPECT_TRUE(FrameBuffer::waitUntilInitialized(std::chrono::milliseconds(50)));
+
+    // Simulate VirtioGpuFrontend::teardown(): destroyOpenGLSubwindow() calls
+    // removeSubWindow() (resetting sInitState to kPending) before RendererImpl::stop()
+    // calls fb->setShuttingDown().
+    fb->removeSubWindow();
+
+    std::atomic<bool> waiterFinished{false};
+    std::atomic<bool> waitResult{true};
+    std::thread waiter([&]() {
+        waitResult.store(FrameBuffer::waitUntilInitialized(std::chrono::seconds(2)));
+        waiterFinished.store(true);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(waiterFinished.load());
+
+    const auto start = std::chrono::steady_clock::now();
+    fb->setShuttingDown();
+    waiter.join();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_TRUE(waiterFinished.load());
+    EXPECT_FALSE(waitResult.load());
+    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+
+    // Calling removeSubWindow() after setShuttingDown() must keep sInitState at kFailed
+    // so subsequent waiters fail immediately instead of blocking for the full timeout.
+    fb->removeSubWindow();
+    const auto postRemoveStart = std::chrono::steady_clock::now();
+    EXPECT_FALSE(FrameBuffer::waitUntilInitialized(std::chrono::seconds(2)));
+    EXPECT_LT(std::chrono::steady_clock::now() - postRemoveStart, std::chrono::milliseconds(500));
+
+    FrameBuffer::finalize();
+}
+
+TEST_F(FrameBufferTest, WaitUntilInitializedReturnsTrueWhenInitialized) {
+    EXPECT_TRUE(FrameBuffer::waitUntilInitialized(std::chrono::milliseconds(50)));
+}
 
 }  // namespace
 }  // namespace host

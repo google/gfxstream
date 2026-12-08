@@ -853,6 +853,209 @@ TEST_F(VkEmulationBufferTransferTest, HeadlessDisplayVkReleasesComposedTargetToE
     mVkEmu->teardownVkColorBuffer(kCbHandle);
 }
 
+TEST(VkEmulationInternalFenceWaitTest, RetriesTransientTimeoutsAndSucceedsWithoutQueueWaitIdle) {
+    struct State {
+        uint32_t waitCalls = 0;
+        uint32_t queueWaitIdleCalls = 0;
+        std::vector<uint64_t> timeouts;
+    };
+    static State* sState = nullptr;
+    State state;
+    sState = &state;
+
+    VulkanDispatch vk = {};
+    vk.vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32,
+                            uint64_t timeout) -> VkResult {
+        sState->timeouts.push_back(timeout);
+        if (++sState->waitCalls <= 2u) {
+            return VK_TIMEOUT;
+        }
+        return VK_SUCCESS;
+    };
+    vk.vkQueueWaitIdle = [](VkQueue) -> VkResult {
+        ++sState->queueWaitIdleCalls;
+        return VK_SUCCESS;
+    };
+
+    const VkResult res = VkEmulation::waitForInternalFence(
+        &vk, reinterpret_cast<VkDevice>(0x1), reinterpret_cast<VkFence>(0x2),
+        "releaseColorBufferForGuestUse", /*resourceHandle=*/77,
+        /*initialTimeoutNs=*/1'000'000ULL, /*retryTimeoutNs=*/2'000'000ULL, /*maxRetries=*/3u);
+    sState = nullptr;
+
+    EXPECT_EQ(res, VK_SUCCESS);
+    EXPECT_EQ(state.waitCalls, 3u);
+    EXPECT_EQ(state.queueWaitIdleCalls, 0u);
+    ASSERT_EQ(state.timeouts.size(), 3u);
+    EXPECT_EQ(state.timeouts[0], 1'000'000ULL);
+    EXPECT_EQ(state.timeouts[1], 2'000'000ULL);
+    EXPECT_EQ(state.timeouts[2], 2'000'000ULL);
+}
+
+TEST(VkEmulationInternalFenceWaitTest, PersistentTimeoutFailsWithoutCallingQueueWaitIdle) {
+    struct State {
+        uint32_t waitCalls = 0;
+        uint32_t queueWaitIdleCalls = 0;
+    };
+    static State* sState = nullptr;
+    State state;
+    sState = &state;
+
+    VulkanDispatch vk = {};
+    vk.vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) -> VkResult {
+        ++sState->waitCalls;
+        return VK_TIMEOUT;
+    };
+    vk.vkQueueWaitIdle = [](VkQueue) -> VkResult {
+        ++sState->queueWaitIdleCalls;
+        return VK_SUCCESS;
+    };
+
+    const VkResult res = VkEmulation::waitForInternalFence(
+        &vk, reinterpret_cast<VkDevice>(0x1), reinterpret_cast<VkFence>(0x2),
+        "readColorBufferToBytesLocked", /*resourceHandle=*/88,
+        /*initialTimeoutNs=*/1'000'000ULL, /*retryTimeoutNs=*/2'000'000ULL, /*maxRetries=*/3u);
+    sState = nullptr;
+
+    EXPECT_EQ(res, VK_TIMEOUT);
+    EXPECT_EQ(state.waitCalls, 4u);
+    EXPECT_EQ(state.queueWaitIdleCalls, 0u);
+}
+
+TEST(VkEmulationInternalFenceWaitTest, StopsImmediatelyOnDeviceLostWithoutCallingQueueWaitIdle) {
+    struct State {
+        uint32_t waitCalls = 0;
+        uint32_t queueWaitIdleCalls = 0;
+    };
+    static State* sState = nullptr;
+    State state;
+    sState = &state;
+
+    VulkanDispatch vk = {};
+    vk.vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) -> VkResult {
+        if (++sState->waitCalls == 1u) {
+            return VK_TIMEOUT;
+        }
+        return VK_ERROR_DEVICE_LOST;
+    };
+    vk.vkQueueWaitIdle = [](VkQueue) -> VkResult {
+        ++sState->queueWaitIdleCalls;
+        return VK_SUCCESS;
+    };
+
+    const VkResult res = VkEmulation::waitForInternalFence(
+        &vk, reinterpret_cast<VkDevice>(0x1), reinterpret_cast<VkFence>(0x2),
+        "releaseColorBufferForGuestUse", /*resourceHandle=*/99,
+        /*initialTimeoutNs=*/1'000'000ULL, /*retryTimeoutNs=*/2'000'000ULL, /*maxRetries=*/3u);
+    sState = nullptr;
+
+    EXPECT_EQ(res, VK_ERROR_DEVICE_LOST);
+    EXPECT_EQ(state.waitCalls, 2u);
+    EXPECT_EQ(state.queueWaitIdleCalls, 0u);
+}
+
+TEST(VkEmulationInternalFenceWaitTest, ReleaseAndReadbackRecoverFromTransientTimeouts) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+        << "Failed to configure graphics test environment";
+
+    VulkanDispatch* fullVk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(fullVk, nullptr);
+
+    static PFN_vkGetInstanceProcAddr sRealGetInstanceProcAddr = nullptr;
+    static PFN_vkGetDeviceProcAddr sRealGetDeviceProcAddr = nullptr;
+    static PFN_vkWaitForFences sRealWaitForFences = nullptr;
+    static PFN_vkQueueWaitIdle sRealQueueWaitIdle = nullptr;
+    static uint32_t sInjectedTimeoutsRemaining = 0;
+    static uint32_t sWaitCalls = 0;
+    static uint32_t sQueueWaitIdleCalls = 0;
+
+    sRealGetInstanceProcAddr = fullVk->vkGetInstanceProcAddr;
+    sRealGetDeviceProcAddr = nullptr;
+    sRealWaitForFences = nullptr;
+    sRealQueueWaitIdle = nullptr;
+    sInjectedTimeoutsRemaining = 0;
+    sWaitCalls = 0;
+    sQueueWaitIdleCalls = 0;
+
+    VulkanDispatch wrappedVk = *fullVk;
+    wrappedVk.vkGetInstanceProcAddr = [](VkInstance instance,
+                                         const char* pName) -> PFN_vkVoidFunction {
+        PFN_vkVoidFunction fn = sRealGetInstanceProcAddr(instance, pName);
+        if (instance != VK_NULL_HANDLE && fn != nullptr &&
+            std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+            sRealGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(fn);
+            return reinterpret_cast<PFN_vkVoidFunction>(
+                +[](VkDevice device, const char* devProcName) -> PFN_vkVoidFunction {
+                    PFN_vkVoidFunction devFn = sRealGetDeviceProcAddr(device, devProcName);
+                    if (devFn != nullptr && std::strcmp(devProcName, "vkWaitForFences") == 0) {
+                        sRealWaitForFences = reinterpret_cast<PFN_vkWaitForFences>(devFn);
+                        return reinterpret_cast<PFN_vkVoidFunction>(
+                            +[](VkDevice dev, uint32_t fenceCount, const VkFence* pFences,
+                                VkBool32 waitAll, uint64_t timeout) -> VkResult {
+                                ++sWaitCalls;
+                                if (sInjectedTimeoutsRemaining > 0) {
+                                    --sInjectedTimeoutsRemaining;
+                                    return VK_TIMEOUT;
+                                }
+                                return sRealWaitForFences(dev, fenceCount, pFences, waitAll,
+                                                          timeout);
+                            });
+                    }
+                    if (devFn != nullptr && std::strcmp(devProcName, "vkQueueWaitIdle") == 0) {
+                        sRealQueueWaitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(devFn);
+                        return reinterpret_cast<PFN_vkVoidFunction>(+[](VkQueue queue) -> VkResult {
+                            ++sQueueWaitIdleCalls;
+                            return sRealQueueWaitIdle(queue);
+                        });
+                    }
+                    return devFn;
+                });
+        }
+        return fn;
+    };
+
+    gfxstream::host::FeatureSet features;
+    features.GlDirectMem.setEnabled(true);
+    std::unique_ptr<VkEmulation> vkEmu = VkEmulation::create(&wrappedVk, {}, features);
+    ASSERT_NE(vkEmu, nullptr);
+    VkDecoderGlobalState::initialize(vkEmu.get());
+    struct Guard {
+        std::unique_ptr<VkEmulation>& emu;
+        ~Guard() {
+            VkDecoderGlobalState::reset();
+            emu.reset();
+        }
+    } guard{vkEmu};
+
+    constexpr uint32_t kCbHandle = 5004;
+    ASSERT_TRUE(vkEmu->createVkColorBuffer(8, 8, GfxstreamFormat::R8G8B8A8_UNORM, kCbHandle,
+                                           /*vulkanOnly=*/true, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                           /*mipLevels=*/1));
+    std::vector<uint8_t> pattern(8 * 8 * 4, 0x5a);
+    ASSERT_TRUE(vkEmu->updateColorBufferFromBytes(kCbHandle, pattern));
+
+    // Inject two transient VK_TIMEOUTs during releaseColorBufferForGuestUse().
+    sWaitCalls = 0;
+    sQueueWaitIdleCalls = 0;
+    sInjectedTimeoutsRemaining = 2;
+    vkEmu->releaseColorBufferForGuestUse(kCbHandle);
+    EXPECT_EQ(sWaitCalls, 3u);
+    EXPECT_EQ(sQueueWaitIdleCalls, 0u);
+
+    // Inject two transient VK_TIMEOUTs during readColorBufferToBytes().
+    sWaitCalls = 0;
+    sQueueWaitIdleCalls = 0;
+    sInjectedTimeoutsRemaining = 2;
+    std::vector<uint8_t> readback;
+    ASSERT_TRUE(vkEmu->readColorBufferToBytes(kCbHandle, &readback));
+    EXPECT_EQ(readback, pattern);
+    EXPECT_EQ(sWaitCalls, 3u);
+    EXPECT_EQ(sQueueWaitIdleCalls, 0u);
+
+    vkEmu->teardownVkColorBuffer(kCbHandle);
+}
+
 }  // namespace
 }  // namespace vk
 }  // namespace host

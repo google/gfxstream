@@ -260,26 +260,76 @@ class FindMemoryType : public U {
 template <class T, class U = CrtpBase>
 class RunSingleTimeCommand : public U {
    protected:
-    void runSingleTimeCommands(VkQueue queue, std::shared_ptr<gfxstream::base::Lock> queueLock,
-                               std::function<void(const VkCommandBuffer& commandBuffer)> f) const {
+    static constexpr uint64_t kDefaultSingleTimeCmdStepTimeoutNs =
+        5ULL * 1000ULL * 1000ULL * 1000ULL;
+    static constexpr uint32_t kDefaultSingleTimeCmdMaxAttempts = 3u;
+
+    VkResult runSingleTimeCommands(VkQueue queue, std::shared_ptr<gfxstream::base::Lock> queueLock,
+                                   std::function<void(const VkCommandBuffer& commandBuffer)> f)
+        const {
+        return runSingleTimeCommands(queue, std::move(queueLock), std::move(f),
+                                     kDefaultSingleTimeCmdStepTimeoutNs,
+                                     kDefaultSingleTimeCmdMaxAttempts, nullptr);
+    }
+
+    VkResult runSingleTimeCommands(VkQueue queue, std::shared_ptr<gfxstream::base::Lock> queueLock,
+                                   std::function<void(const VkCommandBuffer& commandBuffer)> f,
+                                   uint64_t stepTimeoutNs, uint32_t maxAttempts,
+                                   bool* outSubmittedInFlight) const {
+        if (outSubmittedInFlight != nullptr) {
+            *outSubmittedInFlight = false;
+        }
         const T& self = static_cast<const T&>(*this);
-        VkCommandBuffer cmdBuff;
+        VkCommandBuffer cmdBuff = VK_NULL_HANDLE;
         VkCommandBufferAllocateInfo cmdBuffAllocInfo = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             .commandPool = self.m_vkCommandPool,
             .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
             .commandBufferCount = 1,
         };
-        VK_CHECK(self.m_vk.vkAllocateCommandBuffers(self.m_vkDevice, &cmdBuffAllocInfo, &cmdBuff));
+        VkResult res =
+            self.m_vk.vkAllocateCommandBuffers(self.m_vkDevice, &cmdBuffAllocInfo, &cmdBuff);
+        if (res != VK_SUCCESS) {
+            GFXSTREAM_ERROR("runSingleTimeCommands: vkAllocateCommandBuffers failed with %s (%d).",
+                            string_VkResult(res), static_cast<int>(res));
+            return res;
+        }
         VkCommandBufferBeginInfo beginInfo = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             .pNext = nullptr,
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
             .pInheritanceInfo = nullptr,
         };
-        VK_CHECK(self.m_vk.vkBeginCommandBuffer(cmdBuff, &beginInfo));
+        res = self.m_vk.vkBeginCommandBuffer(cmdBuff, &beginInfo);
+        if (res != VK_SUCCESS) {
+            GFXSTREAM_ERROR("runSingleTimeCommands: vkBeginCommandBuffer failed with %s (%d).",
+                            string_VkResult(res), static_cast<int>(res));
+            self.m_vk.vkFreeCommandBuffers(self.m_vkDevice, self.m_vkCommandPool, 1, &cmdBuff);
+            return res;
+        }
         f(cmdBuff);
-        VK_CHECK(self.m_vk.vkEndCommandBuffer(cmdBuff));
+        res = self.m_vk.vkEndCommandBuffer(cmdBuff);
+        if (res != VK_SUCCESS) {
+            GFXSTREAM_ERROR("runSingleTimeCommands: vkEndCommandBuffer failed with %s (%d).",
+                            string_VkResult(res), static_cast<int>(res));
+            self.m_vk.vkFreeCommandBuffers(self.m_vkDevice, self.m_vkCommandPool, 1, &cmdBuff);
+            return res;
+        }
+
+        VkFenceCreateInfo fenceCreateInfo = {
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+        };
+        VkFence fence = VK_NULL_HANDLE;
+        res = self.m_vk.vkCreateFence(self.m_vkDevice, &fenceCreateInfo, nullptr, &fence);
+        if (res != VK_SUCCESS) {
+            GFXSTREAM_ERROR("runSingleTimeCommands: vkCreateFence failed with %s (%d).",
+                            string_VkResult(res), static_cast<int>(res));
+            self.m_vk.vkFreeCommandBuffers(self.m_vkDevice, self.m_vkCommandPool, 1, &cmdBuff);
+            return res;
+        }
+
         VkSubmitInfo submitInfo = {
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .pNext = nullptr,
@@ -291,10 +341,55 @@ class RunSingleTimeCommand : public U {
             if (queueLock) {
                 lock = std::make_unique<gfxstream::base::AutoLock>(*queueLock);
             }
-            VK_CHECK(self.m_vk.vkQueueSubmit(queue, 1, &submitInfo, VK_NULL_HANDLE));
-            VK_CHECK(self.m_vk.vkQueueWaitIdle(queue));
+            res = self.m_vk.vkQueueSubmit(queue, 1, &submitInfo, fence);
         }
+        if (res != VK_SUCCESS) {
+            GFXSTREAM_ERROR("runSingleTimeCommands: vkQueueSubmit failed with %s (%d).",
+                            string_VkResult(res), static_cast<int>(res));
+            self.m_vk.vkDestroyFence(self.m_vkDevice, fence, nullptr);
+            self.m_vk.vkFreeCommandBuffers(self.m_vkDevice, self.m_vkCommandPool, 1, &cmdBuff);
+            return res;
+        }
+        if (outSubmittedInFlight != nullptr) {
+            *outSubmittedInFlight = true;
+        }
+
+        const uint32_t effectiveAttempts = (maxAttempts > 0) ? maxAttempts : 1u;
+        const uint64_t stepTimeoutMs = stepTimeoutNs / 1000000ULL;
+        VkResult waitRes = VK_TIMEOUT;
+        for (uint32_t attempt = 1; attempt <= effectiveAttempts; ++attempt) {
+            waitRes = self.m_vk.vkWaitForFences(self.m_vkDevice, 1, &fence, VK_TRUE, stepTimeoutNs);
+            if (waitRes != VK_TIMEOUT) {
+                break;
+            }
+            if (attempt < effectiveAttempts) {
+                GFXSTREAM_WARNING("runSingleTimeCommands: vkWaitForFences timed out after %" PRIu64
+                                  " ms (attempt %u/%u); retrying...",
+                                  stepTimeoutMs * attempt, attempt, effectiveAttempts);
+            } else {
+                GFXSTREAM_ERROR(
+                    "runSingleTimeCommands: vkWaitForFences timed out after %" PRIu64
+                    " ms (attempt %u/%u); skipping fence and command buffer teardown to avoid "
+                    "use-after-free on wedged queue.",
+                    stepTimeoutMs * attempt, attempt, effectiveAttempts);
+            }
+        }
+        if (waitRes != VK_SUCCESS) {
+            if (waitRes != VK_TIMEOUT) {
+                GFXSTREAM_ERROR(
+                    "runSingleTimeCommands: vkWaitForFences failed with %s (%d); skipping fence "
+                    "and command buffer teardown.",
+                    string_VkResult(waitRes), static_cast<int>(waitRes));
+            }
+            return waitRes;
+        }
+        if (outSubmittedInFlight != nullptr) {
+            *outSubmittedInFlight = false;
+        }
+
+        self.m_vk.vkDestroyFence(self.m_vkDevice, fence, nullptr);
         self.m_vk.vkFreeCommandBuffers(self.m_vkDevice, self.m_vkCommandPool, 1, &cmdBuff);
+        return VK_SUCCESS;
     }
 };
 

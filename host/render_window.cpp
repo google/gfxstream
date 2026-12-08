@@ -145,7 +145,9 @@ struct RenderWindowMessage {
                 // this command may be issued even when frame buffer is not
                 // yet created (e.g. if CMD_INITIALIZE failed),
                 // so make sure we check if it is there before finalizing
-                FrameBuffer::finalize();
+                if (FrameBuffer::getFB() != nullptr) {
+                    FrameBuffer::finalize();
+                }
                 result = true;
                 break;
 
@@ -398,7 +400,16 @@ RenderWindow::RenderWindow(int width, int height, const gfxstream::host::Feature
     if (use_thread) {
         mChannel = new RenderWindowChannel();
         mThread = new RenderWindowThread(mChannel);
-        mThread->start();
+        if (!mThread->start()) {
+            GFXSTREAM_ERROR("RenderWindow: failed to start RenderWindowThread.");
+            FrameBuffer::signalInitializationFailed();
+            delete mThread;
+            mThread = nullptr;
+            delete mChannel;
+            mChannel = nullptr;
+            mValid = false;
+            return;
+        }
     } else {
         mRepostThread.emplace([this] {
             while (auto cmd = mRepostCommands.receive()) {
@@ -419,6 +430,9 @@ RenderWindow::RenderWindow(int width, int height, const gfxstream::host::Feature
     msg.init.features = &features;
     msg.init.useSubWindow = use_sub_window;
     mValid = processMessage(msg);
+    if (!mValid) {
+        FrameBuffer::signalInitializationFailed();
+    }
 }
 
 RenderWindow::~RenderWindow() {
@@ -434,7 +448,7 @@ RenderWindow::~RenderWindow() {
         mThread->wait(NULL);
         delete mThread;
         delete mChannel;
-    } else {
+    } else if (mRepostThread) {
         mRepostThread->join();
     }
 }

@@ -346,7 +346,15 @@ RendererPtr GetRenderer(uint32_t displayWidth,
         renderer = InitRenderer(displayWidth, displayHeight, rendererFlags, features);
     }
 
-    FrameBuffer::waitUntilInitialized();
+    if (!renderer) {
+        GFXSTREAM_ERROR("GetRenderer: renderer initialization failed.");
+        return nullptr;
+    }
+
+    if (!FrameBuffer::waitUntilInitialized()) {
+        GFXSTREAM_ERROR("GetRenderer: FrameBuffer failed to initialize or timed out.");
+        return nullptr;
+    }
 
     return renderer;
 }

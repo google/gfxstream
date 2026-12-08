@@ -182,10 +182,16 @@ struct RenderResourceVk : public RenderResourceVkBase {
             return false;
         }
 
-        runSingleTimeCommands(m_vkQueue, nullptr, [this](const auto &cmdBuff) {
-            recordImageLayoutTransformCommands(
-                cmdBuff, m_vkImage, VK_IMAGE_LAYOUT_UNDEFINED, k_vkImageLayout);
-        });
+        const VkResult transitionRes =
+            runSingleTimeCommands(m_vkQueue, nullptr, [this](const auto& cmdBuff) {
+                recordImageLayoutTransformCommands(cmdBuff, m_vkImage, VK_IMAGE_LAYOUT_UNDEFINED,
+                                                   k_vkImageLayout);
+            });
+        if (transitionRes != VK_SUCCESS) {
+            GFXSTREAM_ERROR("RenderResourceVk::setUpImage: layout transition failed with %s (%d).",
+                            string_VkResult(transitionRes), static_cast<int>(transitionRes));
+            return false;
+        }
 
         VkImageViewCreateInfo imageViewCi = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,

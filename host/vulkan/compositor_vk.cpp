@@ -185,6 +185,12 @@ CompositorVk::CompositorVk(const VulkanDispatch& vk, VkDevice vkDevice,
       m_renderTargetCache(k_renderTargetCacheSize) {}
 
 CompositorVk::~CompositorVk() {
+    if (m_vkQueueHasUnfinishedWork.load(std::memory_order_acquire)) {
+        GFXSTREAM_ERROR(
+            "CompositorVk::~CompositorVk: skipping vkQueueWaitIdle and resource teardown because "
+            "a previous host queue wait failed, timed out, or lost the device.");
+        return;
+    }
     {
         gfxstream::base::AutoLock lock(*m_vkQueueLock);
         VK_CHECK(m_vk.vkQueueWaitIdle(m_vkQueue));
@@ -465,7 +471,14 @@ bool CompositorVk::setUpVertexBuffers() {
             .value();
     auto [vertexStagingBuffer, vertexStagingBufferMemory] =
         createStagingBufferWithData(k_vertices.data(), vertexBufferSize);
-    copyBuffer(vertexStagingBuffer, m_vertexVkBuffer, vertexBufferSize);
+    if (!copyBuffer(vertexStagingBuffer, m_vertexVkBuffer, vertexBufferSize)) {
+        if (!m_vkQueueHasUnfinishedWork.load(std::memory_order_acquire)) {
+            m_vk.vkDestroyBuffer(m_vkDevice, vertexStagingBuffer, nullptr);
+            m_vk.vkFreeMemory(m_vkDevice, vertexStagingBufferMemory, nullptr);
+        }
+        GFXSTREAM_ERROR("CompositorVk::setUpVertexBuffers: failed to upload vertex buffer.");
+        return false;
+    }
     m_vk.vkDestroyBuffer(m_vkDevice, vertexStagingBuffer, nullptr);
     m_vk.vkFreeMemory(m_vkDevice, vertexStagingBufferMemory, nullptr);
 
@@ -478,7 +491,14 @@ bool CompositorVk::setUpVertexBuffers() {
                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
             .value();
 
-    copyBuffer(indexStagingBuffer, m_indexVkBuffer, indexBufferSize);
+    if (!copyBuffer(indexStagingBuffer, m_indexVkBuffer, indexBufferSize)) {
+        if (!m_vkQueueHasUnfinishedWork.load(std::memory_order_acquire)) {
+            m_vk.vkDestroyBuffer(m_vkDevice, indexStagingBuffer, nullptr);
+            m_vk.vkFreeMemory(m_vkDevice, indexStagingBufferMemory, nullptr);
+        }
+        GFXSTREAM_ERROR("CompositorVk::setUpVertexBuffers: failed to upload index buffer.");
+        return false;
+    }
     m_vk.vkDestroyBuffer(m_vkDevice, indexStagingBuffer, nullptr);
     m_vk.vkFreeMemory(m_vkDevice, indexStagingBufferMemory, nullptr);
 
@@ -745,91 +765,106 @@ bool CompositorVk::createImage(CompositorVkBase::Image& imageOut, uint32_t width
     std::tie(stagingBuffer, stagingBufferMemory) =
         createStagingBufferWithData(rgbaData, width * height * 4);
 
-    runSingleTimeCommands(m_vkQueue, m_vkQueueLock, [&, this](const VkCommandBuffer& cmdBuff) {
-        const VkImageMemoryBarrier toTransferDstImageBarrier = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = 0,
-            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange =
-                {
+    bool submittedInFlight = false;
+    const VkResult uploadRes = runSingleTimeCommands(
+        m_vkQueue, m_vkQueueLock,
+        [&, this](const VkCommandBuffer& cmdBuff) {
+            const VkImageMemoryBarrier toTransferDstImageBarrier = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = 0,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = {
                     .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                     .baseMipLevel = 0,
                     .levelCount = 1,
                     .baseArrayLayer = 0,
                     .layerCount = 1,
                 },
-        };
-        m_vk.vkCmdPipelineBarrier(cmdBuff,
-                                  /*srcStageMask=*/VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                  /*dstStageMask=*/VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                  /*dependencyFlags=*/0,
-                                  /*memoryBarrierCount=*/0,
-                                  /*pMemoryBarriers=*/nullptr,
-                                  /*bufferMemoryBarrierCount=*/0,
-                                  /*pBufferMemoryBarriers=*/nullptr, 1, &toTransferDstImageBarrier);
+            };
+            m_vk.vkCmdPipelineBarrier(cmdBuff,
+                                      /*srcStageMask=*/VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                      /*dstStageMask=*/VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      /*dependencyFlags=*/0,
+                                      /*memoryBarrierCount=*/0,
+                                      /*pMemoryBarriers=*/nullptr,
+                                      /*bufferMemoryBarrierCount=*/0,
+                                      /*pBufferMemoryBarriers=*/nullptr, 1,
+                                      &toTransferDstImageBarrier);
 
-        const VkBufferImageCopy bufferToImageCopy = {
-            .bufferOffset = 0,
-            .bufferRowLength = 0,
-            .bufferImageHeight = 0,
-            .imageSubresource =
-                {
+            const VkBufferImageCopy bufferToImageCopy = {
+                .bufferOffset = 0,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource = {
                     .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                     .mipLevel = 0,
                     .baseArrayLayer = 0,
                     .layerCount = 1,
                 },
-            .imageOffset =
-                {
+                .imageOffset = {
                     .x = 0,
                     .y = 0,
                     .z = 0,
                 },
-            .imageExtent =
-                {
+                .imageExtent = {
                     .width = width,
                     .height = height,
                     .depth = 1,
                 },
-        };
-        m_vk.vkCmdCopyBufferToImage(cmdBuff, stagingBuffer, image,
-                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bufferToImageCopy);
+            };
+            m_vk.vkCmdCopyBufferToImage(cmdBuff, stagingBuffer, image,
+                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                        &bufferToImageCopy);
 
-        const VkImageMemoryBarrier toSampledImageImageBarrier = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange =
-                {
+            const VkImageMemoryBarrier toSampledImageImageBarrier = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = {
                     .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                     .baseMipLevel = 0,
                     .levelCount = 1,
                     .baseArrayLayer = 0,
                     .layerCount = 1,
                 },
-        };
-        m_vk.vkCmdPipelineBarrier(cmdBuff,
-                                  /*srcStageMask=*/VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                  /*dstStageMask=*/VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                  /*dependencyFlags=*/0,
-                                  /*memoryBarrierCount=*/0,
-                                  /*pMemoryBarriers=*/nullptr,
-                                  /*bufferMemoryBarrierCount=*/0,
-                                  /*pBufferMemoryBarriers=*/nullptr, 1,
-                                  &toSampledImageImageBarrier);
-    });
+            };
+            m_vk.vkCmdPipelineBarrier(cmdBuff,
+                                      /*srcStageMask=*/VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      /*dstStageMask=*/VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                      /*dependencyFlags=*/0,
+                                      /*memoryBarrierCount=*/0,
+                                      /*pMemoryBarriers=*/nullptr,
+                                      /*bufferMemoryBarrierCount=*/0,
+                                      /*pBufferMemoryBarriers=*/nullptr, 1,
+                                      &toSampledImageImageBarrier);
+        },
+        kDefaultSingleTimeCmdStepTimeoutNs, kDefaultSingleTimeCmdMaxAttempts, &submittedInFlight);
+    if (uploadRes != VK_SUCCESS) {
+        if (submittedInFlight || uploadRes == VK_TIMEOUT || uploadRes == VK_ERROR_DEVICE_LOST) {
+            m_vkQueueHasUnfinishedWork.store(true, std::memory_order_release);
+        } else {
+            m_vk.vkDestroyBuffer(m_vkDevice, stagingBuffer, nullptr);
+            m_vk.vkFreeMemory(m_vkDevice, stagingBufferMemory, nullptr);
+            m_vk.vkDestroyImageView(m_vkDevice, imageView, nullptr);
+            m_vk.vkDestroyImage(m_vkDevice, image, nullptr);
+            m_vk.vkFreeMemory(m_vkDevice, imageMemory, nullptr);
+        }
+        GFXSTREAM_ERROR("CompositorVk::createImage(%s): upload failed with %s (%d).",
+                        debugName.c_str(), string_VkResult(uploadRes), static_cast<int>(uploadRes));
+        return false;
+    }
 
     m_vk.vkDestroyBuffer(m_vkDevice, stagingBuffer, nullptr);
     m_vk.vkFreeMemory(m_vkDevice, stagingBufferMemory, nullptr);
@@ -1117,14 +1152,32 @@ std::tuple<VkBuffer, VkDeviceMemory> CompositorVk::createStagingBufferWithData(
     return std::make_tuple(stagingBuffer, stagingBufferMemory);
 }
 
-void CompositorVk::copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize size) const {
-    runSingleTimeCommands(m_vkQueue, m_vkQueueLock, [&, this](const auto& cmdBuff) {
-        VkBufferCopy copyRegion = {};
-        copyRegion.srcOffset = 0;
-        copyRegion.dstOffset = 0;
-        copyRegion.size = size;
-        m_vk.vkCmdCopyBuffer(cmdBuff, src, dst, 1, &copyRegion);
-    });
+bool CompositorVk::copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize size) const {
+    bool submittedInFlight = false;
+    const VkResult res = runSingleTimeCommands(
+        m_vkQueue, m_vkQueueLock,
+        [&, this](const auto& cmdBuff) {
+            VkBufferCopy copyRegion = {};
+            copyRegion.srcOffset = 0;
+            copyRegion.dstOffset = 0;
+            copyRegion.size = size;
+            m_vk.vkCmdCopyBuffer(cmdBuff, src, dst, 1, &copyRegion);
+        },
+        kDefaultSingleTimeCmdStepTimeoutNs, kDefaultSingleTimeCmdMaxAttempts, &submittedInFlight);
+    if (res != VK_SUCCESS) {
+        if (submittedInFlight || res == VK_TIMEOUT || res == VK_ERROR_DEVICE_LOST) {
+            m_vkQueueHasUnfinishedWork.store(true, std::memory_order_release);
+            GFXSTREAM_ERROR(
+                "CompositorVk::copyBuffer: copy failed with %s (%d) (submittedInFlight=%d); "
+                "marking queue as having unfinished work.",
+                string_VkResult(res), static_cast<int>(res), submittedInFlight ? 1 : 0);
+        } else {
+            GFXSTREAM_ERROR("CompositorVk::copyBuffer: copy failed with %s (%d).",
+                            string_VkResult(res), static_cast<int>(res));
+        }
+        return false;
+    }
+    return true;
 }
 
 // TODO: move this to another common CRTP helper class in vk_util.h.

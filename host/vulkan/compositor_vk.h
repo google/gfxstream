@@ -16,6 +16,7 @@
 #define COMPOSITOR_VK_H
 
 #include <array>
+#include <atomic>
 #include <deque>
 #include <future>
 #include <glm/glm.hpp>
@@ -103,6 +104,10 @@ struct CompositorVkBase : public vk_util::MultiCrtp<CompositorVkBase,         //
     const ImageSupport& m_imageSupport;
     const DebugUtilsHelper m_debugUtilsHelper;
     std::shared_ptr<gfxstream::base::Lock> m_vkQueueLock;
+    // Set when a submission wait fails/times out with work still in flight, or
+    // on VK_ERROR_DEVICE_LOST, so teardown skips vkQueueWaitIdle and avoids
+    // freeing resources that the queue may still be accessing.
+    mutable std::atomic<bool> m_vkQueueHasUnfinishedWork{false};
 
     std::unordered_map<GfxstreamFormat /*rendertarget format*/, VkRenderPass> m_vkRenderPasses;
 
@@ -360,7 +365,7 @@ class CompositorVk : protected CompositorVkBase, public Compositor {
                                                                      VkMemoryPropertyFlags) const;
     std::tuple<VkBuffer, VkDeviceMemory> createStagingBufferWithData(const void* data,
                                                                      VkDeviceSize size) const;
-    void copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize) const;
+    bool copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize) const;
 
     VkFormatFeatureFlags getFormatFeatures(VkFormat format, VkImageTiling tiling);
 
