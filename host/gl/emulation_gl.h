@@ -27,6 +27,8 @@
 #include <string>
 #include <unordered_set>
 
+class GLDispatch;
+
 namespace android_studio {
 class EmulatorGLESUsages;
 }
@@ -122,6 +124,21 @@ class EmulationGl {
 
     using GlesUuid = std::array<uint8_t, GL_UUID_SIZE_EXT>;
     const std::optional<GlesUuid> getGlesDeviceUuid() const { return mGlesDeviceUuid; }
+
+    /**
+     * Queries the single host GLES device UUID when the bound host driver
+     * advertises GL_EXT_memory_object or GL_EXT_semaphore and provides a
+     * non-null glGetUnsignedBytei_vEXT entry point. Any host GL errors
+     * encountered before or during the query are cleared.
+     *
+     * Must be called with a host GLES context current on the calling thread.
+     *
+     * @param hostDispatch Host GL translator dispatch table referencing the
+     *     bound driver's underlying entry points.
+     * @return The 16-byte device UUID when exactly one UUID is reported
+     *     without GL errors, or std::nullopt otherwise.
+     */
+    static std::optional<GlesUuid> queryGlesDeviceUuid(GLDispatch& hostDispatch);
 
     std::unique_ptr<BufferGl> createBuffer(uint64_t size, HandleType handle);
 

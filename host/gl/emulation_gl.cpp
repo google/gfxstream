@@ -23,6 +23,7 @@
 #include "OpenGLESDispatch/EGLDispatch.h"
 #include "OpenGLESDispatch/GLESv2Dispatch.h"
 #include "OpenGLESDispatch/OpenGLDispatchLoader.h"
+#include "common/gl_dispatch.h"
 #include "common/gles_context.h"
 #include "display_surface_gl.h"
 #include "glestranslator/egl/egl_global_info.h"
@@ -36,6 +37,7 @@
 #include "gfxstream/host/renderer_operations.h"
 #include "gfxstream/host/stream_utils.h"
 #include "gfxstream/misc/StringUtils.h"
+#include "gfxstream/strings.h"
 #include "gles_version_detector.h"
 #include "render-utils/MediaNative.h"
 #include "render-utils/RenderLib.h"
@@ -297,6 +299,47 @@ bool EmulationGl::initDispatchers(bool eglOnEgl) {
     }
 
     return true;
+}
+
+std::optional<EmulationGl::GlesUuid> EmulationGl::queryGlesDeviceUuid(GLDispatch& hostDispatch) {
+    if (hostDispatch.glGetError == nullptr) {
+        return std::nullopt;
+    }
+
+    auto clearHostErrors = [&hostDispatch]() {
+        constexpr int kMaxErrorsToDrain = 16;
+        for (int i = 0; i < kMaxErrorsToDrain && hostDispatch.glGetError() != GL_NO_ERROR; ++i) {
+        }
+    };
+
+    clearHostErrors();
+    if (hostDispatch.glGetIntegerv == nullptr || hostDispatch.glGetString == nullptr ||
+        hostDispatch.glGetUnsignedBytei_vEXT == nullptr) {
+        return std::nullopt;
+    }
+
+    const std::string hostExtensions = getHostExtensionsString(&hostDispatch);
+    clearHostErrors();
+    if (!gfxstream::HasExtension(hostExtensions, "GL_EXT_memory_object") &&
+        !gfxstream::HasExtension(hostExtensions, "GL_EXT_semaphore")) {
+        return std::nullopt;
+    }
+
+    GLint numDeviceUuids = 0;
+    hostDispatch.glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &numDeviceUuids);
+    if (hostDispatch.glGetError() != GL_NO_ERROR || numDeviceUuids != 1) {
+        clearHostErrors();
+        return std::nullopt;
+    }
+
+    GlesUuid uuid{};
+    hostDispatch.glGetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, uuid.data());
+    if (hostDispatch.glGetError() != GL_NO_ERROR) {
+        clearHostErrors();
+        return std::nullopt;
+    }
+
+    return uuid;
 }
 
 std::unique_ptr<EmulationGl> EmulationGl::create(uint32_t width, uint32_t height,
@@ -571,14 +614,7 @@ std::unique_ptr<EmulationGl> EmulationGl::create(uint32_t width, uint32_t height
         return nullptr;
     }
 
-    s_gles2.glGetError();
-    GLint numDeviceUuids = 0;
-    s_gles2.glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &numDeviceUuids);
-    if (numDeviceUuids == 1) {
-        GlesUuid uuid{};
-        s_gles2.glGetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, uuid.data());
-        emulationGl->mGlesDeviceUuid = uuid;
-    }
+    emulationGl->mGlesDeviceUuid = queryGlesDeviceUuid(GLEScontext::dispatcher());
 
     emulationGl->mGlesVulkanInteropSupported = false;
     if (s_egl.eglQueryVulkanInteropSupportANDROID) {
