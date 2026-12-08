@@ -13022,6 +13022,96 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
+    VkResult syncExplicitMappedMemoryRanges(Boxed<VkDevice> boxed_device,
+                                            uint32_t memoryRangeCount,
+                                            const VkMappedMemoryRange* pMemoryRanges,
+                                            CoherentEmulationSyncDirection direction) {
+        auto device = unbox_VkDevice(boxed_device);
+        auto vk = dispatch_VkDevice(boxed_device);
+        if (!device || !vk) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        if (memoryRangeCount == 0 || !pMemoryRanges) {
+            return VK_SUCCESS;
+        }
+
+        std::vector<VkMappedMemoryRange> driverRanges;
+        driverRanges.reserve(memoryRangeCount);
+        {
+            // Keep mMutex held across raw CPU cache ops so a concurrent vkFreeMemory cannot unmap
+            // mappedData->ptr while flushing or invalidating.
+            std::lock_guard<std::mutex> lock(mMutex);
+            const bool useRawOps = useRawCpuCacheOps();
+            for (uint32_t i = 0; i < memoryRangeCount; ++i) {
+                const VkMappedMemoryRange& range = pMemoryRanges[i];
+                const auto* mappedData = gfxstream::base::find(mMemoryInfo, range.memory);
+                if (!mappedData) {
+                    driverRanges.push_back(range);
+                    continue;
+                }
+                if (mappedData->needUnmap) {
+                    if (mappedData->ptr) {
+                        driverRanges.push_back(range);
+                    }
+                    continue;
+                }
+                // Pre-mapped host-pointer allocations (e.g. SystemBlob / HeapMemory imported via
+                // VK_EXT_external_memory_host) are never vkMapMemory'd on the host driver, so
+                // passing them to vkFlush/InvalidateMappedMemoryRanges can crash drivers expecting
+                // a driver-managed CPU mapping. Perform raw CPU cache maintenance when required.
+                if (useRawOps && mappedData->ptr && range.offset < mappedData->size) {
+                    const VkDeviceSize avail = mappedData->size - range.offset;
+                    const VkDeviceSize len =
+                        (range.size == VK_WHOLE_SIZE) ? avail : std::min(range.size, avail);
+                    if (len > 0) {
+                        void* ptr = static_cast<uint8_t*>(mappedData->ptr) + range.offset;
+                        if (direction == CoherentEmulationSyncDirection::kFlushToDevice) {
+                            RawCpuFlush(ptr, len);
+                        } else {
+                            RawCpuInvalidate(ptr, len);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (driverRanges.empty()) {
+            return VK_SUCCESS;
+        }
+
+        VkResult res = VK_SUCCESS;
+        if (direction == CoherentEmulationSyncDirection::kFlushToDevice) {
+            if (vk->vkFlushMappedMemoryRanges) {
+                res = vk->vkFlushMappedMemoryRanges(
+                    device, static_cast<uint32_t>(driverRanges.size()), driverRanges.data());
+            }
+        } else {
+            if (vk->vkInvalidateMappedMemoryRanges) {
+                res = vk->vkInvalidateMappedMemoryRanges(
+                    device, static_cast<uint32_t>(driverRanges.size()), driverRanges.data());
+            }
+        }
+        if (res == VK_ERROR_DEVICE_LOST) {
+            markDeviceLost(device);
+        }
+        return res;
+    }
+
+    VkResult on_vkFlushMappedMemoryRanges(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle,
+                                          Boxed<VkDevice> boxed_device, uint32_t memoryRangeCount,
+                                          const VkMappedMemoryRange* pMemoryRanges) {
+        return syncExplicitMappedMemoryRanges(boxed_device, memoryRangeCount, pMemoryRanges,
+                                              CoherentEmulationSyncDirection::kFlushToDevice);
+    }
+
+    VkResult on_vkInvalidateMappedMemoryRanges(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle,
+                                               Boxed<VkDevice> boxed_device,
+                                               uint32_t memoryRangeCount,
+                                               const VkMappedMemoryRange* pMemoryRanges) {
+        return syncExplicitMappedMemoryRanges(boxed_device, memoryRangeCount, pMemoryRanges,
+                                              CoherentEmulationSyncDirection::kInvalidateToHost);
+    }
+
     VkResult waitForFences(VkDevice unboxed_device, VulkanDispatch* vk, uint32_t fenceCount,
                            const VkFence* pFences, VkBool32 waitAll, uint64_t timeout,
                            bool checkWaitState, ScopedAsyncDeviceOp asyncOp = {}) {
@@ -16079,6 +16169,20 @@ void VkDecoderGlobalState::on_vkFreeMemory(gfxstream::base::BumpPool* pool,
                                            VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
                                            VkDeviceMemory memory, const VkAllocationCallbacks*) {
     mImpl->on_vkFreeMemory(pool, apiCallHandle, Boxed<VkDevice>(device), memory, nullptr);
+}
+
+VkResult VkDecoderGlobalState::on_vkFlushMappedMemoryRanges(
+    gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+    uint32_t memoryRangeCount, const VkMappedMemoryRange* pMemoryRanges) {
+    return mImpl->on_vkFlushMappedMemoryRanges(pool, apiCallHandle, Boxed<VkDevice>(device),
+                                               memoryRangeCount, pMemoryRanges);
+}
+
+VkResult VkDecoderGlobalState::on_vkInvalidateMappedMemoryRanges(
+    gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+    uint32_t memoryRangeCount, const VkMappedMemoryRange* pMemoryRanges) {
+    return mImpl->on_vkInvalidateMappedMemoryRanges(pool, apiCallHandle, Boxed<VkDevice>(device),
+                                                    memoryRangeCount, pMemoryRanges);
 }
 
 VkResult VkDecoderGlobalState::on_vkMapMemory(gfxstream::base::BumpPool* pool,
