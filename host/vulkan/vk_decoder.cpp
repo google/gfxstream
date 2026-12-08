@@ -3977,11 +3977,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                       "VkDecoder vkGetEventStatus");
                 VkDevice device;
                 VkEvent event;
-                // Begin non wrapped dispatchable handle unboxing for device;
+                // Begin global wrapped dispatchable handle unboxing for device;
                 device = readStreamHandle<VkDevice>(readStreamPtrPtr);
-                auto unboxed_device = unbox_VkDevice(Boxed<VkDevice>(device));
                 auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
-                // End manual dispatchable handle unboxing for device;
                 event = unbox_VkEvent(
                     Boxed<VkEvent>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
                 if (m_logCalls) {
@@ -3990,7 +3988,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 VkResult vkGetEventStatus_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
-                    vkGetEventStatus_VkResult_return = vk->vkGetEventStatus(unboxed_device, event);
+                    vkGetEventStatus_VkResult_return =
+                        m_state->on_vkGetEventStatus(&m_pool, snapshotApiCallHandle, device, event);
                 }
                 if ((vkGetEventStatus_VkResult_return) == VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
@@ -13796,11 +13795,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 VkDevice device;
                 const VkSemaphoreWaitInfo* pWaitInfo;
                 uint64_t timeout;
-                // Begin non wrapped dispatchable handle unboxing for device;
+                // Begin global wrapped dispatchable handle unboxing for device;
                 device = readStreamHandle<VkDevice>(readStreamPtrPtr);
-                auto unboxed_device = unbox_VkDevice(Boxed<VkDevice>(device));
                 auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
-                // End manual dispatchable handle unboxing for device;
                 vkReadStream->alloc((void**)&pWaitInfo, sizeof(const VkSemaphoreWaitInfo));
                 reservedunmarshal_VkSemaphoreWaitInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                       (VkSemaphoreWaitInfo*)(pWaitInfo),
@@ -13815,8 +13812,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 VkResult vkWaitSemaphoresKHR_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
-                    vkWaitSemaphoresKHR_VkResult_return =
-                        vk->vkWaitSemaphoresKHR(unboxed_device, pWaitInfo, timeout);
+                    vkWaitSemaphoresKHR_VkResult_return = m_state->on_vkWaitSemaphoresKHR(
+                        &m_pool, snapshotApiCallHandle, device, pWaitInfo, timeout);
                 }
                 if ((vkWaitSemaphoresKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
@@ -13836,11 +13833,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                       "VkDecoder vkSignalSemaphoreKHR");
                 VkDevice device;
                 const VkSemaphoreSignalInfo* pSignalInfo;
-                // Begin non wrapped dispatchable handle unboxing for device;
+                // Begin global wrapped dispatchable handle unboxing for device;
                 device = readStreamHandle<VkDevice>(readStreamPtrPtr);
-                auto unboxed_device = unbox_VkDevice(Boxed<VkDevice>(device));
                 auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
-                // End manual dispatchable handle unboxing for device;
                 vkReadStream->alloc((void**)&pSignalInfo, sizeof(const VkSemaphoreSignalInfo));
                 reservedunmarshal_VkSemaphoreSignalInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                         (VkSemaphoreSignalInfo*)(pSignalInfo),
@@ -13851,8 +13846,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 VkResult vkSignalSemaphoreKHR_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
-                    vkSignalSemaphoreKHR_VkResult_return =
-                        vk->vkSignalSemaphoreKHR(unboxed_device, pSignalInfo);
+                    vkSignalSemaphoreKHR_VkResult_return = m_state->on_vkSignalSemaphoreKHR(
+                        &m_pool, snapshotApiCallHandle, device, pSignalInfo);
                 }
                 if ((vkSignalSemaphoreKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
