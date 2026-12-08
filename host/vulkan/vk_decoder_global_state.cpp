@@ -5739,12 +5739,18 @@ class VkDecoderGlobalState::Impl {
         std::vector<VkFence> externalFences;
 
         std::vector<DeviceOpWaitable> pendingUses;
+        ScopedAsyncDeviceOp asyncOp;
 
         {
             std::lock_guard<std::mutex> lock(mMutex);
-            if (auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
-                deviceInfo && isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
-                return VK_ERROR_DEVICE_LOST;
+            if (auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device)) {
+                if (isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                asyncOp = ScopedAsyncDeviceOp(deviceInfo->asyncWaitState);
+                if (asyncOp.isClosing()) {
+                    return VK_SUCCESS;
+                }
             }
 
             for (uint32_t i = 0; i < fenceCount; i++) {
@@ -5778,18 +5784,66 @@ class VkDecoderGlobalState::Impl {
 
         // Ensure that any host operations that reference this fence have completed
         // before resetting.
+        std::shared_ptr<const ProcessResources> processResources = getCurrentProcessResources();
+        uint32_t spinCount = 0;
         while (!pendingUses.empty()) {
+            if (asyncOp.isDeviceLost()) {
+                GFXSTREAM_WARNING(
+                    "on_vkResetFences: aborting wait for %zu pending fence uses on VkDevice:%p "
+                    "because device is lost.",
+                    pendingUses.size(), device);
+                return VK_ERROR_DEVICE_LOST;
+            }
+            if (asyncOp.isClosing()) {
+                GFXSTREAM_WARNING(
+                    "on_vkResetFences: aborting wait for %zu pending fence uses on VkDevice:%p "
+                    "because device is closing.",
+                    pendingUses.size(), device);
+                return VK_SUCCESS;
+            }
+            if (processResources && processResources->isGuestProcessDead()) {
+                GFXSTREAM_WARNING(
+                    "on_vkResetFences: aborting wait for %zu pending fence uses on VkDevice:%p "
+                    "because guest process is dead.",
+                    pendingUses.size(), device);
+                return VK_SUCCESS;
+            }
             {
                 std::lock_guard<std::mutex> lock(mMutex);
 
                 auto deviceInfoIt = mDeviceInfo.find(device);
                 if (deviceInfoIt == mDeviceInfo.end()) {
+                    if (asyncOp.isDeviceLost()) {
+                        GFXSTREAM_WARNING(
+                            "on_vkResetFences: aborting wait for %zu pending fence uses on "
+                            "VkDevice:%p because device is lost.",
+                            pendingUses.size(), device);
+                        return VK_ERROR_DEVICE_LOST;
+                    }
+                    if (asyncOp.isClosing()) {
+                        GFXSTREAM_WARNING(
+                            "on_vkResetFences: aborting wait for %zu pending fence uses on "
+                            "VkDevice:%p because device is closing.",
+                            pendingUses.size(), device);
+                        return VK_SUCCESS;
+                    }
                     GFXSTREAM_ERROR("Invalid VkDevice:%p!", device);
                     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
                 }
                 DeviceInfo& deviceInfo = deviceInfoIt->second;
-                if (isWaitStateDeviceLost(deviceInfo.asyncWaitState)) {
+                if (asyncOp.isDeviceLost() || isWaitStateDeviceLost(deviceInfo.asyncWaitState)) {
+                    GFXSTREAM_WARNING(
+                        "on_vkResetFences: aborting wait for %zu pending fence uses on "
+                        "VkDevice:%p because device is lost.",
+                        pendingUses.size(), device);
                     return VK_ERROR_DEVICE_LOST;
+                }
+                if (asyncOp.isClosing()) {
+                    GFXSTREAM_WARNING(
+                        "on_vkResetFences: aborting wait for %zu pending fence uses on "
+                        "VkDevice:%p because device is closing.",
+                        pendingUses.size(), device);
+                    return VK_SUCCESS;
                 }
 
                 if (!deviceInfo.deviceOpTracker) {
@@ -5807,7 +5861,24 @@ class VkDecoderGlobalState::Impl {
                                }),
                 pendingUses.end());
 
-            std::this_thread::yield();
+            if (!pendingUses.empty()) {
+                if (++spinCount > 100) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        }
+
+        if (asyncOp.isDeviceLost()) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (asyncOp.isClosing()) {
+            GFXSTREAM_WARNING(
+                "on_vkResetFences: skipping vkResetFences on VkDevice:%p because device is "
+                "closing.",
+                device);
+            return VK_SUCCESS;
         }
 
         if (!cleanedFences.empty()) {
@@ -5832,9 +5903,20 @@ class VkDecoderGlobalState::Impl {
         std::lock_guard<std::mutex> lock(mMutex);
 
         auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
-        if (!deviceInfo) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        if (isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
+        if (!deviceInfo) {
+            if (asyncOp.isDeviceLost()) {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            if (asyncOp.isClosing()) {
+                return VK_SUCCESS;
+            }
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        if (asyncOp.isDeviceLost() || isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
             return VK_ERROR_DEVICE_LOST;
+        }
+        if (asyncOp.isClosing()) {
+            return VK_SUCCESS;
         }
         for (auto fence : externalFences) {
             auto fenceInfoIt = mFenceInfo.find(fence);

@@ -2406,6 +2406,284 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
 }
 
 TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
+       ResetFencesAbortsPendingWaitWhenGuestProcessDies) {
+    createInstanceAndDevice();
+    ASSERT_NE(VK_NULL_HANDLE, mBoxedQueue);
+
+    std::shared_ptr<ProcessResources> processResources = ProcessResources::create();
+    ASSERT_NE(nullptr, processResources);
+    mThreadInfo->m_processResources = processResources;
+
+    VkFence boxedFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              createDeviceLostTestFence(mState, &mPool, mBoxedDevice, /*exportSyncFd=*/false,
+                                        /*signaled=*/false, &boxedFence));
+    const VkFence fence = unbox_VkFence(Boxed<VkFence>(boxedFence));
+
+    VulkanDispatch* vk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(nullptr, vk);
+    const VulkanDispatch realVk = *vk;
+    static std::atomic<int> sResetFenceCalls{0};
+    sResetFenceCalls.store(0);
+    vk->vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+        return VK_SUCCESS;
+    };
+    vk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_NOT_READY; };
+    vk->vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult {
+        sResetFenceCalls.fetch_add(1);
+        return VK_SUCCESS;
+    };
+
+    // Submit with `fence` so fenceInfo.latestUse stays pending indefinitely (VK_NOT_READY).
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, fence));
+
+    const auto start = std::chrono::steady_clock::now();
+    std::thread killer([processResources]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        processResources->setGuestProcessDead(true);
+    });
+    const VkResult res =
+        mState->on_vkResetFences(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 1, &fence);
+    killer.join();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_EQ(VK_SUCCESS, res);
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
+    // Must not call driver vkResetFences while the host op referencing the fence is still pending.
+    EXPECT_EQ(0, sResetFenceCalls.load());
+
+    *vk = realVk;
+}
+
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, ResetFencesAbortsWhenDeviceCloses) {
+    createInstanceAndDevice();
+    ASSERT_NE(VK_NULL_HANDLE, mBoxedQueue);
+
+    VkFence boxedFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              createDeviceLostTestFence(mState, &mPool, mBoxedDevice, /*exportSyncFd=*/false,
+                                        /*signaled=*/false, &boxedFence));
+    const VkFence fence = unbox_VkFence(Boxed<VkFence>(boxedFence));
+
+    VulkanDispatch* vk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(nullptr, vk);
+    static std::atomic<int> sResetFenceCalls{0};
+    static std::atomic<int> sGetFenceStatusCalls{0};
+    static std::atomic<bool> sAllowDestroy{false};
+    sResetFenceCalls.store(0);
+    sGetFenceStatusCalls.store(0);
+    sAllowDestroy.store(false);
+    vk->vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+        return VK_SUCCESS;
+    };
+    vk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult {
+        if (sGetFenceStatusCalls.fetch_add(1) >= 2) {
+            sAllowDestroy.store(true, std::memory_order_release);
+        }
+        return VK_NOT_READY;
+    };
+    vk->vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult {
+        sResetFenceCalls.fetch_add(1);
+        return VK_SUCCESS;
+    };
+    vk->vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_SUCCESS; };
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, fence));
+
+    VkDevice deviceToDestroy = mBoxedDevice;
+    std::thread destroyer([this, deviceToDestroy]() {
+        while (!sAllowDestroy.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        gfxstream::base::BumpPool destroyPool;
+        mState->on_vkDestroyDevice(&destroyPool, kInvalidSnapshotApiCallHandle, deviceToDestroy,
+                                   nullptr);
+    });
+    const VkResult res =
+        mState->on_vkResetFences(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 1, &fence);
+    destroyer.join();
+    mBoxedDevice = VK_NULL_HANDLE;
+
+    EXPECT_EQ(VK_SUCCESS, res);
+    EXPECT_EQ(0, sResetFenceCalls.load());
+}
+
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
+       ResetFencesAsyncDoesNotAbortWhenGuestProcessDies) {
+    createInstanceAndDevice();
+    ASSERT_NE(VK_NULL_HANDLE, mBoxedQueue);
+
+    std::shared_ptr<ProcessResources> processResources = ProcessResources::create();
+    ASSERT_NE(nullptr, processResources);
+    mThreadInfo->m_processResources = processResources;
+
+    VkFence boxedFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              createDeviceLostTestFence(mState, &mPool, mBoxedDevice, /*exportSyncFd=*/false,
+                                        /*signaled=*/false, &boxedFence));
+    const VkFence fence = unbox_VkFence(Boxed<VkFence>(boxedFence));
+
+    VulkanDispatch* vk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(nullptr, vk);
+    const VulkanDispatch realVk = *vk;
+    static std::atomic<int> sResetFenceCalls{0};
+    sResetFenceCalls.store(0);
+    vk->vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+        return VK_SUCCESS;
+    };
+    vk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_NOT_READY; };
+    vk->vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult {
+        sResetFenceCalls.fetch_add(1);
+        return VK_SUCCESS;
+    };
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, fence));
+
+    const auto start = std::chrono::steady_clock::now();
+    std::thread killer([processResources]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        processResources->setGuestProcessDead(true);
+    });
+    // Must return cleanly without invoking on_DeviceLost() / SIGABRT.
+    mState->on_vkResetFencesAsyncGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 1,
+                                        &fence);
+    killer.join();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
+    EXPECT_EQ(0, sResetFenceCalls.load());
+    EXPECT_EQ(VK_NOT_READY, mState->on_vkGetFenceStatus(&mPool, kInvalidSnapshotApiCallHandle,
+                                                        mBoxedDevice, fence));
+
+    *vk = realVk;
+}
+
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, ResetFencesAsyncDoesNotAbortWhenDeviceCloses) {
+    createInstanceAndDevice();
+    ASSERT_NE(VK_NULL_HANDLE, mBoxedQueue);
+
+    VkFence boxedFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              createDeviceLostTestFence(mState, &mPool, mBoxedDevice, /*exportSyncFd=*/false,
+                                        /*signaled=*/false, &boxedFence));
+    const VkFence fence = unbox_VkFence(Boxed<VkFence>(boxedFence));
+
+    VulkanDispatch* vk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(nullptr, vk);
+    static std::atomic<int> sResetFenceCalls{0};
+    static std::atomic<int> sGetFenceStatusCalls{0};
+    static std::atomic<bool> sAllowDestroy{false};
+    sResetFenceCalls.store(0);
+    sGetFenceStatusCalls.store(0);
+    sAllowDestroy.store(false);
+    vk->vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+        return VK_SUCCESS;
+    };
+    vk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult {
+        if (sGetFenceStatusCalls.fetch_add(1) >= 2) {
+            sAllowDestroy.store(true, std::memory_order_release);
+        }
+        return VK_NOT_READY;
+    };
+    vk->vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult {
+        sResetFenceCalls.fetch_add(1);
+        return VK_SUCCESS;
+    };
+    vk->vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_SUCCESS; };
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, fence));
+
+    VkDevice deviceToDestroy = mBoxedDevice;
+    std::thread destroyer([this, deviceToDestroy]() {
+        while (!sAllowDestroy.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        gfxstream::base::BumpPool destroyPool;
+        mState->on_vkDestroyDevice(&destroyPool, kInvalidSnapshotApiCallHandle, deviceToDestroy,
+                                   nullptr);
+    });
+    // Must return cleanly without invoking on_DeviceLost() / SIGABRT.
+    mState->on_vkResetFencesAsyncGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 1,
+                                        &fence);
+    destroyer.join();
+    mBoxedDevice = VK_NULL_HANDLE;
+
+    EXPECT_EQ(0, sResetFenceCalls.load());
+}
+
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
+       ResetFencesAbortsWithDeviceLostWhenDeviceIsLost) {
+    createInstanceAndDevice();
+    ASSERT_NE(VK_NULL_HANDLE, mBoxedQueue);
+
+    VkFence boxedFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              createDeviceLostTestFence(mState, &mPool, mBoxedDevice, /*exportSyncFd=*/false,
+                                        /*signaled=*/false, &boxedFence));
+    const VkFence fence = unbox_VkFence(Boxed<VkFence>(boxedFence));
+
+    VkFence boxedLostTriggerFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              createDeviceLostTestFence(mState, &mPool, mBoxedDevice, /*exportSyncFd=*/false,
+                                        /*signaled=*/false, &boxedLostTriggerFence));
+    const VkFence lostTriggerFence = unbox_VkFence(Boxed<VkFence>(boxedLostTriggerFence));
+
+    VulkanDispatch* vk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(nullptr, vk);
+    const VulkanDispatch realVk = *vk;
+    static std::atomic<int> sResetFenceCalls{0};
+    static std::atomic<int> sGetFenceStatusCalls{0};
+    static std::atomic<bool> sAllowDeviceLost{false};
+    static VkFence sLostTriggerFence = VK_NULL_HANDLE;
+    sResetFenceCalls.store(0);
+    sGetFenceStatusCalls.store(0);
+    sAllowDeviceLost.store(false);
+    sLostTriggerFence = lostTriggerFence;
+    vk->vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+        return VK_SUCCESS;
+    };
+    vk->vkGetFenceStatus = [](VkDevice, VkFence f) -> VkResult {
+        if (f == sLostTriggerFence) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (sGetFenceStatusCalls.fetch_add(1) >= 2) {
+            sAllowDeviceLost.store(true, std::memory_order_release);
+        }
+        return VK_NOT_READY;
+    };
+    vk->vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult {
+        sResetFenceCalls.fetch_add(1);
+        return VK_SUCCESS;
+    };
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue, 0, nullptr, fence));
+
+    VkDevice deviceHandle = mBoxedDevice;
+    std::thread markLostThread([this, deviceHandle, lostTriggerFence]() {
+        while (!sAllowDeviceLost.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        gfxstream::base::BumpPool lostPool;
+        EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+                  mState->on_vkGetFenceStatus(&lostPool, kInvalidSnapshotApiCallHandle,
+                                              deviceHandle, lostTriggerFence));
+    });
+    const VkResult res =
+        mState->on_vkResetFences(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 1, &fence);
+    markLostThread.join();
+
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST, res);
+    EXPECT_EQ(0, sResetFenceCalls.load());
+
+    *vk = realVk;
+}
+
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
        WaitForSyncFdFenceDeviceLostDoesNotPoisonRecycledVkDeviceHandle) {
     // A driver handle can be given to a new device as soon as vkDestroyDevice() has returned.
     // waitForSyncFdFence() marks the device of its fence lost when the driver says so, and has
