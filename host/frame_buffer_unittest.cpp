@@ -18,8 +18,10 @@
 #include "frame_buffer.h"
 
 #include <memory>
+#include <mutex>
 #include <thread>
 
+#include "gfxstream/common/logging.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
 #include "gfxstream/files/PathUtils.h"
 #include "gfxstream/host/address_space_graphics.h"
@@ -36,9 +38,12 @@
 #include "gfxstream/host/testing/SampleApplication.h"
 #include "gfxstream/host/testing/ShaderUtils.h"
 #include "gfxstream/host/window_operations.h"
+#include "gfxstream/strings.h"
 #include "gfxstream/system/System.h"
 #include "gfxstream/host/address_space_graphics.h"
 #include "gfxstream/host/graphics_driver_lock.h"
+#include "common/gl_dispatch.h"
+#include "common/gles_context.h"
 #include "common/gles_pointer.h"
 #include "host/gl/gles2_dec/gles2_opcodes.h"
 #undef OP_last
@@ -169,6 +174,256 @@ class FrameBufferTest : public ::testing::Test {
 
 // Tests that framebuffer initialization and finalization works.
 TEST_F(FrameBufferTest, FrameBufferBasic) {
+}
+
+// Reproduces the spurious "TextureDraw::TextureDraw: GL error=0x500" error logged during
+// EmulationGl initialization on ANGLE-on-Lavapipe when GL_NUM_DEVICE_UUIDS_EXT is queried without
+// checking the host driver's GL_EXT_memory_object / GL_EXT_semaphore extensions or clearing
+// glGetError() (b/593774949).
+TEST(FrameBufferInitTest, NoTextureDrawGlError) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment());
+    if (!gfxstream::testing::IsGraphicsTestEnvironmentProvidingGlesDriver()) {
+        GTEST_SKIP() << "Requires a GLES driver.";
+    }
+
+    ASSERT_NE(nullptr, LazyLoadedEGLDispatch::get());
+    ASSERT_NE(nullptr, LazyLoadedGLESv2Dispatch::get());
+
+    std::mutex logMu;
+    std::vector<std::string> errorLogs;
+    struct ScopedLogCallbackReset {
+        ~ScopedLogCallbackReset() {
+            gfxstream::host::SetGfxstreamLogCallback(
+                [](gfxstream::host::LogLevel level, const char* file, int line,
+                   const char* function, const char* message) {
+                    FILE* f = (level <= gfxstream::host::LogLevel::kWarning) ? stderr : stdout;
+                    fprintf(f, "%s\n",
+                            gfxstream::host::GetDefaultFormattedLog(level, file, line, function,
+                                                                    message)
+                                .c_str());
+                });
+        }
+    } logCallbackGuard;
+
+    gfxstream::host::SetGfxstreamLogCallback(
+        [&](gfxstream::host::LogLevel level, const char* file, int line, const char* function,
+            const char* message) {
+            const std::string formatted =
+                gfxstream::host::GetDefaultFormattedLog(level, file, line, function, message);
+            if (level <= gfxstream::host::LogLevel::kError) {
+                std::lock_guard<std::mutex> lock(logMu);
+                errorLogs.push_back(formatted);
+            }
+            FILE* f = (level <= gfxstream::host::LogLevel::kWarning) ? stderr : stdout;
+            fprintf(f, "%s\n", formatted.c_str());
+        });
+
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_HEADLESS", "1");
+    gfxstream::host::FeatureSet features = {};
+    features.EglOnEgl.setEnabled(!shouldUseHostGpu());
+
+    const bool initialized = FrameBuffer::initialize(256, 256, features, /*useSubWindow=*/false);
+    struct ScopedFrameBufferFinalize {
+        bool active = false;
+        ~ScopedFrameBufferFinalize() {
+            if (active) {
+                FrameBuffer::finalize();
+            }
+        }
+    } fbGuard{initialized};
+    ASSERT_TRUE(initialized);
+
+    FrameBuffer* fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    ASSERT_NE(nullptr, fb->getEmulationGl());
+    {
+        auto rti = std::make_unique<RenderThreadInfo>();
+        rti->initGl(fb->getEmulationGl());
+        const HandleType ctx = fb->createEmulatedEglContext(0, 0, GLESApi_3_0);
+        const HandleType surf = fb->createEmulatedEglWindowSurface(0, 16, 16);
+        struct ScopedContextCleanup {
+            FrameBuffer* fb = nullptr;
+            HandleType ctx = 0;
+            HandleType surf = 0;
+            bool bound = false;
+            ~ScopedContextCleanup() {
+                if (bound) {
+                    EXPECT_TRUE(fb->bindContext(0, 0, 0));
+                }
+                if (ctx != 0) {
+                    fb->destroyEmulatedEglContext(ctx);
+                }
+                if (surf != 0) {
+                    fb->destroyEmulatedEglWindowSurface(surf);
+                }
+            }
+        } ctxGuard{fb, ctx, surf, false};
+        ASSERT_NE(0u, ctx);
+        ASSERT_NE(0u, surf);
+        ASSERT_TRUE(fb->bindContext(ctx, surf, surf));
+        ctxGuard.bound = true;
+
+        GLDispatch& hostDispatch = GLEScontext::dispatcher();
+        hostDispatch.glGetError();
+        const std::string hostExts = getHostExtensionsString(&hostDispatch);
+        hostDispatch.glGetError();
+        if ((gfxstream::HasExtension(hostExts, "GL_EXT_memory_object") ||
+             gfxstream::HasExtension(hostExts, "GL_EXT_semaphore")) &&
+            hostDispatch.glGetUnsignedBytei_vEXT != nullptr) {
+            GLint numDeviceUuids = 0;
+            hostDispatch.glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &numDeviceUuids);
+            if (hostDispatch.glGetError() == GL_NO_ERROR && numDeviceUuids == 1) {
+                gl::EmulationGl::GlesUuid expectedUuid{};
+                hostDispatch.glGetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, expectedUuid.data());
+                if (hostDispatch.glGetError() == GL_NO_ERROR) {
+                    EXPECT_EQ(fb->getEmulationGl()->getGlesDeviceUuid(), expectedUuid);
+                }
+            }
+        } else {
+            EXPECT_FALSE(fb->getEmulationGl()->getGlesDeviceUuid().has_value());
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(logMu);
+        for (const auto& err : errorLogs) {
+            EXPECT_EQ(err.find("TextureDraw::TextureDraw: GL error="), std::string::npos)
+                << "Unexpected GL error leaked into TextureDraw initialization: " << err;
+        }
+    }
+}
+
+TEST(EmulationGlDeviceUuidTest, QueryGlesDeviceUuidRespectsHostExtensionsAndDispatch) {
+    struct FakeHostGlState {
+        std::string extensionsString;
+        std::vector<std::string> indexedExtensions;
+        std::vector<GLenum> queuedErrors;
+        size_t nextErrorIndex = 0;
+        GLint numDeviceUuids = 1;
+        int numDeviceUuidsQueries = 0;
+        GLenum errorOnNumUuids = GL_NO_ERROR;
+        GLenum errorOnGetUuid = GL_NO_ERROR;
+        gl::EmulationGl::GlesUuid uuid = {0, 1, 2,  3,  4,  5,  6,  7,
+                                          8, 9, 10, 11, 12, 13, 14, 15};
+
+        void reset() { *this = FakeHostGlState{}; }
+        bool hasPendingErrors() const { return nextErrorIndex < queuedErrors.size(); }
+    };
+
+    static FakeHostGlState* sState = nullptr;
+    FakeHostGlState state;
+    sState = &state;
+
+    GLDispatch& dispatch = GLEScontext::dispatcher();
+    struct ScopedHostDispatchOverride {
+        decltype(GLDispatch::glGetError) origGetError = GLDispatch::glGetError;
+        decltype(GLDispatch::glGetIntegerv) origGetIntegerv = GLDispatch::glGetIntegerv;
+        decltype(GLDispatch::glGetString) origGetString = GLDispatch::glGetString;
+        decltype(GLDispatch::glGetStringi) origGetStringi = GLDispatch::glGetStringi;
+        decltype(GLDispatch::glGetUnsignedBytei_vEXT) origGetUnsignedBytei =
+            GLDispatch::glGetUnsignedBytei_vEXT;
+
+        ~ScopedHostDispatchOverride() {
+            GLDispatch::glGetError = origGetError;
+            GLDispatch::glGetIntegerv = origGetIntegerv;
+            GLDispatch::glGetString = origGetString;
+            GLDispatch::glGetStringi = origGetStringi;
+            GLDispatch::glGetUnsignedBytei_vEXT = origGetUnsignedBytei;
+            sState = nullptr;
+        }
+    } dispatchGuard;
+
+    auto fakeGetError = []() -> GLenum {
+        if (sState->nextErrorIndex < sState->queuedErrors.size()) {
+            return sState->queuedErrors[sState->nextErrorIndex++];
+        }
+        return GL_NO_ERROR;
+    };
+    auto fakeGetIntegerv = [](GLenum pname, GLint* data) {
+        if (pname == GL_NUM_EXTENSIONS) {
+            *data = static_cast<GLint>(sState->indexedExtensions.size());
+        } else if (pname == GL_NUM_DEVICE_UUIDS_EXT) {
+            ++sState->numDeviceUuidsQueries;
+            *data = sState->numDeviceUuids;
+            if (sState->errorOnNumUuids != GL_NO_ERROR) {
+                sState->queuedErrors.push_back(sState->errorOnNumUuids);
+            }
+        }
+    };
+    auto fakeGetString = [](GLenum name) -> const GLubyte* {
+        if (name == GL_EXTENSIONS) {
+            return reinterpret_cast<const GLubyte*>(sState->extensionsString.c_str());
+        }
+        return nullptr;
+    };
+    auto fakeGetStringi = [](GLenum name, GLint index) -> const GLubyte* {
+        if (name == GL_EXTENSIONS && index >= 0 &&
+            static_cast<size_t>(index) < sState->indexedExtensions.size()) {
+            return reinterpret_cast<const GLubyte*>(sState->indexedExtensions[index].c_str());
+        }
+        return nullptr;
+    };
+    auto fakeGetUnsignedBytei = [](GLenum target, GLuint index, GLubyte* data) {
+        if (target == GL_DEVICE_UUID_EXT && index == 0) {
+            memcpy(data, sState->uuid.data(), sState->uuid.size());
+            if (sState->errorOnGetUuid != GL_NO_ERROR) {
+                sState->queuedErrors.push_back(sState->errorOnGetUuid);
+            }
+        }
+    };
+
+    GLDispatch::glGetError = fakeGetError;
+    GLDispatch::glGetIntegerv = fakeGetIntegerv;
+    GLDispatch::glGetString = fakeGetString;
+    GLDispatch::glGetStringi = fakeGetStringi;
+    GLDispatch::glGetUnsignedBytei_vEXT = fakeGetUnsignedBytei;
+
+    // Positive path: GL_EXT_memory_object advertised via glGetString.
+    state.extensionsString = "GL_OES_EGL_image GL_EXT_memory_object";
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), state.uuid);
+    EXPECT_EQ(1, state.numDeviceUuidsQueries);
+    EXPECT_FALSE(state.hasPendingErrors());
+
+    // Positive path: GL_EXT_semaphore advertised via glGetStringi with a stale prior error.
+    state.reset();
+    state.indexedExtensions = {"GL_OES_EGL_image", "GL_EXT_semaphore"};
+    state.queuedErrors = {GL_INVALID_OPERATION};
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), state.uuid);
+    EXPECT_EQ(1, state.numDeviceUuidsQueries);
+    EXPECT_FALSE(state.hasPendingErrors());
+
+    // Negative path: prefix-only extensions must not match or query GL_NUM_DEVICE_UUIDS_EXT.
+    state.reset();
+    state.extensionsString = "GL_EXT_memory_object_fd GL_EXT_semaphore_fd";
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), std::nullopt);
+    EXPECT_EQ(0, state.numDeviceUuidsQueries);
+
+    // Negative path: missing host glGetUnsignedBytei_vEXT pointer must not yield a zeroed UUID.
+    state.reset();
+    state.extensionsString = "GL_EXT_memory_object";
+    GLDispatch::glGetUnsignedBytei_vEXT = nullptr;
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), std::nullopt);
+    EXPECT_EQ(0, state.numDeviceUuidsQueries);
+    GLDispatch::glGetUnsignedBytei_vEXT = fakeGetUnsignedBytei;
+
+    // Negative path: multiple reported UUIDs are ignored.
+    state.reset();
+    state.extensionsString = "GL_EXT_memory_object";
+    state.numDeviceUuids = 2;
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), std::nullopt);
+
+    // Negative path: GL errors from either query suppress the UUID and are cleared.
+    state.reset();
+    state.extensionsString = "GL_EXT_memory_object";
+    state.errorOnNumUuids = GL_INVALID_ENUM;
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), std::nullopt);
+    EXPECT_FALSE(state.hasPendingErrors());
+
+    state.reset();
+    state.extensionsString = "GL_EXT_memory_object";
+    state.errorOnGetUuid = GL_INVALID_VALUE;
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), std::nullopt);
+    EXPECT_FALSE(state.hasPendingErrors());
 }
 
 // Tests the creation of a single color buffer for the framebuffer.

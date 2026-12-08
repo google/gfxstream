@@ -75,6 +75,7 @@ cc_library(
         "//host/gl/OpenGLESDispatch:gfxstream_host_openglesdispatch_headers",
         "//host/gl/gles1_dec:gfxstream_gles1_dec",
         "//host/gl/gles2_dec:gfxstream_gles2_dec",
+        "//host/gl/glestranslator/common:gfxstream_glestranslator_common",
         "//host/gl/glestranslator/common:gfxstream_glestranslator_common_headers",
         "//host/gl/glestranslator/egl:gfxstream_glestranslator_egl_translator",
         "//host/gl/glestranslator/egl:gfxstream_glestranslator_egl_translator_headers",
