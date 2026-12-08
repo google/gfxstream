@@ -58,6 +58,10 @@ namespace host {
 //   thread, which may in turn be blocked on something else.
 static const bool kUseSubwindowThread = false;
 static constexpr auto kCleanupTimeout = std::chrono::milliseconds(15000);
+// Graceful drain window for a closing ASG RenderThread before forcing its
+// decoders to stop. Must stay well below kCleanupTimeout so a wedged guest
+// stream cannot block snapshot pre-save cleanup waits.
+static constexpr auto kAsgGracefulFinishTimeout = std::chrono::milliseconds(5000);
 
 RendererImpl::RendererImpl() = default;
 
@@ -244,7 +248,13 @@ void RendererImpl::addressSpaceGraphicsConsumerDestroy(void* consumer) {
     }
 
     thread->cancelPausePreSnapshot();
-    thread->waitForFinished();
+    if (!thread->waitForFinishedGracefully(kAsgGracefulFinishTimeout)) {
+        GFXSTREAM_WARNING("Timed out after %" PRId64
+                          " ms waiting for ASG RenderThread @%p to drain pending commands; "
+                          "forcing decoders to stop.",
+                          static_cast<int64_t>(kAsgGracefulFinishTimeout.count()), thread);
+        thread->waitForFinished();
+    }
     {
         gfxstream::base::AutoLock driverLock(*graphicsDriverLock());
         thread->sendExitSignal();
