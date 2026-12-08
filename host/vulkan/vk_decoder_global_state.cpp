@@ -10720,7 +10720,17 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
-        syncEmulatedCoherentMemory(device, vk, CoherentEmulationSyncDirection::kFlushToDevice);
+        bool needsCoherentFlush = false;
+        for (uint32_t i = 0; i < submitCount; ++i) {
+            if (getCommandBufferCount(pSubmits[i]) > 0 ||
+                getSignalSemaphoreCount(pSubmits[i]) > 0) {
+                needsCoherentFlush = true;
+                break;
+            }
+        }
+        if (needsCoherentFlush) {
+            syncEmulatedCoherentMemory(device, vk, CoherentEmulationSyncDirection::kFlushToDevice);
+        }
 
         VkFence usedFence = fence;
         DeviceOpBuilder builder(*deviceOpTracker);

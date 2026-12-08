@@ -7902,8 +7902,36 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
                                                      boxedDevice, &cbAllocCi, nullptr,
                                                      &boxedCbMem));
 
+    // Empty fence-only submit has no GPU work or signal semaphores and skips flushing.
     ASSERT_EQ(VK_SUCCESS, state->on_vkQueueSubmit(&pool, kInvalidSnapshotApiCallHandle, boxedQueue,
                                                   0, nullptr, unboxedFence));
+    EXPECT_TRUE(sFlushedMemories.empty());
+    EXPECT_TRUE(sInvalidatedMemories.empty());
+
+    // Empty submit with a signal semaphore still flushes for cross-queue host->device ordering.
+    VkSemaphore dummySignalSem = reinterpret_cast<VkSemaphore>(0xf010'9003ULL);
+    VkSubmitInfo signalOnlySubmit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &dummySignalSem,
+    };
+    ASSERT_EQ(VK_SUCCESS, state->on_vkQueueSubmit(&pool, kInvalidSnapshotApiCallHandle, boxedQueue,
+                                                  1, &signalOnlySubmit, VK_NULL_HANDLE));
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sFlushedMemories);
+    EXPECT_TRUE(sInvalidatedMemories.empty());
+    EXPECT_EQ((std::vector<std::string>{"flush"}), sSyncOrder);
+
+    sFlushedMemories.clear();
+    sInvalidatedMemories.clear();
+    sSyncOrder.clear();
+    VkCommandBuffer dummyCmdBuf = reinterpret_cast<VkCommandBuffer>(0xf010'9004ULL);
+    VkSubmitInfo cmdSubmit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &dummyCmdBuf,
+    };
+    ASSERT_EQ(VK_SUCCESS, state->on_vkQueueSubmit(&pool, kInvalidSnapshotApiCallHandle, boxedQueue,
+                                                  1, &cmdSubmit, unboxedFence));
     EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sFlushedMemories);
     EXPECT_TRUE(sInvalidatedMemories.empty());
     EXPECT_EQ((std::vector<std::string>{"flush"}), sSyncOrder);
@@ -8350,8 +8378,14 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
     EXPECT_EQ((std::vector<VkDeviceMemory>{blobMem}), sMappedMemories);
 
     sFlushedMemories.clear();
+    VkCommandBuffer dummyCmdBuf = reinterpret_cast<VkCommandBuffer>(0xf010'9005ULL);
+    VkSubmitInfo cmdSubmit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &dummyCmdBuf,
+    };
     ASSERT_EQ(VK_SUCCESS, state->on_vkQueueSubmit(&pool, kInvalidSnapshotApiCallHandle, boxedQueue,
-                                                  0, nullptr, VK_NULL_HANDLE));
+                                                  1, &cmdSubmit, VK_NULL_HANDLE));
     EXPECT_EQ((std::vector<VkDeviceMemory>{blobMem}), sFlushedMemories);
 
     // Bound ColorBuffer scanout allocation is not host-mapped or tracked for coherent sync.
@@ -8364,7 +8398,7 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
 
     sFlushedMemories.clear();
     ASSERT_EQ(VK_SUCCESS, state->on_vkQueueSubmit(&pool, kInvalidSnapshotApiCallHandle, boxedQueue,
-                                                  0, nullptr, VK_NULL_HANDLE));
+                                                  1, &cmdSubmit, VK_NULL_HANDLE));
     EXPECT_EQ((std::vector<VkDeviceMemory>{blobMem}), sFlushedMemories);
 
     state->on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
