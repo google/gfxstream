@@ -728,6 +728,13 @@ EglOsEglDisplay::createContext(EGLint profileMask,
         attributes.push_back(EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT);
         attributes.push_back(EGL_LOSE_CONTEXT_ON_RESET_EXT);
     }
+
+#ifdef EGL_ANGLE_robust_resource_initialization
+    if (exts != nullptr && HasExtension(exts, "EGL_ANGLE_robust_resource_initialization")) {
+        attributes.push_back(EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE);
+        attributes.push_back(EGL_TRUE);
+    }
+#endif
     attributes.push_back(EGL_NONE);
 
     // TODO: support GLES3.1
@@ -785,6 +792,12 @@ Surface* EglOsEglDisplay::createWindowSurface(PixelFormat* pf,
         surface_attribs.push_back(EGL_TRUE);
 #endif
     }
+#ifdef EGL_ANGLE_robust_resource_initialization
+    if (exts != nullptr && HasExtension(exts, "EGL_ANGLE_robust_resource_initialization")) {
+        surface_attribs.push_back(EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE);
+        surface_attribs.push_back(EGL_TRUE);
+    }
+#endif
     surface_attribs.push_back(EGL_NONE);
 #ifdef __APPLE__
     win = nsGetLayer(win);
