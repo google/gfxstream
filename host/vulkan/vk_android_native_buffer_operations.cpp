@@ -14,6 +14,7 @@
 
 #include <string.h>
 
+#include <chrono>
 #include <future>
 
 #include "cereal/common/goldfish_vk_deepcopy.h"
@@ -476,7 +477,9 @@ AndroidNativeBufferInfo::~AndroidNativeBufferInfo() {
     }
 
     for (auto& queueState : mQueueStates) {
-        queueState.teardown(mDeviceDispatch, mDevice);
+        if (queueState) {
+            queueState->teardown(mDeviceDispatch, mDevice);
+        }
     }
     mQueueStates.clear();
 
@@ -571,9 +574,18 @@ void AndroidNativeBufferInfo::QueueState::setup(VulkanDispatch* vk, VkDevice dev
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 0, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1,
     };
 
-    vk->vkAllocateCommandBuffers(device, &cbAllocInfo, &cb);
+    VkCommandBuffer initialQsriCb = VK_NULL_HANDLE;
+    if (vk->vkAllocateCommandBuffers(device, &cbAllocInfo, &initialQsriCb) == VK_SUCCESS &&
+        initialQsriCb != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lock(qsriCbMutex);
+        availableQsriCbs.push_back(initialQsriCb);
+    }
 
-    vk->vkAllocateCommandBuffers(device, &cbAllocInfo, &cb2);
+    VkCommandBuffer initialAcquireCb = VK_NULL_HANDLE;
+    if (vk->vkAllocateCommandBuffers(device, &cbAllocInfo, &initialAcquireCb) == VK_SUCCESS &&
+        initialAcquireCb != VK_NULL_HANDLE) {
+        availableAcquireCbs.push_back(initialAcquireCb);
+    }
 
     VkFenceCreateInfo fenceCreateInfo = {
         VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
@@ -585,31 +597,130 @@ void AndroidNativeBufferInfo::QueueState::setup(VulkanDispatch* vk, VkDevice dev
 }
 
 void AndroidNativeBufferInfo::QueueState::teardown(VulkanDispatch* vk, VkDevice device) {
-    if (latestUse) {
-        latestUse->wait();
+    for (auto& pendingUse : pendingUses) {
+        if (pendingUse.valid()) {
+            pendingUse.wait();
+        }
+    }
+    pendingUses.clear();
+    inFlightAcquireCbs.clear();
+    availableAcquireCbs.clear();
+    {
+        std::lock_guard<std::mutex> lock(qsriCbMutex);
+        availableQsriCbs.clear();
     }
 
     if (queue) {
         std::lock_guard<std::mutex> lock(*queueMutex);
         vk->vkQueueWaitIdle(queue);
     }
-    if (cb) vk->vkFreeCommandBuffers(device, pool, 1, &cb);
     if (pool) vk->vkDestroyCommandPool(device, pool, nullptr);
     if (fence) vk->vkDestroyFence(device, fence, nullptr);
 
     queueMutex = nullptr;
     queue = VK_NULL_HANDLE;
     pool = VK_NULL_HANDLE;
-    cb = VK_NULL_HANDLE;
     fence = VK_NULL_HANDLE;
     queueFamilyIndex = 0;
 }
 
-VkResult AndroidNativeBufferInfo::on_vkAcquireImageANDROID(VkEmulation* emu, VulkanDispatch* vk,
-                                                           VkDevice device, VkQueue defaultQueue,
-                                                           uint32_t defaultQueueFamilyIndex,
-                                                           std::mutex* defaultQueueMutex,
-                                                           VkSemaphore semaphore, VkFence fence) {
+VkResult AndroidNativeBufferInfo::QueueState::acquireQsriCommandBuffer(VulkanDispatch* vk,
+                                                                       VkDevice device,
+                                                                       VkCommandBuffer* outCb) {
+    *outCb = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(qsriCbMutex);
+        if (!availableQsriCbs.empty()) {
+            *outCb = availableQsriCbs.back();
+            availableQsriCbs.pop_back();
+            return VK_SUCCESS;
+        }
+    }
+    VkCommandBufferAllocateInfo cbAllocInfo = {
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        nullptr,
+        pool,
+        VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        1,
+    };
+    return vk->vkAllocateCommandBuffers(device, &cbAllocInfo, outCb);
+}
+
+void AndroidNativeBufferInfo::QueueState::returnQsriCommandBuffer(VkCommandBuffer cmdBuf) {
+    if (cmdBuf == VK_NULL_HANDLE) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(qsriCbMutex);
+    availableQsriCbs.push_back(cmdBuf);
+}
+
+VkResult AndroidNativeBufferInfo::QueueState::acquireAcquireCommandBuffer(VulkanDispatch* vk,
+                                                                          VkDevice device,
+                                                                          VkCommandBuffer* outCb) {
+    *outCb = VK_NULL_HANDLE;
+    auto it = inFlightAcquireCbs.begin();
+    while (it != inFlightAcquireCbs.end()) {
+        if (it->completion.valid() && IsDone(it->completion)) {
+            availableAcquireCbs.push_back(it->cb);
+            it = inFlightAcquireCbs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!availableAcquireCbs.empty()) {
+        *outCb = availableAcquireCbs.back();
+        availableAcquireCbs.pop_back();
+        return VK_SUCCESS;
+    }
+    VkCommandBufferAllocateInfo cbAllocInfo = {
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        nullptr,
+        pool,
+        VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        1,
+    };
+    return vk->vkAllocateCommandBuffers(device, &cbAllocInfo, outCb);
+}
+
+void AndroidNativeBufferInfo::QueueState::returnAcquireCommandBuffer(VkCommandBuffer cmdBuf) {
+    if (cmdBuf == VK_NULL_HANDLE) {
+        return;
+    }
+    availableAcquireCbs.push_back(cmdBuf);
+}
+
+void AndroidNativeBufferInfo::QueueState::pruneCompletedUses() {
+    auto it = pendingUses.begin();
+    while (it != pendingUses.end()) {
+        if (!it->valid() || it->wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            it = pendingUses.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void AndroidNativeBufferInfo::trackAcquireCommandBuffer(
+    const AcquireCommandBufferSubmission& submission, DeviceOpWaitable completion) {
+    if (submission.commandBuffer == VK_NULL_HANDLE ||
+        submission.queueFamilyIndex >= mQueueStates.size() ||
+        !mQueueStates[submission.queueFamilyIndex]) {
+        return;
+    }
+    mQueueStates[submission.queueFamilyIndex]->inFlightAcquireCbs.push_back(
+        InFlightAcquireCommandBuffer{
+            .cb = submission.commandBuffer,
+            .completion = std::move(completion),
+        });
+}
+
+VkResult AndroidNativeBufferInfo::on_vkAcquireImageANDROID(
+    VkEmulation* emu, VulkanDispatch* vk, VkDevice device, VkQueue defaultQueue,
+    uint32_t defaultQueueFamilyIndex, std::mutex* defaultQueueMutex, VkSemaphore semaphore,
+    VkFence fence, AcquireCommandBufferSubmission* outSubmission) {
+    if (outSubmission) {
+        *outSubmission = {};
+    }
     const bool firstTimeSetup = !mEverSynced && !mEverAcquired;
     mEverAcquired = true;
 
@@ -645,7 +756,10 @@ VkResult AndroidNativeBufferInfo::on_vkAcquireImageANDROID(VkEmulation* emu, Vul
     if (queueFamilyIndex >= mQueueStates.size()) {
         mQueueStates.resize(queueFamilyIndex + 1);
     }
-    QueueState& queueState = mQueueStates[queueFamilyIndex];
+    if (!mQueueStates[queueFamilyIndex]) {
+        mQueueStates[queueFamilyIndex] = std::make_unique<QueueState>();
+    }
+    QueueState& queueState = *mQueueStates[queueFamilyIndex];
     if (!queueState.queue) {
         queueState.setup(mDeviceDispatch, mDevice, defaultQueue, queueFamilyIndex,
                          defaultQueueMutex);
@@ -654,6 +768,16 @@ VkResult AndroidNativeBufferInfo::on_vkAcquireImageANDROID(VkEmulation* emu, Vul
     // If we used the Vulkan image without copying it back
     // to the CPU, reset the layout to PRESENT.
     if (mUseVulkanNativeImage) {
+        VkCommandBuffer acquireCb = VK_NULL_HANDLE;
+        VkResult allocRes = queueState.acquireAcquireCommandBuffer(vk, device, &acquireCb);
+        if (allocRes != VK_SUCCESS) {
+            VK_ANB_ERR(
+                "on_vkAcquireImageANDROID: failed to allocate acquire command buffer for "
+                "ColorBuffer:%u queueFamilyIndex:%u: %s",
+                mColorBufferHandle, queueFamilyIndex, string_VkResult(allocRes));
+            return allocRes;
+        }
+
         VkCommandBufferBeginInfo beginInfo = {
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             0,
@@ -661,10 +785,18 @@ VkResult AndroidNativeBufferInfo::on_vkAcquireImageANDROID(VkEmulation* emu, Vul
             nullptr /* no inheritance info */,
         };
 
-        vk->vkBeginCommandBuffer(queueState.cb2, &beginInfo);
+        VkResult beginRes = vk->vkBeginCommandBuffer(acquireCb, &beginInfo);
+        if (beginRes != VK_SUCCESS) {
+            VK_ANB_ERR(
+                "on_vkAcquireImageANDROID: vkBeginCommandBuffer failed for "
+                "ColorBuffer:%u queueFamilyIndex:%u: %s",
+                mColorBufferHandle, queueFamilyIndex, string_VkResult(beginRes));
+            queueState.returnAcquireCommandBuffer(acquireCb);
+            return beginRes;
+        }
 
         emu->getDebugUtilsHelper().cmdBeginDebugLabel(
-            queueState.cb2, "vkAcquireImageANDROID(ColorBuffer:%d)", mColorBufferHandle);
+            acquireCb, "vkAcquireImageANDROID(ColorBuffer:%d)", mColorBufferHandle);
 
         VkImageMemoryBarrier queueTransferBarrier = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -684,13 +816,21 @@ VkResult AndroidNativeBufferInfo::on_vkAcquireImageANDROID(VkEmulation* emu, Vul
                     1,
                 },
         };
-        vk->vkCmdPipelineBarrier(queueState.cb2, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        vk->vkCmdPipelineBarrier(acquireCb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
                                  &queueTransferBarrier);
 
-        emu->getDebugUtilsHelper().cmdEndDebugLabel(queueState.cb2);
+        emu->getDebugUtilsHelper().cmdEndDebugLabel(acquireCb);
 
-        vk->vkEndCommandBuffer(queueState.cb2);
+        VkResult endRes = vk->vkEndCommandBuffer(acquireCb);
+        if (endRes != VK_SUCCESS) {
+            VK_ANB_ERR(
+                "on_vkAcquireImageANDROID: vkEndCommandBuffer failed for "
+                "ColorBuffer:%u queueFamilyIndex:%u: %s",
+                mColorBufferHandle, queueFamilyIndex, string_VkResult(endRes));
+            queueState.returnAcquireCommandBuffer(acquireCb);
+            return endRes;
+        }
 
         VkSubmitInfo submitInfo = {
             VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -699,7 +839,7 @@ VkResult AndroidNativeBufferInfo::on_vkAcquireImageANDROID(VkEmulation* emu, Vul
             nullptr,
             nullptr,
             1,
-            &queueState.cb2,
+            &acquireCb,
             (uint32_t)(semaphore == VK_NULL_HANDLE ? 0 : 1),
             semaphore == VK_NULL_HANDLE ? nullptr : &semaphore,
         };
@@ -707,10 +847,19 @@ VkResult AndroidNativeBufferInfo::on_vkAcquireImageANDROID(VkEmulation* emu, Vul
         std::lock_guard<std::mutex> queueLock(*queueState.queueMutex);
         // TODO(kaiyili): initiate ownership transfer from DisplayVk here
         VkResult submitRes = vk->vkQueueSubmit(queueState.queue, 1, &submitInfo, fence);
-        if (submitRes == VK_ERROR_DEVICE_LOST) {
-            return submitRes;
+        if (submitRes != VK_SUCCESS) {
+            queueState.returnAcquireCommandBuffer(acquireCb);
+            if (submitRes == VK_ERROR_DEVICE_LOST) {
+                return submitRes;
+            }
+            VK_CHECK(submitRes);
         }
-        VK_CHECK(submitRes);
+        if (outSubmission) {
+            *outSubmission = AcquireCommandBufferSubmission{
+                .queueFamilyIndex = queueFamilyIndex,
+                .commandBuffer = acquireCb,
+            };
+        }
     } else {
         const VkSubmitInfo submitInfo = {
             VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -756,11 +905,28 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
     if (queueFamilyIndex >= mQueueStates.size()) {
         mQueueStates.resize(queueFamilyIndex + 1);
     }
+    if (!mQueueStates[queueFamilyIndex]) {
+        mQueueStates[queueFamilyIndex] = std::make_unique<QueueState>();
+    }
 
-    auto& queueState = mQueueStates[queueFamilyIndex];
+    QueueState* queueState = mQueueStates[queueFamilyIndex].get();
 
-    if (!queueState.queue) {
-        queueState.setup(vk, mDevice, queue, queueFamilyIndex, queueMutex);
+    if (!queueState->queue) {
+        queueState->setup(vk, mDevice, queue, queueFamilyIndex, queueMutex);
+    }
+
+    queueState->pruneCompletedUses();
+
+    VkCommandBuffer qsriCb = VK_NULL_HANDLE;
+    VkResult cbAllocRes = queueState->acquireQsriCommandBuffer(vk, mDevice, &qsriCb);
+    if (cbAllocRes != VK_SUCCESS) {
+        VK_ANB_ERR(
+            "on_vkQueueSignalReleaseImageANDROID: failed to allocate QSRI command buffer for "
+            "ColorBuffer:%u queueFamilyIndex:%u: %s",
+            mColorBufferHandle, queueFamilyIndex, string_VkResult(cbAllocRes));
+        emu->getGlobalState()->unlockGlobalState();
+        signalQsriTimeline();
+        return cbAllocRes;
     }
 
     // Record our synchronization commands.
@@ -771,10 +937,20 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
         nullptr /* no inheritance info */,
     };
 
-    vk->vkBeginCommandBuffer(queueState.cb, &beginInfo);
+    VkResult beginRes = vk->vkBeginCommandBuffer(qsriCb, &beginInfo);
+    if (beginRes != VK_SUCCESS) {
+        VK_ANB_ERR(
+            "on_vkQueueSignalReleaseImageANDROID: vkBeginCommandBuffer failed for "
+            "ColorBuffer:%u queueFamilyIndex:%u: %s",
+            mColorBufferHandle, queueFamilyIndex, string_VkResult(beginRes));
+        queueState->returnQsriCommandBuffer(qsriCb);
+        emu->getGlobalState()->unlockGlobalState();
+        signalQsriTimeline();
+        return beginRes;
+    }
 
     emu->getDebugUtilsHelper().cmdBeginDebugLabel(
-        queueState.cb, "vkQueueSignalReleaseImageANDROID(ColorBuffer:%d)", mColorBufferHandle);
+        qsriCb, "vkQueueSignalReleaseImageANDROID(ColorBuffer:%d)", mColorBufferHandle);
 
     // If using the Vulkan image directly (rather than copying it back to
     // the CPU), change its layout for that use.
@@ -797,7 +973,7 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
                     1,
                 },
         };
-        vk->vkCmdPipelineBarrier(queueState.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        vk->vkCmdPipelineBarrier(qsriCb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
                                  &queueTransferBarrier);
 
@@ -828,7 +1004,7 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
             },
         };
 
-        vk->vkCmdPipelineBarrier(queueState.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        vk->vkCmdPipelineBarrier(qsriCb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
                                  &presentToTransferSrc);
 
@@ -846,7 +1022,7 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
             mExtent,
         };
 
-        vk->vkCmdCopyImageToBuffer(queueState.cb, mImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        vk->vkCmdCopyImageToBuffer(qsriCb, mImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    mStagingBuffer, 1, &region);
 
         // Transfer back to present src.
@@ -869,14 +1045,24 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
             },
         };
 
-        vk->vkCmdPipelineBarrier(queueState.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        vk->vkCmdPipelineBarrier(qsriCb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
                                  &backToPresentSrc);
     }
 
-    emu->getDebugUtilsHelper().cmdEndDebugLabel(queueState.cb);
+    emu->getDebugUtilsHelper().cmdEndDebugLabel(qsriCb);
 
-    vk->vkEndCommandBuffer(queueState.cb);
+    VkResult endRes = vk->vkEndCommandBuffer(qsriCb);
+    if (endRes != VK_SUCCESS) {
+        VK_ANB_ERR(
+            "on_vkQueueSignalReleaseImageANDROID: vkEndCommandBuffer failed for "
+            "ColorBuffer:%u queueFamilyIndex:%u: %s",
+            mColorBufferHandle, queueFamilyIndex, string_VkResult(endRes));
+        queueState->returnQsriCommandBuffer(qsriCb);
+        emu->getGlobalState()->unlockGlobalState();
+        signalQsriTimeline();
+        return endRes;
+    }
 
     std::vector<VkPipelineStageFlags> pipelineStageFlags;
     pipelineStageFlags.resize(waitSemaphoreCount, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
@@ -888,7 +1074,7 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
         pWaitSemaphores,
         pipelineStageFlags.data(),
         1,
-        &queueState.cb,
+        &qsriCb,
         0,
         nullptr,
     };
@@ -897,6 +1083,7 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
     VkFence qsriFence = VK_NULL_HANDLE;
     VkResult fenceRes = mQsriWaitFencePool->getFenceFromPool(&qsriFence);
     if (fenceRes != VK_SUCCESS) {
+        queueState->returnQsriCommandBuffer(qsriCb);
         emu->getGlobalState()->unlockGlobalState();
         signalQsriTimeline();
         return fenceRes;
@@ -904,16 +1091,18 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
     VkResult submitRes = VK_SUCCESS;
     {
         std::lock_guard<std::mutex> qLock(*queueMutex);
-        submitRes = vk->vkQueueSubmit(queueState.queue, 1, &submitInfo, qsriFence);
+        submitRes = vk->vkQueueSubmit(queueState->queue, 1, &submitInfo, qsriFence);
     }
     if (submitRes == VK_ERROR_DEVICE_LOST) {
+        queueState->returnQsriCommandBuffer(qsriCb);
         mQsriWaitFencePool->returnFence(qsriFence);
         emu->getGlobalState()->unlockGlobalState();
         signalQsriTimeline();
         return submitRes;
     }
     VK_CHECK(submitRes);
-    auto waitForQsriFenceTask = [this, vk, device = mDevice, qsriFence, traceId]() -> VkResult {
+    auto waitForQsriFenceTask = [this, vk, device = mDevice, qsriFence, queueState, qsriCb,
+                                 traceId]() -> VkResult {
         (void)traceId;
         GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DEFAULT_CATEGORY, "Wait for QSRI fence",
                               GFXSTREAM_TRACE_FLOW(traceId));
@@ -923,6 +1112,7 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
         VkResult res = vk->vkWaitForFences(device, 1, &qsriFence, VK_FALSE, kTimeoutNs);
         switch (res) {
             case VK_SUCCESS:
+                queueState->returnQsriCommandBuffer(qsriCb);
                 break;
             case VK_TIMEOUT:
                 VK_ANB_ERR("Timeout when waiting for the Qsri fence.");
@@ -954,7 +1144,7 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
             },
             "wait for the guest Qsri VkFence signaled");
 
-        queueState.latestUse = std::move(waitable);
+        queueState->pendingUses.push_back(std::move(waitable));
     } else {
         VK_ANB_DEBUG_OBJ(this, "not using native image, so wait right away");
         VkResult waitRes = waitForQsriFenceTask();

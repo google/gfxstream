@@ -24,6 +24,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "device_op_tracker.h"
 #include "gfxstream/AsyncResult.h"
 #include "gfxstream/BumpPool.h"
 #include "gfxstream/ThreadAnnotations.h"
@@ -67,10 +68,20 @@ class AndroidNativeBufferInfo {
 
     uint32_t getColorBufferHandle() const { return mColorBufferHandle; }
 
+    static constexpr uint32_t INVALID_QUEUE_FAMILY_INDEX = std::numeric_limits<uint32_t>::max();
+
+    struct AcquireCommandBufferSubmission {
+        uint32_t queueFamilyIndex = INVALID_QUEUE_FAMILY_INDEX;
+        VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+    };
+
     VkResult on_vkAcquireImageANDROID(VkEmulation* emu, VulkanDispatch* vk, VkDevice device,
                                       VkQueue defaultQueue, uint32_t defaultQueueFamilyIndex,
                                       std::mutex* defaultQueueMutex, VkSemaphore semaphore,
-                                      VkFence fence);
+                                      VkFence fence, AcquireCommandBufferSubmission* outSubmission);
+
+    void trackAcquireCommandBuffer(const AcquireCommandBufferSubmission& submission,
+                                   DeviceOpWaitable completion);
 
     VkResult on_vkQueueSignalReleaseImageANDROID(VkEmulation* emu, VulkanDispatch* vk,
                                                  uint32_t queueFamilyIndex, VkQueue queue,
@@ -126,22 +137,40 @@ class AndroidNativeBufferInfo {
     // the queue over which vkQueueSignalReleaseImageANDROID happens.
     // It is assumed that the VkImage object has been created by Android swapchain layer
     // with all the relevant queue family indices for sharing set properly.
+    struct InFlightAcquireCommandBuffer {
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        DeviceOpWaitable completion;
+    };
+
     struct QueueState {
         VkQueue queue = VK_NULL_HANDLE;
         VkCommandPool pool = VK_NULL_HANDLE;
-        VkCommandBuffer cb = VK_NULL_HANDLE;
-        VkCommandBuffer cb2 = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         std::mutex* queueMutex = nullptr;
         uint32_t queueFamilyIndex = 0;
-        std::optional<CancelableFuture> latestUse;
+
+        std::mutex qsriCbMutex;
+        std::vector<VkCommandBuffer> availableQsriCbs GUARDED_BY(qsriCbMutex);
+        std::deque<CancelableFuture> pendingUses;
+
+        std::vector<VkCommandBuffer> availableAcquireCbs;
+        std::deque<InFlightAcquireCommandBuffer> inFlightAcquireCbs;
+
         void setup(VulkanDispatch* vk, VkDevice device, VkQueue queue, uint32_t queueFamilyIndex,
                    std::mutex* queueMutex);
         void teardown(VulkanDispatch* vk, VkDevice device);
+        VkResult acquireQsriCommandBuffer(VulkanDispatch* vk, VkDevice device,
+                                          VkCommandBuffer* outCb);
+        void returnQsriCommandBuffer(VkCommandBuffer cmdBuf);
+        VkResult acquireAcquireCommandBuffer(VulkanDispatch* vk, VkDevice device,
+                                             VkCommandBuffer* outCb);
+        void returnAcquireCommandBuffer(VkCommandBuffer cmdBuf);
+        void pruneCompletedUses();
     };
     // We keep one QueueState for each queue family index used by the guest
-    // in vkQueuePresentKHR.
-    std::vector<QueueState> mQueueStates;
+    // in vkQueuePresentKHR. Stored via unique_ptr so resizing never invalidates
+    // pointers captured by async QSRI wait tasks.
+    std::vector<std::unique_ptr<QueueState>> mQueueStates;
 
     // Did we ever sync the Vulkan image with a ColorBuffer?
     // If so, set everSynced along with the queue family index
@@ -150,7 +179,6 @@ class AndroidNativeBufferInfo {
     // mode (reflected in this struct's |sharingMode| field),
     // this part doesn't really matter.
     bool mEverSynced = false;
-    static constexpr uint32_t INVALID_QUEUE_FAMILY_INDEX = std::numeric_limits<uint32_t>::max();
     uint32_t mLastUsedQueueFamilyIndex = INVALID_QUEUE_FAMILY_INDEX;
 
     // On first acquire, we might use a different queue family
