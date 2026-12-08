@@ -10796,6 +10796,8 @@ class VkDecoderGlobalState::Impl {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
 
+        deviceInfo->deviceOpTracker->PollAndProcessGarbage();
+
         DeviceOpBuilder builder(*deviceInfo->deviceOpTracker);
 
         VkFence usedFence = fence;
@@ -10804,10 +10806,11 @@ class VkDecoderGlobalState::Impl {
         }
 
         AndroidNativeBufferInfo* anbInfo = imageInfo->anbInfo.get();
+        AndroidNativeBufferInfo::AcquireCommandBufferSubmission acquireSubmission;
 
-        VkResult result =
-            anbInfo->on_vkAcquireImageANDROID(m_vkEmulation, vk, device, defaultQueue, defaultQueueFamilyIndex,
-                                              defaultQueueMutex, semaphore, usedFence);
+        VkResult result = anbInfo->on_vkAcquireImageANDROID(
+            m_vkEmulation, vk, device, defaultQueue, defaultQueueFamilyIndex, defaultQueueMutex,
+            semaphore, usedFence, &acquireSubmission);
         if (result != VK_SUCCESS) {
             builder.OnQueueSubmissionAborted(usedFence);
             if (result == VK_ERROR_DEVICE_LOST) {
@@ -10818,6 +10821,9 @@ class VkDecoderGlobalState::Impl {
 
         std::weak_ptr<void> aniFenceLifetime = builder.GetCreatedFenceLifetime();
         DeviceOpWaitable aniCompletedWaitable = builder.OnQueueSubmittedWithFence(usedFence);
+        if (usedFence != VK_NULL_HANDLE) {
+            anbInfo->trackAcquireCommandBuffer(acquireSubmission, aniCompletedWaitable);
+        }
 
         if (semaphore != VK_NULL_HANDLE) {
             auto semaphoreInfo = gfxstream::base::find(mSemaphoreInfo, semaphore);

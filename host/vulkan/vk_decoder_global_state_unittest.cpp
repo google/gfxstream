@@ -327,6 +327,28 @@ class VkDecoderGlobalStateTest : public ::testing::Test {
         return boxedLayout;
     }
 
+    void reinitForGuestVulkanOnly(gfxstream::host::GlobalState* globalState) {
+        TearDown();
+        mState = nullptr;
+        mBoxedPhysDev = VK_NULL_HANDLE;
+        mBoxedQueue = VK_NULL_HANDLE;
+
+        gfxstream::host::FeatureSet features;
+        features.GlDirectMem.setEnabled(true);
+        features.VulkanBatchedDescriptorSetUpdate.setEnabled(true);
+        features.GuestVulkanOnly.setEnabled(true);
+        mVkEmu = VkEmulation::create(mVk, globalState, features);
+        ASSERT_NE(mVkEmu, nullptr);
+        mVkEmu->initFeatures(VkEmulation::Features{.guestVulkanOnly = true});
+        VkDecoderGlobalState::initialize(mVkEmu.get());
+        mState = VkDecoderGlobalState::get();
+        ASSERT_NE(mState, nullptr);
+        mThreadInfo = std::make_unique<RenderThreadInfoVk>();
+        mThreadInfo->ctx_id = 1;
+        createInstanceAndDevice();
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedQueue);
+    }
+
     VulkanDispatch* mVk = nullptr;
     std::unique_ptr<VkEmulation> mVkEmu;
     VkDecoderGlobalState* mState = nullptr;
@@ -1999,6 +2021,388 @@ VkResult createDeviceLostTestFence(VkDecoderGlobalState* state, gfxstream::base:
     };
     return state->on_vkCreateFence(pool, kInvalidSnapshotApiCallHandle, boxedDevice, &createInfo,
                                    nullptr, outBoxedFence);
+}
+
+struct AnbTestImageFakes {
+    static inline uint64_t sNextImageId = 0xe400'0000ULL;
+    static inline uint64_t sNextMemId = 0xe410'0000ULL;
+    static inline uint64_t sNextBufId = 0xe420'0000ULL;
+    static inline VkDeviceSize sCbMemSize = 4096;
+    alignas(64) static inline uint8_t sDummyMapBuf[65536] = {};
+
+    // `cbMemSize` is the size of the memory of the ColorBuffer that the image is created for.
+    static void install(VulkanDispatch* deviceVk, VkDeviceSize cbMemSize) {
+        sNextImageId = 0xe400'0000ULL;
+        sNextMemId = 0xe410'0000ULL;
+        sNextBufId = 0xe420'0000ULL;
+        sCbMemSize = cbMemSize;
+
+        deviceVk->vkSetDebugUtilsObjectNameEXT = nullptr;
+        deviceVk->vkGetImageMemoryRequirements2 = nullptr;
+        deviceVk->vkGetImageMemoryRequirements2KHR = nullptr;
+        deviceVk->vkCreateImage = [](VkDevice, const VkImageCreateInfo*,
+                                     const VkAllocationCallbacks*, VkImage* pImage) -> VkResult {
+            *pImage = reinterpret_cast<VkImage>(sNextImageId++);
+            return VK_SUCCESS;
+        };
+        deviceVk->vkDestroyImage = [](VkDevice, VkImage, const VkAllocationCallbacks*) {};
+        deviceVk->vkGetImageMemoryRequirements = [](VkDevice, VkImage,
+                                                    VkMemoryRequirements* pMemoryRequirements) {
+            pMemoryRequirements->size = sCbMemSize;
+            pMemoryRequirements->alignment = 256;
+            pMemoryRequirements->memoryTypeBits = 0xFFFFFFFFu;
+        };
+        deviceVk->vkCreateBuffer = [](VkDevice, const VkBufferCreateInfo*,
+                                      const VkAllocationCallbacks*, VkBuffer* pBuffer) -> VkResult {
+            *pBuffer = reinterpret_cast<VkBuffer>(sNextBufId++);
+            return VK_SUCCESS;
+        };
+        deviceVk->vkDestroyBuffer = [](VkDevice, VkBuffer, const VkAllocationCallbacks*) {};
+        deviceVk->vkGetBufferMemoryRequirements = [](VkDevice, VkBuffer,
+                                                     VkMemoryRequirements* pMemoryRequirements) {
+            pMemoryRequirements->size = sCbMemSize;
+            pMemoryRequirements->alignment = 256;
+            pMemoryRequirements->memoryTypeBits = 0xFFFFFFFFu;
+        };
+        deviceVk->vkBindBufferMemory = [](VkDevice, VkBuffer, VkDeviceMemory,
+                                          VkDeviceSize) -> VkResult { return VK_SUCCESS; };
+        deviceVk->vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo* pAllocateInfo,
+                                        const VkAllocationCallbacks*,
+                                        VkDeviceMemory* pMemory) -> VkResult {
+#if !defined(_WIN32)
+            if (const auto* importFd = vk_find_struct<VkImportMemoryFdInfoKHR>(pAllocateInfo);
+                importFd && importFd->fd >= 0) {
+                close(importFd->fd);
+            }
+#endif
+            *pMemory = reinterpret_cast<VkDeviceMemory>(sNextMemId++);
+            return VK_SUCCESS;
+        };
+        deviceVk->vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {};
+        deviceVk->vkMapMemory = [](VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize,
+                                   VkMemoryMapFlags, void** ppData) -> VkResult {
+            *ppData = sDummyMapBuf;
+            return VK_SUCCESS;
+        };
+        deviceVk->vkUnmapMemory = [](VkDevice, VkDeviceMemory) {};
+        deviceVk->vkBindImageMemory = [](VkDevice, VkImage, VkDeviceMemory,
+                                         VkDeviceSize) -> VkResult { return VK_SUCCESS; };
+    }
+};
+
+// Creates the image of the 64x64 RGBA ColorBuffer `cbHandle`, the way the guest does for an
+// image of a swapchain. `outBoxedImage` receives the boxed handle.
+VkResult createAnbTestImage(VkDecoderGlobalState* state, gfxstream::base::BumpPool* pool,
+                            VkDevice boxedDevice, uint32_t cbHandle, VkImage* outBoxedImage) {
+    VkNativeBufferANDROID nativeBufferInfo = {
+        .sType = VK_STRUCTURE_TYPE_NATIVE_BUFFER_ANDROID,
+        .pNext = nullptr,
+        .handle = &cbHandle,
+        .stride = 64,
+        .format = 1,  // HAL_PIXEL_FORMAT_RGBA_8888
+        .usage = 0,
+    };
+    const VkImageCreateInfo imageCi = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &nativeBufferInfo,
+        .flags = 0,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = {64, 64, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    return state->on_vkCreateImage(pool, kInvalidSnapshotApiCallHandle, boxedDevice, &imageCi,
+                                   nullptr, outBoxedImage);
+}
+
+// A RecordingGlobalState that also counts how often its lock is taken and released, and keeps
+// the work scheduled on it until the test runs it.
+class DeviceLostTestGlobalState : public RecordingGlobalState {
+   public:
+    void lockGlobalState() override ACQUIRE(getGlobalLock()) {
+        ++lockCount;
+        RecordingGlobalState::lockGlobalState();
+    }
+    void unlockGlobalState() override RELEASE(getGlobalLock()) {
+        ++unlockCount;
+        RecordingGlobalState::unlockGlobalState();
+    }
+
+    CancelableFuture scheduleAsyncWork(std::function<void()> work, std::string_view) override {
+        auto promise = std::make_shared<AutoCancelingPromise>();
+        CancelableFuture future = promise->GetFuture();
+        pendingTasks.push_back({std::move(work), std::move(promise)});
+        return future;
+    }
+
+    void runPendingAsyncWork() {
+        auto tasks = std::move(pendingTasks);
+        pendingTasks.clear();
+        for (auto& task : tasks) {
+            if (task.work) {
+                task.work();
+            }
+            task.promise->MarkComplete();
+        }
+    }
+
+    struct PendingAsyncTask {
+        std::function<void()> work;
+        std::shared_ptr<AutoCancelingPromise> promise;
+    };
+
+    int lockCount = 0;
+    int unlockCount = 0;
+    std::vector<PendingAsyncTask> pendingTasks;
+};
+
+struct AnbCbPoolTestFakes {
+    static inline std::atomic<uint64_t> sNextCbHandle{0xc002'8001ULL};
+    static inline std::atomic<uint64_t> sNextFenceHandle{0xc002'9001ULL};
+    static inline std::atomic<VkResult> sCreateFenceResult{VK_SUCCESS};
+    static inline std::atomic<VkResult> sWaitResult{VK_SUCCESS};
+    static inline std::atomic<VkResult> sFenceStatus{VK_NOT_READY};
+    static inline std::vector<VkCommandBuffer> sBegunCbs;
+    static inline std::vector<VkCommandBuffer> sSubmittedCbs;
+
+    static void install(VulkanDispatch* deviceVk, VkDeviceSize cbMemSize) {
+        sNextCbHandle.store(0xc002'8001ULL);
+        sNextFenceHandle.store(0xc002'9001ULL);
+        sCreateFenceResult.store(VK_SUCCESS);
+        sWaitResult.store(VK_SUCCESS);
+        sFenceStatus.store(VK_NOT_READY);
+        sBegunCbs.clear();
+        sSubmittedCbs.clear();
+
+        AnbTestImageFakes::install(deviceVk, cbMemSize);
+        deviceVk->vkCreateCommandPool = [](VkDevice, const VkCommandPoolCreateInfo*,
+                                           const VkAllocationCallbacks*,
+                                           VkCommandPool* outPool) -> VkResult {
+            *outPool = reinterpret_cast<VkCommandPool>(0xc002'8000ULL);
+            return VK_SUCCESS;
+        };
+        deviceVk->vkAllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo* info,
+                                                VkCommandBuffer* outCbs) -> VkResult {
+            for (uint32_t i = 0; i < info->commandBufferCount; ++i) {
+                outCbs[i] = reinterpret_cast<VkCommandBuffer>(sNextCbHandle.fetch_add(1));
+            }
+            return VK_SUCCESS;
+        };
+        deviceVk->vkCreateFence = [](VkDevice, const VkFenceCreateInfo*,
+                                     const VkAllocationCallbacks*, VkFence* outFence) -> VkResult {
+            const VkResult res = sCreateFenceResult.load();
+            if (res != VK_SUCCESS) {
+                *outFence = VK_NULL_HANDLE;
+                return res;
+            }
+            *outFence = reinterpret_cast<VkFence>(sNextFenceHandle.fetch_add(1));
+            return VK_SUCCESS;
+        };
+        deviceVk->vkBeginCommandBuffer = [](VkCommandBuffer cb,
+                                            const VkCommandBufferBeginInfo*) -> VkResult {
+            sBegunCbs.push_back(cb);
+            return VK_SUCCESS;
+        };
+        deviceVk->vkCmdPipelineBarrier =
+            [](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+               uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t,
+               const VkImageMemoryBarrier*) {};
+        deviceVk->vkEndCommandBuffer = [](VkCommandBuffer) -> VkResult { return VK_SUCCESS; };
+        deviceVk->vkQueueSubmit = [](VkQueue, uint32_t submitCount, const VkSubmitInfo* submits,
+                                     VkFence) -> VkResult {
+            for (uint32_t i = 0; i < submitCount; ++i) {
+                for (uint32_t j = 0; j < submits[i].commandBufferCount; ++j) {
+                    sSubmittedCbs.push_back(submits[i].pCommandBuffers[j]);
+                }
+            }
+            return VK_SUCCESS;
+        };
+        deviceVk->vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32,
+                                       uint64_t) -> VkResult { return sWaitResult.load(); };
+        deviceVk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult {
+            return sFenceStatus.load();
+        };
+        deviceVk->vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult {
+            return VK_SUCCESS;
+        };
+        deviceVk->vkQueueWaitIdle = [](VkQueue) -> VkResult { return VK_SUCCESS; };
+        deviceVk->vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_SUCCESS; };
+        deviceVk->vkDestroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {
+        };
+        deviceVk->vkDestroyFence = [](VkDevice, VkFence, const VkAllocationCallbacks*) {};
+    }
+};
+
+struct GuestVulkanOnlyAnbCleanup {
+    // Kept static so it outlives mVkEmu across TearDown() cleanup.
+    static inline std::shared_ptr<DeviceLostTestGlobalState> sGlobalState;
+    VkEmulation* emu = nullptr;
+    uint32_t cbHandle = 0;
+
+    ~GuestVulkanOnlyAnbCleanup() {
+        if (sGlobalState) {
+            sGlobalState->runPendingAsyncWork();
+        }
+        if (emu && cbHandle != 0) {
+            emu->teardownVkColorBuffer(cbHandle);
+        }
+    }
+};
+
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
+       AnbQsriDoesNotReusePendingCommandBufferWhileAsyncWaitInFlight) {
+    GuestVulkanOnlyAnbCleanup::sGlobalState = std::make_shared<DeviceLostTestGlobalState>();
+    DeviceLostTestGlobalState& globalState = *GuestVulkanOnlyAnbCleanup::sGlobalState;
+    ASSERT_NO_FATAL_FAILURE(reinitForGuestVulkanOnly(&globalState));
+
+    constexpr uint32_t kCbHandle = 4111;
+    ASSERT_TRUE(mVkEmu->createVkColorBuffer(64, 64, GfxstreamFormat::R8G8B8A8_UNORM, kCbHandle,
+                                            /*vulkanOnly=*/false,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+    GuestVulkanOnlyAnbCleanup cleanup{mVkEmu.get(), kCbHandle};
+    auto cbInfoOpt = mVkEmu->getColorBufferInfo(kCbHandle);
+    ASSERT_TRUE(cbInfoOpt.has_value());
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(nullptr, deviceVk);
+    AnbCbPoolTestFakes::install(deviceVk, cbInfoOpt->memory.size);
+
+    VkImage rawAnbBoxed = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              createAnbTestImage(mState, &mPool, mBoxedDevice, kCbHandle, &rawAnbBoxed));
+    const VkImage anbImage = unbox_VkImage(Boxed<VkImage>(rawAnbBoxed));
+
+    // Submit two QSRIs back-to-back without completing the first async fence wait.
+    int fenceFd = 0;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSignalReleaseImageANDROID(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue, 0, nullptr,
+                              anbImage, &fenceFd));
+    ASSERT_EQ(1u, globalState.pendingTasks.size());
+    ASSERT_EQ(1u, AnbCbPoolTestFakes::sBegunCbs.size());
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSignalReleaseImageANDROID(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue, 0, nullptr,
+                              anbImage, &fenceFd));
+    ASSERT_EQ(2u, globalState.pendingTasks.size());
+    ASSERT_EQ(2u, AnbCbPoolTestFakes::sBegunCbs.size());
+    ASSERT_EQ(2u, AnbCbPoolTestFakes::sSubmittedCbs.size());
+    // Must not re-begin the first in-flight command buffer (VUID-vkBeginCommandBuffer-00049).
+    EXPECT_NE(AnbCbPoolTestFakes::sBegunCbs[0], AnbCbPoolTestFakes::sBegunCbs[1]);
+    EXPECT_EQ(AnbCbPoolTestFakes::sBegunCbs[0], AnbCbPoolTestFakes::sSubmittedCbs[0]);
+    EXPECT_EQ(AnbCbPoolTestFakes::sBegunCbs[1], AnbCbPoolTestFakes::sSubmittedCbs[1]);
+
+    // Once both waits succeed, the next QSRI recycles a returned command buffer instead of
+    // allocating a new one.
+    const uint64_t allocatedAfterTwo = AnbCbPoolTestFakes::sNextCbHandle.load();
+    globalState.runPendingAsyncWork();
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSignalReleaseImageANDROID(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue, 0, nullptr,
+                              anbImage, &fenceFd));
+    EXPECT_EQ(allocatedAfterTwo, AnbCbPoolTestFakes::sNextCbHandle.load());
+    ASSERT_EQ(3u, AnbCbPoolTestFakes::sBegunCbs.size());
+    EXPECT_TRUE(AnbCbPoolTestFakes::sBegunCbs[2] == AnbCbPoolTestFakes::sBegunCbs[0] ||
+                AnbCbPoolTestFakes::sBegunCbs[2] == AnbCbPoolTestFakes::sBegunCbs[1]);
+
+    // If a fence wait times out, that command buffer must NOT be returned to the pool.
+    globalState.runPendingAsyncWork();
+    AnbCbPoolTestFakes::sWaitResult.store(VK_TIMEOUT);
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSignalReleaseImageANDROID(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue, 0, nullptr,
+                              anbImage, &fenceFd));
+    const VkCommandBuffer timedOutCb = AnbCbPoolTestFakes::sBegunCbs.back();
+    globalState.runPendingAsyncWork();
+    AnbCbPoolTestFakes::sWaitResult.store(VK_SUCCESS);
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSignalReleaseImageANDROID(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue, 0, nullptr,
+                              anbImage, &fenceFd));
+    EXPECT_NE(timedOutCb, AnbCbPoolTestFakes::sBegunCbs.back());
+
+    globalState.runPendingAsyncWork();
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+    mBoxedDevice = VK_NULL_HANDLE;
+}
+
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
+       AnbAcquireDoesNotReusePendingCommandBufferWhileFenceUnsignaled) {
+    GuestVulkanOnlyAnbCleanup::sGlobalState = std::make_shared<DeviceLostTestGlobalState>();
+    ASSERT_NO_FATAL_FAILURE(
+        reinitForGuestVulkanOnly(GuestVulkanOnlyAnbCleanup::sGlobalState.get()));
+
+    constexpr uint32_t kCbHandle = 4112;
+    ASSERT_TRUE(mVkEmu->createVkColorBuffer(64, 64, GfxstreamFormat::R8G8B8A8_UNORM, kCbHandle,
+                                            /*vulkanOnly=*/false,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+    GuestVulkanOnlyAnbCleanup cleanup{mVkEmu.get(), kCbHandle};
+    auto cbInfoOpt = mVkEmu->getColorBufferInfo(kCbHandle);
+    ASSERT_TRUE(cbInfoOpt.has_value());
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(nullptr, deviceVk);
+    AnbCbPoolTestFakes::install(deviceVk, cbInfoOpt->memory.size);
+
+    VkImage rawAnbBoxed = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              createAnbTestImage(mState, &mPool, mBoxedDevice, kCbHandle, &rawAnbBoxed));
+    const VkImage anbImage = unbox_VkImage(Boxed<VkImage>(rawAnbBoxed));
+
+    // First acquire runs firstTimeSetup (no command buffer recorded).
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAcquireImageANDROID(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, anbImage,
+                              /*nativeFenceFd=*/-1, VK_NULL_HANDLE, VK_NULL_HANDLE));
+    EXPECT_TRUE(AnbCbPoolTestFakes::sBegunCbs.empty());
+
+    // Second and third acquires while fence status remains VK_NOT_READY must use distinct CBs.
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAcquireImageANDROID(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, anbImage,
+                              /*nativeFenceFd=*/-1, VK_NULL_HANDLE, VK_NULL_HANDLE));
+    ASSERT_EQ(1u, AnbCbPoolTestFakes::sBegunCbs.size());
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAcquireImageANDROID(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, anbImage,
+                              /*nativeFenceFd=*/-1, VK_NULL_HANDLE, VK_NULL_HANDLE));
+    ASSERT_EQ(2u, AnbCbPoolTestFakes::sBegunCbs.size());
+    EXPECT_NE(AnbCbPoolTestFakes::sBegunCbs[0], AnbCbPoolTestFakes::sBegunCbs[1]);
+
+    // Once fences signal, PollAndProcessGarbage() retires the in-flight CBs and the fourth
+    // acquire reuses one without allocating a new command buffer.
+    const uint64_t allocatedBeforeSignal = AnbCbPoolTestFakes::sNextCbHandle.load();
+    AnbCbPoolTestFakes::sFenceStatus.store(VK_SUCCESS);
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAcquireImageANDROID(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, anbImage,
+                              /*nativeFenceFd=*/-1, VK_NULL_HANDLE, VK_NULL_HANDLE));
+    EXPECT_EQ(allocatedBeforeSignal, AnbCbPoolTestFakes::sNextCbHandle.load());
+    ASSERT_EQ(3u, AnbCbPoolTestFakes::sBegunCbs.size());
+    EXPECT_TRUE(AnbCbPoolTestFakes::sBegunCbs[2] == AnbCbPoolTestFakes::sBegunCbs[0] ||
+                AnbCbPoolTestFakes::sBegunCbs[2] == AnbCbPoolTestFakes::sBegunCbs[1]);
+
+    // If fence creation fails (usedFence == VK_NULL_HANDLE), the submitted CB must NOT be
+    // tracked/recycled on subsequent PollAndProcessGarbage().
+    AnbCbPoolTestFakes::sCreateFenceResult.store(VK_ERROR_OUT_OF_HOST_MEMORY);
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAcquireImageANDROID(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, anbImage,
+                              /*nativeFenceFd=*/-1, VK_NULL_HANDLE, VK_NULL_HANDLE));
+    const VkCommandBuffer untrackedCb = AnbCbPoolTestFakes::sBegunCbs.back();
+    AnbCbPoolTestFakes::sCreateFenceResult.store(VK_SUCCESS);
+    AnbCbPoolTestFakes::sFenceStatus.store(VK_NOT_READY);
+    // Drain the one remaining pooled CB, then verify the next acquire allocates a fresh CB
+    // rather than reusing untrackedCb.
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAcquireImageANDROID(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, anbImage,
+                              /*nativeFenceFd=*/-1, VK_NULL_HANDLE, VK_NULL_HANDLE));
+    EXPECT_NE(untrackedCb, AnbCbPoolTestFakes::sBegunCbs.back());
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAcquireImageANDROID(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, anbImage,
+                              /*nativeFenceFd=*/-1, VK_NULL_HANDLE, VK_NULL_HANDLE));
+    EXPECT_NE(untrackedCb, AnbCbPoolTestFakes::sBegunCbs.back());
+
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+    mBoxedDevice = VK_NULL_HANDLE;
 }
 
 TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
