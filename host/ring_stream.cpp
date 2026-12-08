@@ -18,7 +18,18 @@
 #include <memory.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "gfxstream/host/dma_device.h"
 #include "gfxstream/common/logging.h"
@@ -280,11 +291,24 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
     uint32_t ringAvailable = 0;
     uint32_t ringLargeXferAvailable = 0;
 
-    const uint32_t maxSpins = 30;
-    uint32_t spins = 0;
+    constexpr auto kSpinSliceDuration = std::chrono::microseconds(6);
+    std::chrono::steady_clock::time_point spinStart{};
+    bool spinning = false;
     bool inLargeXfer = true;
 
-    *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
+    auto cpuPause = []() {
+#if defined(_WIN32)
+        YieldProcessor();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+        __asm__ __volatile__("pause" ::: "memory");
+#else
+        ring_buffer_yield();
+#endif
+    };
+
+    __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME, __ATOMIC_RELEASE);
 
     while (count < wanted) {
 
@@ -305,7 +329,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
             break;
         }
 
-        *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
+        __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME, __ATOMIC_RELEASE);
 
         if (mShouldExit.load(std::memory_order_acquire)) {
             mAbortedReadForSnapshot.store(false, std::memory_order_release);
@@ -323,6 +347,8 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
         auto ptrEnd = dst + wanted;
 
         if (ringAvailable) {
+            spinning = false;
+            mUnavailableReadCount = 0;
             inLargeXfer = false;
             uint32_t transferMode =
                 mContext.ring_config->transfer_mode;
@@ -344,6 +370,8 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                     break;
             }
         } else if (ringLargeXferAvailable) {
+            spinning = false;
+            mUnavailableReadCount = 0;
             type3Read(ringLargeXferAvailable,
                       &count, &current, ptrEnd);
             inLargeXfer = true;
@@ -359,12 +387,27 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                 inLargeXfer = false;
             }
 
-            if (++spins < maxSpins) {
-                ring_buffer_yield();
-                continue;
-            } else {
-                spins = 0;
+            if (!spinning) {
+                spinStart = std::chrono::steady_clock::now();
+                spinning = true;
             }
+            bool dataArrived = false;
+            for (int outer = 0; outer < 8; ++outer) {
+                for (int i = 0; i < 32; ++i) {
+                    cpuPause();
+                }
+                if (ring_buffer_available_read(mContext.to_host, 0) ||
+                    ring_buffer_available_read(mContext.to_host_large_xfer.ring,
+                                               &mContext.to_host_large_xfer.view)) {
+                    dataArrived = true;
+                    break;
+                }
+            }
+            if (dataArrived ||
+                std::chrono::steady_clock::now() - spinStart < kSpinSliceDuration) {
+                continue;
+            }
+            spinning = false;
 
             if (mShouldExit.load(std::memory_order_acquire)) {
                 mAbortedReadForSnapshot.store(false, std::memory_order_release);
@@ -378,18 +421,29 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
 
             ++mUnavailableReadCount;
             if (mUnavailableReadCount >= kMaxUnavailableReads) {
-                *(mContext.host_state) = ASG_HOST_STATE_NEED_NOTIFY;
+                __atomic_store_n(mContext.host_state, ASG_HOST_STATE_NEED_NOTIFY, __ATOMIC_SEQ_CST);
+                // Dekker re-check after publishing NEED_NOTIFY so a guest write published
+                // concurrently cannot be missed before parking in onUnavailableRead().
+                if (ring_buffer_available_read(mContext.to_host, 0) ||
+                    ring_buffer_available_read(mContext.to_host_large_xfer.ring,
+                                               &mContext.to_host_large_xfer.view)) {
+                    __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME,
+                                     __ATOMIC_RELEASE);
+                    continue;
+                }
 
                 bool sleeping = false;
                 do {
                     const AsgOnUnavailableReadStatus status = mCallbacks.onUnavailableRead();
                     switch (status) {
                         case AsgOnUnavailableReadStatus::kContinue: {
-                            *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
+                            __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME,
+                                             __ATOMIC_RELEASE);
                             break;
                         }
                         case AsgOnUnavailableReadStatus::kExit: {
-                            *(mContext.host_state) = ASG_HOST_STATE_EXIT;
+                            __atomic_store_n(mContext.host_state, ASG_HOST_STATE_EXIT,
+                                             __ATOMIC_RELEASE);
                             mShouldExit.store(true, std::memory_order_release);
                             break;
                         }
@@ -416,7 +470,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
     ++mXmits;
     mTotalRecv += count;
 
-    *(mContext.host_state) = ASG_HOST_STATE_RENDERING;
+    __atomic_store_n(mContext.host_state, ASG_HOST_STATE_RENDERING, __ATOMIC_RELEASE);
     return (const unsigned char*)buf;
 }
 
