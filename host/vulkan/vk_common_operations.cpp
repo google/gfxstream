@@ -87,6 +87,33 @@ constexpr size_t kPageSize = 1u << kPageBits;
 
 static std::optional<std::string> sMemoryLogPath = std::nullopt;
 
+void recordQueueFamilyTransferBarrier(const VulkanDispatch* vk, VkCommandBuffer commandBuffer,
+                                      VkImage image, VkImageAspectFlags aspectMask,
+                                      VkImageLayout layout, uint32_t srcQueueFamilyIndex,
+                                      uint32_t dstQueueFamilyIndex) {
+    const VkImageMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .pNext = nullptr,
+        .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        .oldLayout = layout,
+        .newLayout = layout,
+        .srcQueueFamilyIndex = srcQueueFamilyIndex,
+        .dstQueueFamilyIndex = dstQueueFamilyIndex,
+        .image = image,
+        .subresourceRange = {
+            .aspectMask = aspectMask,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        },
+    };
+    vk->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                             &barrier);
+}
+
 static bool readbackFromR8G8B8A8WithFormatChange(const uint8_t* srcRgba, GfxstreamFormat dstFormat, int width,
                                  int height, void* outPixels) {
     if (dstFormat == GfxstreamFormat::R8G8B8_UNORM) {
@@ -2651,8 +2678,11 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
         VkResult allocRes = vk->vkAllocateMemory(mDevice, &allocInfo, nullptr, &info->memory);
 
         if (allocRes != VK_SUCCESS) {
-            GFXSTREAM_DEBUG("allocExternalMemory: failed in vkAllocateMemory: %s",
-                            string_VkResult(allocRes));
+            GFXSTREAM_ERROR(
+                "allocExternalMemory: failed in vkAllocateMemory: %s (%d), "
+                "allocationSize=%" PRIu64 ", memoryTypeIndex=%u",
+                string_VkResult(allocRes), static_cast<int>(allocRes),
+                static_cast<uint64_t>(allocInfo.allocationSize), allocInfo.memoryTypeIndex);
             break;
         }
 #ifdef __ANDROID__
@@ -2668,8 +2698,11 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
             VkResult mapRes =
                 vk->vkMapMemory(mDevice, info->memory, 0, info->size, 0, &info->mappedPtr);
             if (mapRes != VK_SUCCESS) {
-                GFXSTREAM_DEBUG("allocExternalMemory: failed in vkMapMemory: %s",
-                                string_VkResult(mapRes));
+                GFXSTREAM_ERROR(
+                    "allocExternalMemory: failed in vkMapMemory: %s (%d), "
+                    "allocationSize=%" PRIu64 ", memoryTypeIndex=%u",
+                    string_VkResult(mapRes), static_cast<int>(mapRes),
+                    static_cast<uint64_t>(allocInfo.allocationSize), allocInfo.memoryTypeIndex);
                 allocationAttempts.push_back(info->memory);
                 break;
             }
@@ -3904,9 +3937,18 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
 
     const VkImageLayout currentLayout = colorBufferInfo->currentLayout;
     const VkImageLayout transferSrcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const uint32_t originalQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
+    const bool needsQueueFamilyTransfer = originalQueueFamilyIndex != mQueueFamilyIndex &&
+                                          originalQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED;
 
     const VkImageAspectFlags aspectMask =
         getFormatAspects(colorBufferInfo->imageCreateInfoShallow.format);
+    if (needsQueueFamilyTransfer) {
+        recordQueueFamilyTransferBarrier(vk, mCommandBuffer, colorBufferInfo->image, aspectMask,
+                                         currentLayout, originalQueueFamilyIndex,
+                                         mQueueFamilyIndex);
+    }
+
     const VkImageMemoryBarrier toTransferSrcImageBarrier = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .pNext = nullptr,
@@ -3962,6 +4004,12 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
                                  &toCurrentLayoutImageBarrier);
     } else {
         colorBufferInfo->currentLayout = transferSrcLayout;
+    }
+
+    if (needsQueueFamilyTransfer) {
+        recordQueueFamilyTransferBarrier(vk, mCommandBuffer, colorBufferInfo->image, aspectMask,
+                                         colorBufferInfo->currentLayout, mQueueFamilyIndex,
+                                         originalQueueFamilyIndex);
     }
 
     mDebugUtilsHelper.cmdEndDebugLabel(mCommandBuffer);
@@ -4475,8 +4523,18 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
         sourceCbInfo->currentLayout = adjustImageLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
     const VkImageLayout origSourceLayout = sourceCbInfo->currentLayout;
+    const uint32_t origSourceQueueFamilyIndex = sourceCbInfo->currentQueueFamilyIndex;
+    const bool needsSourceQueueFamilyTransfer =
+        origSourceQueueFamilyIndex != mQueueFamilyIndex &&
+        origSourceQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED;
     const VkImageAspectFlags sourceAspectMask =
         getFormatAspects(sourceCbInfo->imageCreateInfoShallow.format);
+
+    if (needsSourceQueueFamilyTransfer) {
+        recordQueueFamilyTransferBarrier(mDvk, mCommandBuffer, sourceCbInfo->image,
+                                         sourceAspectMask, origSourceLayout,
+                                         origSourceQueueFamilyIndex, mQueueFamilyIndex);
+    }
 
     if (origSourceLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         const VkImageMemoryBarrier toShaderReadBarrier = {
@@ -4543,6 +4601,12 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
         mDvk->vkCmdPipelineBarrier(mCommandBuffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
                                    nullptr, 1, &toOrigLayoutBarrier);
+    }
+
+    if (needsSourceQueueFamilyTransfer) {
+        recordQueueFamilyTransferBarrier(mDvk, mCommandBuffer, sourceCbInfo->image,
+                                         sourceAspectMask, origSourceLayout, mQueueFamilyIndex,
+                                         origSourceQueueFamilyIndex);
     }
 
     // 3. Perform GPU-side readback from tempImage to staging buffer.
@@ -6179,7 +6243,7 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForCompos
     compositorInfo->imageFormat = colorBufferInfo->format;
     compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
     compositorInfo->preBorrowQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
-    if (colorBufferIsTarget && mDisplayVk) {
+    if (colorBufferIsTarget && mDisplayVk && mDisplayVk->hasBoundSurface()) {
         // Instruct the compositor to perform the layout transition after use so
         // that it is ready to be blitted to the display.
         compositorInfo->postBorrowQueueFamilyIndex = mQueueFamilyIndex;
@@ -6226,7 +6290,7 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForDispla
     compositorInfo->imageCreateInfoShallow = colorBufferInfo->imageCreateInfoShallow;
     compositorInfo->imageFormat = colorBufferInfo->format;
     compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
-    compositorInfo->preBorrowQueueFamilyIndex = mQueueFamilyIndex;
+    compositorInfo->preBorrowQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
 
     // Instruct the display to perform the queue transfer release after use so
     // that the color buffer can be acquired by the guest.

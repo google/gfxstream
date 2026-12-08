@@ -32,6 +32,11 @@ class DisplaySurfaceUser {
 
     void unbindFromSurface();
 
+    bool hasBoundSurface() const {
+        std::lock_guard<std::mutex> lock(mMutex);
+        return mBoundSurface != nullptr;
+    }
+
   protected:
     virtual void bindToSurfaceImpl(DisplaySurface* surface) = 0;
 
@@ -42,7 +47,7 @@ class DisplaySurfaceUser {
     const DisplaySurface* getBoundSurface() const { return mBoundSurface; }
 
    protected:
-    std::mutex mMutex;
+    mutable std::mutex mMutex;
 
    private:
     friend class DisplaySurface;
