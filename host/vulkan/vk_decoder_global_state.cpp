@@ -12946,11 +12946,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     bool useRawCpuCacheOps() const {
-#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
-        return m_vkEmulation && m_vkEmulation->isArm();
-#else
-        return false;
-#endif
+        return m_vkEmulation && m_vkEmulation->supportsRawCpuCacheOps();
     }
 
     void syncEmulatedCoherentMemory(VkDevice unboxed_device, VulkanDispatch* vk,
