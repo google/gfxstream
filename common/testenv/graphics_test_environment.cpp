@@ -40,7 +40,11 @@
 // TSAN reads its suppressions at runtime startup before main() runs.
 // Lavapipe (@mesa//:vulkan_lvp) is built without -fsanitize=thread, and TSAN's
 // POSIX interceptors report false-positive races in lp_fence_destroy() and
-// util_queue_thread_func() (b/573994192, b/579560506).
+// util_queue_thread_func() (b/573994192, b/579560506). For the same reason
+// TSAN cannot see Mesa's futex-based util_queue_fence and simple_mtx_t, which
+// order util_queue_finish()'s barrier destroy after its workers and guard the
+// glsl type cache that record_key_compare() and glsl_record_compare() read
+// (b/590762231).
 extern "C" const char* __tsan_default_suppressions() {
     return "race:lp_fence_destroy\n"
            "race:lvp_queue_submit\n"
@@ -50,7 +54,10 @@ extern "C" const char* __tsan_default_suppressions() {
            "race:llvmpipe_register_sampler\n"
            "race:llvm::StringMapImpl::LookupBucketFor\n"
            "race:llvm::DenseMapBase\n"
-           "race:util_queue_thread_func\n";
+           "race:util_queue_thread_func\n"
+           "race:util_queue_finish\n"
+           "race:record_key_compare\n"
+           "race:glsl_record_compare\n";
 }
 #endif
 #endif
