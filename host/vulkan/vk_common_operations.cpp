@@ -84,6 +84,9 @@ using gfxstream::host::RepresentativeColorBufferMemoryTypeInfo;
 
 constexpr size_t kPageBits = 12;
 constexpr size_t kPageSize = 1u << kPageBits;
+constexpr uint64_t kInternalFenceInitialTimeoutNs = 5ULL * 1000ULL * 1000ULL * 1000ULL;
+constexpr uint64_t kInternalFenceRetryTimeoutNs = 10ULL * 1000ULL * 1000ULL * 1000ULL;
+constexpr uint32_t kInternalFenceMaxRetries = 3u;
 
 static std::optional<std::string> sMemoryLogPath = std::nullopt;
 
@@ -4033,22 +4036,7 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
         VK_CHECK(vk->vkQueueSubmit(mQueue, 1, &submitInfo, mCommandBufferFence));
     }
 
-    static constexpr uint64_t ANB_MAX_WAIT_NS = 5ULL * 1000ULL * 1000ULL * 1000ULL;
-    VkResult waitRes =
-        vk->vkWaitForFences(mDevice, 1, &mCommandBufferFence, VK_TRUE, ANB_MAX_WAIT_NS);
-    if (waitRes == VK_TIMEOUT) {
-        // Give a warning and try once more on a timeout error
-        GFXSTREAM_ERROR(
-            "readColorBufferToBytesLocked vkWaitForFences failed with timeout error "
-            "(cb:%d, x:%d, y:%d, w:%d, h:%d, bufferCopySize:%llu), retrying...",
-            colorBufferHandle, x, y, w, h, bufferCopySize);
-        waitRes =
-            vk->vkWaitForFences(mDevice, 1, &mCommandBufferFence, VK_TRUE, ANB_MAX_WAIT_NS * 2);
-    }
-
-    VK_CHECK(waitRes);
-
-    VK_CHECK(vk->vkResetFences(mDevice, 1, &mCommandBufferFence));
+    VK_CHECK(waitAndResetCommandBufferFenceLocked(__func__, colorBufferHandle));
 
     if (!mStaging.mIsHostCoherent) {
         // Invalidate host cache lines to ensure the subsequent readback
@@ -4655,25 +4643,7 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
         return false;
     }
 
-    static constexpr uint64_t ANB_MAX_WAIT_NS = 5ULL * 1000ULL * 1000ULL * 1000ULL;
-    VkResult waitRes =
-        mDvk->vkWaitForFences(mDevice, 1, &mCommandBufferFence, VK_TRUE, ANB_MAX_WAIT_NS);
-    if (waitRes == VK_TIMEOUT) {
-        GFXSTREAM_ERROR("%s: vkWaitForFences timed out, retrying...", __func__);
-        waitRes =
-            mDvk->vkWaitForFences(mDevice, 1, &mCommandBufferFence, VK_TRUE, ANB_MAX_WAIT_NS * 2);
-    }
-    if (waitRes != VK_SUCCESS) {
-        GFXSTREAM_ERROR("%s: vkWaitForFences failed with %s", __func__, string_VkResult(waitRes));
-        mCompositorVk->releaseImmediateModeResources(imResources);
-        {
-            gfxstream::base::AutoLock queueLock(*mQueueLock);
-            mDvk->vkQueueWaitIdle(mQueue);
-        }
-        cleanupTemporaryResources();
-        return false;
-    }
-    mDvk->vkResetFences(mDevice, 1, &mCommandBufferFence);
+    VK_CHECK(waitAndResetCommandBufferFenceLocked(__func__, colorBufferHandle));
 
     // Release ImmediateModeResources after the fence is signaled.
     mCompositorVk->releaseImmediateModeResources(imResources);
@@ -4989,10 +4959,7 @@ bool VkEmulation::updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, u
         VK_CHECK(vk->vkQueueSubmit(mQueue, 1, &submitInfo, mCommandBufferFence));
     }
 
-    static constexpr uint64_t ANB_MAX_WAIT_NS = 5ULL * 1000ULL * 1000ULL * 1000ULL;
-    VK_CHECK(vk->vkWaitForFences(mDevice, 1, &mCommandBufferFence, VK_TRUE, ANB_MAX_WAIT_NS));
-
-    VK_CHECK(vk->vkResetFences(mDevice, 1, &mCommandBufferFence));
+    VK_CHECK(waitAndResetCommandBufferFenceLocked(__func__, colorBufferHandle));
 
     return true;
 }
@@ -5788,11 +5755,7 @@ bool VkEmulation::readBufferToBytes(uint32_t bufferHandle, uint64_t offset, uint
         VK_CHECK(vk->vkQueueSubmit(mQueue, 1, &submitInfo, mCommandBufferFence));
     }
 
-    static constexpr uint64_t ANB_MAX_WAIT_NS = 5ULL * 1000ULL * 1000ULL * 1000ULL;
-
-    VK_CHECK(vk->vkWaitForFences(mDevice, 1, &mCommandBufferFence, VK_TRUE, ANB_MAX_WAIT_NS));
-
-    VK_CHECK(vk->vkResetFences(mDevice, 1, &mCommandBufferFence));
+    VK_CHECK(waitAndResetCommandBufferFenceLocked(__func__, bufferHandle));
 
     if (!stagingBufferInfo.mIsHostCoherent) {
         // Invalidate host cache lines to ensure the subsequent readback
@@ -5915,10 +5878,7 @@ bool VkEmulation::updateBufferFromBytes(uint32_t bufferHandle, uint64_t offset, 
         VK_CHECK(vk->vkQueueSubmit(mQueue, 1, &submitInfo, mCommandBufferFence));
     }
 
-    static constexpr uint64_t ANB_MAX_WAIT_NS = 5ULL * 1000ULL * 1000ULL * 1000ULL;
-    VK_CHECK(vk->vkWaitForFences(mDevice, 1, &mCommandBufferFence, VK_TRUE, ANB_MAX_WAIT_NS));
-
-    VK_CHECK(vk->vkResetFences(mDevice, 1, &mCommandBufferFence));
+    VK_CHECK(waitAndResetCommandBufferFenceLocked(__func__, bufferHandle));
 
     return true;
 }
@@ -6036,6 +5996,56 @@ VkImageLayout VkEmulation::adjustImageLayout(VkImageLayout layout) const {
     } else {
         return layout;
     }
+}
+
+VkResult VkEmulation::waitForInternalFence(const VulkanDispatch* vk, VkDevice device, VkFence fence,
+                                           const char* callerName, uint32_t resourceHandle) {
+    return waitForInternalFence(vk, device, fence, callerName, resourceHandle,
+                                kInternalFenceInitialTimeoutNs, kInternalFenceRetryTimeoutNs,
+                                kInternalFenceMaxRetries);
+}
+
+VkResult VkEmulation::waitForInternalFence(const VulkanDispatch* vk, VkDevice device, VkFence fence,
+                                           const char* callerName, uint32_t resourceHandle,
+                                           uint64_t initialTimeoutNs, uint64_t retryTimeoutNs,
+                                           uint32_t maxRetries) {
+    const char* safeCaller = (callerName != nullptr) ? callerName : "VkEmulation";
+    uint64_t elapsedMs = initialTimeoutNs / 1000000ULL;
+    VkResult waitRes = vk->vkWaitForFences(device, 1, &fence, VK_TRUE, initialTimeoutNs);
+    for (uint32_t attempt = 1; waitRes == VK_TIMEOUT && attempt <= maxRetries; ++attempt) {
+        GFXSTREAM_WARNING("%s (handle:%u): vkWaitForFences timed out after %" PRIu64
+                          " ms (retry %u/%u); retrying...",
+                          safeCaller, resourceHandle, elapsedMs, attempt, maxRetries);
+        waitRes = vk->vkWaitForFences(device, 1, &fence, VK_TRUE, retryTimeoutNs);
+        elapsedMs += retryTimeoutNs / 1000000ULL;
+    }
+    if (waitRes == VK_TIMEOUT) {
+        GFXSTREAM_ERROR(
+            "%s (handle:%u): vkWaitForFences timed out after %u retries (total %" PRIu64
+            " ms); failing without calling unbounded vkQueueWaitIdle under VkEmulation::mMutex.",
+            safeCaller, resourceHandle, maxRetries, elapsedMs);
+    } else if (waitRes != VK_SUCCESS) {
+        GFXSTREAM_ERROR("%s (handle:%u): vkWaitForFences failed with %s (%d).", safeCaller,
+                        resourceHandle, string_VkResult(waitRes), static_cast<int>(waitRes));
+    }
+    return waitRes;
+}
+
+VkResult VkEmulation::waitAndResetCommandBufferFenceLocked(const char* callerName,
+                                                           uint32_t resourceHandle) {
+    const VkResult waitRes =
+        waitForInternalFence(mDvk, mDevice, mCommandBufferFence, callerName, resourceHandle);
+    if (waitRes != VK_SUCCESS) {
+        return waitRes;
+    }
+
+    const VkResult resetRes = mDvk->vkResetFences(mDevice, 1, &mCommandBufferFence);
+    if (resetRes != VK_SUCCESS) {
+        GFXSTREAM_ERROR("%s (handle:%u): vkResetFences failed with %s (%d).",
+                        callerName ? callerName : "VkEmulation", resourceHandle,
+                        string_VkResult(resetRes), static_cast<int>(resetRes));
+    }
+    return resetRes;
 }
 
 // Allocate a ready to use VkCommandBuffer for queue transfer. The caller needs
@@ -6213,8 +6223,7 @@ void VkEmulation::releaseColorBufferForGuestUse(uint32_t colorBufferHandle) {
         VK_CHECK(vk->vkQueueSubmit(mQueue, 1, &submitInfo, fence));
     }
 
-    static constexpr uint64_t ANB_MAX_WAIT_NS = 5ULL * 1000ULL * 1000ULL * 1000ULL;
-    VK_CHECK(vk->vkWaitForFences(mDevice, 1, &fence, VK_TRUE, ANB_MAX_WAIT_NS));
+    VK_CHECK(waitForInternalFence(vk, mDevice, fence, __func__, colorBufferHandle));
 }
 
 std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForComposition(

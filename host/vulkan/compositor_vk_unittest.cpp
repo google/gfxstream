@@ -23,6 +23,7 @@
 #include <glm/gtx/matrix_transform_2d.hpp>
 #include <memory>
 #include <optional>
+#include <unordered_set>
 
 #include "color_buffer_vk.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
@@ -1094,6 +1095,379 @@ TEST_F(CompositorVkTest, MultipleLayers) {
 
     compareImageWithGoldenPng(target.get(), GetTestDataPath("256x256_golden_multiple_layers.png"),
                               kDefaultSaveImageIfComparisonFailed);
+}
+
+struct CreateImageFaultState {
+    const VulkanDispatch* origVk = nullptr;
+    bool faultArmed = false;
+    uint32_t submitCalls = 0;
+    uint32_t waitForFencesCalls = 0;
+    uint32_t queueWaitIdleCalls = 0;
+    VkBuffer createdStagingBuffer = VK_NULL_HANDLE;
+    VkImage createdImage = VK_NULL_HANDLE;
+    VkImageView createdImageView = VK_NULL_HANDLE;
+    VkFence createdFence = VK_NULL_HANDLE;
+    std::vector<VkDeviceMemory> createdMemories;
+    uint32_t destroyedStagingBufferCalls = 0;
+    uint32_t destroyedImageCalls = 0;
+    uint32_t destroyedImageViewCalls = 0;
+    uint32_t freedInFlightMemoryCalls = 0;
+    uint32_t destroyedFenceCalls = 0;
+    uint32_t freeCommandBufferCalls = 0;
+
+    // Track all Vulkan handles created via wrappedVk so the test can release
+    // intentionally retained handles after draining the queue (keeping LSan clean).
+    std::unordered_set<VkBuffer> liveBuffers;
+    std::unordered_set<VkImage> liveImages;
+    std::unordered_set<VkImageView> liveImageViews;
+    std::unordered_set<VkDeviceMemory> liveMemories;
+    std::unordered_set<VkFence> liveFences;
+    std::unordered_set<VkDescriptorPool> liveDescriptorPools;
+    std::unordered_set<VkPipeline> livePipelines;
+    std::unordered_set<VkRenderPass> liveRenderPasses;
+    std::unordered_set<VkPipelineLayout> livePipelineLayouts;
+    std::unordered_set<VkDescriptorSetLayout> liveDescriptorSetLayouts;
+    std::unordered_set<VkSampler> liveSamplers;
+    std::unordered_set<VkCommandPool> liveCommandPools;
+};
+
+CreateImageFaultState* gCreateImageFaultState = nullptr;
+
+TEST_F(CompositorVkTest, CreateImageWaitOutOfHostMemoryDoesNotDestroyInFlightStagingOrImage) {
+    CreateImageFaultState state;
+    state.origVk = k_vk;
+    gCreateImageFaultState = &state;
+    struct StateReset {
+        ~StateReset() { gCreateImageFaultState = nullptr; }
+    } stateReset;
+
+    VulkanDispatch wrappedVk = *k_vk;
+    wrappedVk.vkCreateBuffer = [](VkDevice device, const VkBufferCreateInfo* createInfo,
+                                  const VkAllocationCallbacks* allocator,
+                                  VkBuffer* buffer) -> VkResult {
+        const VkResult res =
+            gCreateImageFaultState->origVk->vkCreateBuffer(device, createInfo, allocator, buffer);
+        if (res == VK_SUCCESS && buffer != nullptr) {
+            gCreateImageFaultState->liveBuffers.insert(*buffer);
+            if (gCreateImageFaultState->faultArmed) {
+                gCreateImageFaultState->createdStagingBuffer = *buffer;
+            }
+        }
+        return res;
+    };
+    wrappedVk.vkDestroyBuffer = [](VkDevice device, VkBuffer buffer,
+                                   const VkAllocationCallbacks* allocator) {
+        gCreateImageFaultState->liveBuffers.erase(buffer);
+        if (gCreateImageFaultState->faultArmed &&
+            buffer == gCreateImageFaultState->createdStagingBuffer && buffer != VK_NULL_HANDLE) {
+            ++gCreateImageFaultState->destroyedStagingBufferCalls;
+        }
+        gCreateImageFaultState->origVk->vkDestroyBuffer(device, buffer, allocator);
+    };
+    wrappedVk.vkCreateImage = [](VkDevice device, const VkImageCreateInfo* createInfo,
+                                 const VkAllocationCallbacks* allocator,
+                                 VkImage* image) -> VkResult {
+        const VkResult res =
+            gCreateImageFaultState->origVk->vkCreateImage(device, createInfo, allocator, image);
+        if (res == VK_SUCCESS && image != nullptr) {
+            gCreateImageFaultState->liveImages.insert(*image);
+            if (gCreateImageFaultState->faultArmed) {
+                gCreateImageFaultState->createdImage = *image;
+            }
+        }
+        return res;
+    };
+    wrappedVk.vkDestroyImage = [](VkDevice device, VkImage image,
+                                  const VkAllocationCallbacks* allocator) {
+        gCreateImageFaultState->liveImages.erase(image);
+        if (gCreateImageFaultState->faultArmed && image == gCreateImageFaultState->createdImage &&
+            image != VK_NULL_HANDLE) {
+            ++gCreateImageFaultState->destroyedImageCalls;
+        }
+        gCreateImageFaultState->origVk->vkDestroyImage(device, image, allocator);
+    };
+    wrappedVk.vkCreateImageView = [](VkDevice device, const VkImageViewCreateInfo* createInfo,
+                                     const VkAllocationCallbacks* allocator,
+                                     VkImageView* view) -> VkResult {
+        const VkResult res =
+            gCreateImageFaultState->origVk->vkCreateImageView(device, createInfo, allocator, view);
+        if (res == VK_SUCCESS && view != nullptr) {
+            gCreateImageFaultState->liveImageViews.insert(*view);
+            if (gCreateImageFaultState->faultArmed) {
+                gCreateImageFaultState->createdImageView = *view;
+            }
+        }
+        return res;
+    };
+    wrappedVk.vkDestroyImageView = [](VkDevice device, VkImageView view,
+                                      const VkAllocationCallbacks* allocator) {
+        gCreateImageFaultState->liveImageViews.erase(view);
+        if (gCreateImageFaultState->faultArmed &&
+            view == gCreateImageFaultState->createdImageView && view != VK_NULL_HANDLE) {
+            ++gCreateImageFaultState->destroyedImageViewCalls;
+        }
+        gCreateImageFaultState->origVk->vkDestroyImageView(device, view, allocator);
+    };
+    wrappedVk.vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* allocInfo,
+                                    const VkAllocationCallbacks* allocator,
+                                    VkDeviceMemory* memory) -> VkResult {
+        const VkResult res =
+            gCreateImageFaultState->origVk->vkAllocateMemory(device, allocInfo, allocator, memory);
+        if (res == VK_SUCCESS && memory != nullptr) {
+            gCreateImageFaultState->liveMemories.insert(*memory);
+            if (gCreateImageFaultState->faultArmed) {
+                gCreateImageFaultState->createdMemories.push_back(*memory);
+            }
+        }
+        return res;
+    };
+    wrappedVk.vkFreeMemory = [](VkDevice device, VkDeviceMemory memory,
+                                const VkAllocationCallbacks* allocator) {
+        gCreateImageFaultState->liveMemories.erase(memory);
+        if (gCreateImageFaultState->faultArmed && memory != VK_NULL_HANDLE &&
+            std::find(gCreateImageFaultState->createdMemories.begin(),
+                      gCreateImageFaultState->createdMemories.end(),
+                      memory) != gCreateImageFaultState->createdMemories.end()) {
+            ++gCreateImageFaultState->freedInFlightMemoryCalls;
+        }
+        gCreateImageFaultState->origVk->vkFreeMemory(device, memory, allocator);
+    };
+    wrappedVk.vkCreateFence = [](VkDevice device, const VkFenceCreateInfo* createInfo,
+                                 const VkAllocationCallbacks* allocator,
+                                 VkFence* fence) -> VkResult {
+        const VkResult res =
+            gCreateImageFaultState->origVk->vkCreateFence(device, createInfo, allocator, fence);
+        if (res == VK_SUCCESS && fence != nullptr) {
+            gCreateImageFaultState->liveFences.insert(*fence);
+            if (gCreateImageFaultState->faultArmed) {
+                gCreateImageFaultState->createdFence = *fence;
+            }
+        }
+        return res;
+    };
+    wrappedVk.vkDestroyFence = [](VkDevice device, VkFence fence,
+                                  const VkAllocationCallbacks* allocator) {
+        gCreateImageFaultState->liveFences.erase(fence);
+        if (gCreateImageFaultState->faultArmed && fence == gCreateImageFaultState->createdFence &&
+            fence != VK_NULL_HANDLE) {
+            ++gCreateImageFaultState->destroyedFenceCalls;
+        }
+        gCreateImageFaultState->origVk->vkDestroyFence(device, fence, allocator);
+    };
+    wrappedVk.vkCreateDescriptorPool =
+        [](VkDevice device, const VkDescriptorPoolCreateInfo* createInfo,
+           const VkAllocationCallbacks* allocator, VkDescriptorPool* pool) -> VkResult {
+        const VkResult res = gCreateImageFaultState->origVk->vkCreateDescriptorPool(
+            device, createInfo, allocator, pool);
+        if (res == VK_SUCCESS && pool != nullptr) {
+            gCreateImageFaultState->liveDescriptorPools.insert(*pool);
+        }
+        return res;
+    };
+    wrappedVk.vkDestroyDescriptorPool = [](VkDevice device, VkDescriptorPool pool,
+                                           const VkAllocationCallbacks* allocator) {
+        gCreateImageFaultState->liveDescriptorPools.erase(pool);
+        gCreateImageFaultState->origVk->vkDestroyDescriptorPool(device, pool, allocator);
+    };
+    wrappedVk.vkCreateGraphicsPipelines =
+        [](VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+           const VkGraphicsPipelineCreateInfo* createInfos, const VkAllocationCallbacks* allocator,
+           VkPipeline* pipelines) -> VkResult {
+        const VkResult res = gCreateImageFaultState->origVk->vkCreateGraphicsPipelines(
+            device, pipelineCache, createInfoCount, createInfos, allocator, pipelines);
+        if (res == VK_SUCCESS && pipelines != nullptr) {
+            for (uint32_t i = 0; i < createInfoCount; ++i) {
+                gCreateImageFaultState->livePipelines.insert(pipelines[i]);
+            }
+        }
+        return res;
+    };
+    wrappedVk.vkDestroyPipeline = [](VkDevice device, VkPipeline pipeline,
+                                     const VkAllocationCallbacks* allocator) {
+        gCreateImageFaultState->livePipelines.erase(pipeline);
+        gCreateImageFaultState->origVk->vkDestroyPipeline(device, pipeline, allocator);
+    };
+    wrappedVk.vkCreateRenderPass = [](VkDevice device, const VkRenderPassCreateInfo* createInfo,
+                                      const VkAllocationCallbacks* allocator,
+                                      VkRenderPass* renderPass) -> VkResult {
+        const VkResult res = gCreateImageFaultState->origVk->vkCreateRenderPass(
+            device, createInfo, allocator, renderPass);
+        if (res == VK_SUCCESS && renderPass != nullptr) {
+            gCreateImageFaultState->liveRenderPasses.insert(*renderPass);
+        }
+        return res;
+    };
+    wrappedVk.vkDestroyRenderPass = [](VkDevice device, VkRenderPass renderPass,
+                                       const VkAllocationCallbacks* allocator) {
+        gCreateImageFaultState->liveRenderPasses.erase(renderPass);
+        gCreateImageFaultState->origVk->vkDestroyRenderPass(device, renderPass, allocator);
+    };
+    wrappedVk.vkCreatePipelineLayout =
+        [](VkDevice device, const VkPipelineLayoutCreateInfo* createInfo,
+           const VkAllocationCallbacks* allocator, VkPipelineLayout* pipelineLayout) -> VkResult {
+        const VkResult res = gCreateImageFaultState->origVk->vkCreatePipelineLayout(
+            device, createInfo, allocator, pipelineLayout);
+        if (res == VK_SUCCESS && pipelineLayout != nullptr) {
+            gCreateImageFaultState->livePipelineLayouts.insert(*pipelineLayout);
+        }
+        return res;
+    };
+    wrappedVk.vkDestroyPipelineLayout = [](VkDevice device, VkPipelineLayout pipelineLayout,
+                                           const VkAllocationCallbacks* allocator) {
+        gCreateImageFaultState->livePipelineLayouts.erase(pipelineLayout);
+        gCreateImageFaultState->origVk->vkDestroyPipelineLayout(device, pipelineLayout, allocator);
+    };
+    wrappedVk.vkCreateDescriptorSetLayout =
+        [](VkDevice device, const VkDescriptorSetLayoutCreateInfo* createInfo,
+           const VkAllocationCallbacks* allocator, VkDescriptorSetLayout* setLayout) -> VkResult {
+        const VkResult res = gCreateImageFaultState->origVk->vkCreateDescriptorSetLayout(
+            device, createInfo, allocator, setLayout);
+        if (res == VK_SUCCESS && setLayout != nullptr) {
+            gCreateImageFaultState->liveDescriptorSetLayouts.insert(*setLayout);
+        }
+        return res;
+    };
+    wrappedVk.vkDestroyDescriptorSetLayout = [](VkDevice device, VkDescriptorSetLayout setLayout,
+                                                const VkAllocationCallbacks* allocator) {
+        gCreateImageFaultState->liveDescriptorSetLayouts.erase(setLayout);
+        gCreateImageFaultState->origVk->vkDestroyDescriptorSetLayout(device, setLayout, allocator);
+    };
+    wrappedVk.vkCreateSampler = [](VkDevice device, const VkSamplerCreateInfo* createInfo,
+                                   const VkAllocationCallbacks* allocator,
+                                   VkSampler* sampler) -> VkResult {
+        const VkResult res =
+            gCreateImageFaultState->origVk->vkCreateSampler(device, createInfo, allocator, sampler);
+        if (res == VK_SUCCESS && sampler != nullptr) {
+            gCreateImageFaultState->liveSamplers.insert(*sampler);
+        }
+        return res;
+    };
+    wrappedVk.vkDestroySampler = [](VkDevice device, VkSampler sampler,
+                                    const VkAllocationCallbacks* allocator) {
+        gCreateImageFaultState->liveSamplers.erase(sampler);
+        gCreateImageFaultState->origVk->vkDestroySampler(device, sampler, allocator);
+    };
+    wrappedVk.vkCreateCommandPool = [](VkDevice device, const VkCommandPoolCreateInfo* createInfo,
+                                       const VkAllocationCallbacks* allocator,
+                                       VkCommandPool* commandPool) -> VkResult {
+        const VkResult res = gCreateImageFaultState->origVk->vkCreateCommandPool(
+            device, createInfo, allocator, commandPool);
+        if (res == VK_SUCCESS && commandPool != nullptr) {
+            gCreateImageFaultState->liveCommandPools.insert(*commandPool);
+        }
+        return res;
+    };
+    wrappedVk.vkDestroyCommandPool = [](VkDevice device, VkCommandPool commandPool,
+                                        const VkAllocationCallbacks* allocator) {
+        gCreateImageFaultState->liveCommandPools.erase(commandPool);
+        gCreateImageFaultState->origVk->vkDestroyCommandPool(device, commandPool, allocator);
+    };
+    wrappedVk.vkFreeCommandBuffers = [](VkDevice device, VkCommandPool pool, uint32_t count,
+                                        const VkCommandBuffer* commandBuffers) {
+        if (gCreateImageFaultState->faultArmed) {
+            ++gCreateImageFaultState->freeCommandBufferCalls;
+        }
+        gCreateImageFaultState->origVk->vkFreeCommandBuffers(device, pool, count, commandBuffers);
+    };
+    wrappedVk.vkQueueSubmit = [](VkQueue queue, uint32_t submitCount, const VkSubmitInfo* submits,
+                                 VkFence fence) -> VkResult {
+        if (gCreateImageFaultState->faultArmed) {
+            ++gCreateImageFaultState->submitCalls;
+        }
+        return gCreateImageFaultState->origVk->vkQueueSubmit(queue, submitCount, submits, fence);
+    };
+    wrappedVk.vkWaitForFences = [](VkDevice device, uint32_t fenceCount, const VkFence* fences,
+                                   VkBool32 waitAll, uint64_t timeout) -> VkResult {
+        if (gCreateImageFaultState->faultArmed) {
+            ++gCreateImageFaultState->waitForFencesCalls;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        return gCreateImageFaultState->origVk->vkWaitForFences(device, fenceCount, fences, waitAll,
+                                                               timeout);
+    };
+    wrappedVk.vkQueueWaitIdle = [](VkQueue queue) -> VkResult {
+        if (gCreateImageFaultState->faultArmed) {
+            ++gCreateImageFaultState->queueWaitIdleCalls;
+        }
+        return gCreateImageFaultState->origVk->vkQueueWaitIdle(queue);
+    };
+
+    auto compositor = CompositorVk::create(
+        wrappedVk, m_vkDevice, m_vkPhysicalDevice, m_compositorVkQueue, m_compositorVkQueueLock,
+        m_compositorQueueFamilyIndex, /*maxFramesInFlight=*/3, &m_YcbcrSamplerPool, m_imageSupport,
+        DebugUtilsHelper::withUtilsDisabled());
+    ASSERT_NE(compositor, nullptr);
+
+    state.faultArmed = true;
+    const std::array<uint8_t, 16> pixels = {
+        0xFF, 0x00, 0x00, 0xFF,  //
+        0x00, 0xFF, 0x00, 0xFF,  //
+        0x00, 0x00, 0xFF, 0xFF,  //
+        0xFF, 0xFF, 0xFF, 0xFF,  //
+    };
+    compositor->setScreenMask(/*width=*/2, /*height=*/2, pixels.data());
+
+    EXPECT_FALSE(compositor->hasScreenMask());
+    EXPECT_EQ(state.submitCalls, 1u);
+    EXPECT_EQ(state.waitForFencesCalls, 1u);
+    EXPECT_NE(state.createdStagingBuffer, VK_NULL_HANDLE);
+    EXPECT_NE(state.createdImage, VK_NULL_HANDLE);
+    EXPECT_NE(state.createdImageView, VK_NULL_HANDLE);
+    EXPECT_NE(state.createdFence, VK_NULL_HANDLE);
+    EXPECT_EQ(state.destroyedStagingBufferCalls, 0u);
+    EXPECT_EQ(state.destroyedImageCalls, 0u);
+    EXPECT_EQ(state.destroyedImageViewCalls, 0u);
+    EXPECT_EQ(state.freedInFlightMemoryCalls, 0u);
+    EXPECT_EQ(state.destroyedFenceCalls, 0u);
+    EXPECT_EQ(state.freeCommandBufferCalls, 0u);
+
+    // Destroying CompositorVk after a post-submit wait error must not call vkQueueWaitIdle
+    // or tear down resources while the submission may still be in flight.
+    compositor.reset();
+    EXPECT_EQ(state.queueWaitIdleCalls, 0u);
+    EXPECT_EQ(state.destroyedStagingBufferCalls, 0u);
+    EXPECT_EQ(state.destroyedImageCalls, 0u);
+    EXPECT_EQ(state.destroyedImageViewCalls, 0u);
+
+    // Drain the real test queue before TearDown destroys the device, and free all
+    // intentionally retained handles cleanly now that the GPU is idle.
+    ASSERT_EQ(k_vk->vkQueueWaitIdle(m_compositorVkQueue), VK_SUCCESS);
+    for (VkCommandPool pool : state.liveCommandPools) {
+        k_vk->vkDestroyCommandPool(m_vkDevice, pool, nullptr);
+    }
+    for (VkFence fence : state.liveFences) {
+        k_vk->vkDestroyFence(m_vkDevice, fence, nullptr);
+    }
+    for (VkSampler sampler : state.liveSamplers) {
+        k_vk->vkDestroySampler(m_vkDevice, sampler, nullptr);
+    }
+    for (VkPipeline pipeline : state.livePipelines) {
+        k_vk->vkDestroyPipeline(m_vkDevice, pipeline, nullptr);
+    }
+    for (VkPipelineLayout layout : state.livePipelineLayouts) {
+        k_vk->vkDestroyPipelineLayout(m_vkDevice, layout, nullptr);
+    }
+    for (VkDescriptorSetLayout layout : state.liveDescriptorSetLayouts) {
+        k_vk->vkDestroyDescriptorSetLayout(m_vkDevice, layout, nullptr);
+    }
+    for (VkRenderPass rp : state.liveRenderPasses) {
+        k_vk->vkDestroyRenderPass(m_vkDevice, rp, nullptr);
+    }
+    for (VkDescriptorPool pool : state.liveDescriptorPools) {
+        k_vk->vkDestroyDescriptorPool(m_vkDevice, pool, nullptr);
+    }
+    for (VkImageView view : state.liveImageViews) {
+        k_vk->vkDestroyImageView(m_vkDevice, view, nullptr);
+    }
+    for (VkImage image : state.liveImages) {
+        k_vk->vkDestroyImage(m_vkDevice, image, nullptr);
+    }
+    for (VkBuffer buffer : state.liveBuffers) {
+        k_vk->vkDestroyBuffer(m_vkDevice, buffer, nullptr);
+    }
+    for (VkDeviceMemory mem : state.liveMemories) {
+        k_vk->vkFreeMemory(m_vkDevice, mem, nullptr);
+    }
 }
 
 }  // namespace

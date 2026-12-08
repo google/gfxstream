@@ -253,6 +253,225 @@ TEST(MultiCrtp, MultiCrtp) {
     EXPECT_TRUE(object.doCtrp3WasCalled);
 }
 
+struct FakeSingleTimeCmdState {
+    uint32_t waitCalls = 0;
+    uint32_t timeoutsBeforeResult = 0;
+    VkResult createFenceResult = VK_SUCCESS;
+    VkResult submitResult = VK_SUCCESS;
+    VkResult terminalWaitResult = VK_SUCCESS;
+    uint32_t queueWaitIdleCalls = 0;
+    uint32_t destroyFenceCalls = 0;
+    uint32_t freeCbCalls = 0;
+    uint32_t submitCalls = 0;
+    VkFence submittedFence = VK_NULL_HANDLE;
+    uint64_t lastWaitTimeoutNs = 0;
+    bool queueLockHeldDuringWait = false;
+    gfxstream::base::Lock* queueLock = nullptr;
+};
+
+FakeSingleTimeCmdState* gFakeSingleTimeCmdState = nullptr;
+
+struct FakeSingleTimeRunner : RunSingleTimeCommand<FakeSingleTimeRunner> {
+    VulkanDispatch m_vk = {};
+    VkDevice m_vkDevice = reinterpret_cast<VkDevice>(0x3000);
+    VkCommandPool m_vkCommandPool = reinterpret_cast<VkCommandPool>(0x4000);
+
+    VkResult run(VkQueue queue, std::shared_ptr<gfxstream::base::Lock> queueLock,
+                 std::function<void(const VkCommandBuffer&)> f, uint64_t stepTimeoutNs,
+                 uint32_t maxAttempts, bool* outSubmittedInFlight = nullptr) const {
+        return runSingleTimeCommands(queue, std::move(queueLock), std::move(f), stepTimeoutNs,
+                                     maxAttempts, outSubmittedInFlight);
+    }
+};
+
+class RunSingleTimeCommandTest : public ::testing::Test {
+   protected:
+    static constexpr uint64_t kStepTimeoutNs = 5'000'000ULL;
+    const VkQueue kQueue = reinterpret_cast<VkQueue>(0x5000);
+
+    void SetUp() override {
+        state = FakeSingleTimeCmdState{};
+        queueLock = std::make_shared<gfxstream::base::Lock>();
+        state.queueLock = queueLock.get();
+        gFakeSingleTimeCmdState = &state;
+
+        runner = FakeSingleTimeRunner{};
+        runner.m_vk.vkAllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo*,
+                                                  VkCommandBuffer* outCb) -> VkResult {
+            *outCb = reinterpret_cast<VkCommandBuffer>(0x6001);
+            return VK_SUCCESS;
+        };
+        runner.m_vk.vkBeginCommandBuffer =
+            [](VkCommandBuffer, const VkCommandBufferBeginInfo*) -> VkResult { return VK_SUCCESS; };
+        runner.m_vk.vkEndCommandBuffer = [](VkCommandBuffer) -> VkResult { return VK_SUCCESS; };
+        runner.m_vk.vkCreateFence = [](VkDevice, const VkFenceCreateInfo*,
+                                       const VkAllocationCallbacks*,
+                                       VkFence* outFence) -> VkResult {
+            if (gFakeSingleTimeCmdState->createFenceResult != VK_SUCCESS) {
+                return gFakeSingleTimeCmdState->createFenceResult;
+            }
+            *outFence = reinterpret_cast<VkFence>(0x7001);
+            return VK_SUCCESS;
+        };
+        runner.m_vk.vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*,
+                                       VkFence fence) -> VkResult {
+            ++gFakeSingleTimeCmdState->submitCalls;
+            gFakeSingleTimeCmdState->submittedFence = fence;
+            return gFakeSingleTimeCmdState->submitResult;
+        };
+        runner.m_vk.vkWaitForFences = [](VkDevice, uint32_t fenceCount, const VkFence* pFences,
+                                         VkBool32 waitAll, uint64_t timeout) -> VkResult {
+            EXPECT_EQ(fenceCount, 1u);
+            EXPECT_EQ(waitAll, VK_TRUE);
+            EXPECT_NE(pFences, nullptr);
+            if (pFences != nullptr) {
+                EXPECT_EQ(pFences[0], gFakeSingleTimeCmdState->submittedFence);
+            }
+            gFakeSingleTimeCmdState->lastWaitTimeoutNs = timeout;
+            if (gFakeSingleTimeCmdState->queueLock != nullptr) {
+                if (gFakeSingleTimeCmdState->queueLock->tryLock()) {
+                    gFakeSingleTimeCmdState->queueLock->unlock();
+                } else {
+                    gFakeSingleTimeCmdState->queueLockHeldDuringWait = true;
+                }
+            }
+            ++gFakeSingleTimeCmdState->waitCalls;
+            if (gFakeSingleTimeCmdState->waitCalls <=
+                gFakeSingleTimeCmdState->timeoutsBeforeResult) {
+                return VK_TIMEOUT;
+            }
+            return gFakeSingleTimeCmdState->terminalWaitResult;
+        };
+        runner.m_vk.vkQueueWaitIdle = [](VkQueue) -> VkResult {
+            ++gFakeSingleTimeCmdState->queueWaitIdleCalls;
+            return VK_SUCCESS;
+        };
+        runner.m_vk.vkDestroyFence = [](VkDevice, VkFence, const VkAllocationCallbacks*) {
+            ++gFakeSingleTimeCmdState->destroyFenceCalls;
+        };
+        runner.m_vk.vkFreeCommandBuffers = [](VkDevice, VkCommandPool, uint32_t,
+                                              const VkCommandBuffer*) {
+            ++gFakeSingleTimeCmdState->freeCbCalls;
+        };
+    }
+
+    void TearDown() override { gFakeSingleTimeCmdState = nullptr; }
+
+    FakeSingleTimeCmdState state;
+    std::shared_ptr<gfxstream::base::Lock> queueLock;
+    FakeSingleTimeRunner runner;
+};
+
+TEST_F(RunSingleTimeCommandTest, UsesTemporaryFenceBoundedWaitAndReleasesQueueLockBeforeWaiting) {
+    bool recorded = false;
+    bool submittedInFlight = true;
+    const VkResult res = runner.run(
+        kQueue, queueLock, [&](const VkCommandBuffer&) { recorded = true; }, kStepTimeoutNs, 3u,
+        &submittedInFlight);
+
+    EXPECT_EQ(res, VK_SUCCESS);
+    EXPECT_FALSE(submittedInFlight);
+    EXPECT_TRUE(recorded);
+    EXPECT_EQ(state.submitCalls, 1u);
+    EXPECT_NE(state.submittedFence, VK_NULL_HANDLE);
+    EXPECT_EQ(state.waitCalls, 1u);
+    EXPECT_EQ(state.lastWaitTimeoutNs, kStepTimeoutNs);
+    EXPECT_FALSE(state.queueLockHeldDuringWait);
+    EXPECT_EQ(state.queueWaitIdleCalls, 0u);
+    EXPECT_EQ(state.destroyFenceCalls, 1u);
+    EXPECT_EQ(state.freeCbCalls, 1u);
+}
+
+TEST_F(RunSingleTimeCommandTest, RetriesTransientTimeoutAndSucceeds) {
+    state.timeoutsBeforeResult = 2;
+    state.terminalWaitResult = VK_SUCCESS;
+
+    bool submittedInFlight = true;
+    const VkResult res = runner.run(
+        kQueue, queueLock, [](const VkCommandBuffer&) {}, kStepTimeoutNs, 3u, &submittedInFlight);
+
+    EXPECT_EQ(res, VK_SUCCESS);
+    EXPECT_FALSE(submittedInFlight);
+    EXPECT_EQ(state.waitCalls, 3u);
+    EXPECT_EQ(state.queueWaitIdleCalls, 0u);
+    EXPECT_EQ(state.destroyFenceCalls, 1u);
+    EXPECT_EQ(state.freeCbCalls, 1u);
+}
+
+TEST_F(RunSingleTimeCommandTest, PersistentTimeoutSkipsTeardownOfInFlightFenceAndCb) {
+    state.timeoutsBeforeResult = 10;
+    state.terminalWaitResult = VK_SUCCESS;
+
+    bool submittedInFlight = false;
+    const VkResult res = runner.run(
+        kQueue, queueLock, [](const VkCommandBuffer&) {}, kStepTimeoutNs, 3u, &submittedInFlight);
+
+    EXPECT_EQ(res, VK_TIMEOUT);
+    EXPECT_TRUE(submittedInFlight);
+    EXPECT_EQ(state.waitCalls, 3u);
+    EXPECT_EQ(state.queueWaitIdleCalls, 0u);
+    EXPECT_EQ(state.destroyFenceCalls, 0u);
+    EXPECT_EQ(state.freeCbCalls, 0u);
+}
+
+TEST_F(RunSingleTimeCommandTest, DeviceLostStopsImmediatelyAndSkipsTeardown) {
+    state.timeoutsBeforeResult = 0;
+    state.terminalWaitResult = VK_ERROR_DEVICE_LOST;
+
+    bool submittedInFlight = false;
+    const VkResult res = runner.run(
+        kQueue, queueLock, [](const VkCommandBuffer&) {}, kStepTimeoutNs, 3u, &submittedInFlight);
+
+    EXPECT_EQ(res, VK_ERROR_DEVICE_LOST);
+    EXPECT_TRUE(submittedInFlight);
+    EXPECT_EQ(state.waitCalls, 1u);
+    EXPECT_EQ(state.queueWaitIdleCalls, 0u);
+    EXPECT_EQ(state.destroyFenceCalls, 0u);
+    EXPECT_EQ(state.freeCbCalls, 0u);
+}
+
+TEST_F(RunSingleTimeCommandTest, PostSubmitOutOfHostMemoryReportsInFlightAndSkipsTeardown) {
+    state.timeoutsBeforeResult = 0;
+    state.terminalWaitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+
+    bool submittedInFlight = false;
+    const VkResult res = runner.run(
+        kQueue, queueLock, [](const VkCommandBuffer&) {}, kStepTimeoutNs, 3u, &submittedInFlight);
+
+    EXPECT_EQ(res, VK_ERROR_OUT_OF_HOST_MEMORY);
+    EXPECT_TRUE(submittedInFlight);
+    EXPECT_EQ(state.submitCalls, 1u);
+    EXPECT_EQ(state.waitCalls, 1u);
+    EXPECT_EQ(state.queueWaitIdleCalls, 0u);
+    EXPECT_EQ(state.destroyFenceCalls, 0u);
+    EXPECT_EQ(state.freeCbCalls, 0u);
+}
+
+TEST_F(RunSingleTimeCommandTest, PreSubmitFailureReportsNotInFlightAndCleansUp) {
+    state.createFenceResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    bool submittedInFlight = true;
+    VkResult res = runner.run(
+        kQueue, queueLock, [](const VkCommandBuffer&) {}, kStepTimeoutNs, 3u, &submittedInFlight);
+    EXPECT_EQ(res, VK_ERROR_OUT_OF_HOST_MEMORY);
+    EXPECT_FALSE(submittedInFlight);
+    EXPECT_EQ(state.submitCalls, 0u);
+    EXPECT_EQ(state.waitCalls, 0u);
+    EXPECT_EQ(state.destroyFenceCalls, 0u);
+    EXPECT_EQ(state.freeCbCalls, 1u);
+
+    state.createFenceResult = VK_SUCCESS;
+    state.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    submittedInFlight = true;
+    res = runner.run(
+        kQueue, queueLock, [](const VkCommandBuffer&) {}, kStepTimeoutNs, 3u, &submittedInFlight);
+    EXPECT_EQ(res, VK_ERROR_OUT_OF_HOST_MEMORY);
+    EXPECT_FALSE(submittedInFlight);
+    EXPECT_EQ(state.submitCalls, 1u);
+    EXPECT_EQ(state.waitCalls, 0u);
+    EXPECT_EQ(state.destroyFenceCalls, 1u);
+    EXPECT_EQ(state.freeCbCalls, 2u);
+}
+
 TEST(vk_util, vk_insert_struct) {
     VkDeviceCreateInfo deviceCi = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,

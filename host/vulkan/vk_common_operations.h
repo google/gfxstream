@@ -163,6 +163,17 @@ class VkEmulation {
     };
     void initFeatures(Features features);
 
+    // Bounded fence wait helper for internal VkEmulation transfers/barriers.
+    // Retries transient VK_TIMEOUT without calling unbounded vkQueueWaitIdle()
+    // under VkEmulation::mMutex, and stops immediately on non-timeout errors
+    // such as VK_ERROR_DEVICE_LOST.
+    static VkResult waitForInternalFence(const VulkanDispatch* vk, VkDevice device, VkFence fence,
+                                         const char* callerName, uint32_t resourceHandle);
+    static VkResult waitForInternalFence(const VulkanDispatch* vk, VkDevice device, VkFence fence,
+                                         const char* callerName, uint32_t resourceHandle,
+                                         uint64_t initialTimeoutNs, uint64_t retryTimeoutNs,
+                                         uint32_t maxRetries);
+
     bool isYcbcrEmulationEnabled() const;
 
     bool isEtc2EmulationEnabled() const;
@@ -646,6 +657,9 @@ class VkEmulation {
     bool updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, uint32_t x, uint32_t y,
                                           uint32_t w, uint32_t h, const void* pixels,
                                           size_t inputPixelsSize) REQUIRES(mMutex);
+
+    VkResult waitAndResetCommandBufferFenceLocked(const char* callerName, uint32_t resourceHandle)
+        REQUIRES(mMutex);
 
     std::tuple<VkCommandBuffer, VkFence> allocateQueueTransferCommandBufferLocked() REQUIRES(mMutex);
 
