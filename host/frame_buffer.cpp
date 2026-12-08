@@ -23,6 +23,7 @@
 #endif
 #include <time.h>
 
+#include <condition_variable>
 #include <iomanip>
 #include <mutex>
 #include <optional>
@@ -842,7 +843,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
          bool useSubWindow);
 
     bool removeSubWindow_locked();
-    void cleanupGuestProcess(uint64_t puid, const GuestProcessResources* guestProcessResources);
+    void cleanupGuestProcess(uint64_t puid, std::shared_ptr<GuestProcessResources> processResources,
+                             uint32_t attempt = 0);
     // Returns the set of ColorBuffers destroyed (for further cleanup)
     std::vector<HandleType> cleanupProcGLObjects_locked(uint64_t puid, bool forced = false);
 
@@ -1030,17 +1032,19 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
         ProcessCleanupThread()
             : mCleanupWorker(
                   []() { GFXSTREAM_TRACE_NAME_THREAD("Gfxstream Process Cleanup Worker"); },
-                  [](Cmd cmd) {
+                  [this](Cmd cmd) {
                       using gfxstream::base::WorkerProcessingResult;
                       struct {
+                          ProcessCleanupThread* self;
                           WorkerProcessingResult operator()(GenericCleanup work) {
                               work();
+                              self->onCleanupFinished();
                               return WorkerProcessingResult::Continue;
                           }
                           WorkerProcessingResult operator()(Exit) {
                               return WorkerProcessingResult::Stop;
                           }
-                      } visitor;
+                      } visitor{this};
                       return std::visit(visitor, std::move(cmd));
                   }) {
             mCleanupWorker.start();
@@ -1049,17 +1053,43 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
         ~ProcessCleanupThread() { stop(); }
 
         void enqueueCleanup(GenericCleanup command) {
+            std::lock_guard<std::mutex> lock(mPendingMutex);
+            if (mStopping) {
+                return;
+            }
+            ++mPendingCleanups;
             mCleanupWorker.enqueue(std::move(command));
         }
 
         void stop() {
-            mCleanupWorker.enqueue(Exit{});
+            {
+                std::lock_guard<std::mutex> lock(mPendingMutex);
+                if (!mStopping) {
+                    mStopping = true;
+                    mCleanupWorker.enqueue(Exit{});
+                }
+            }
             mCleanupWorker.join();
+            {
+                std::lock_guard<std::mutex> lock(mPendingMutex);
+                mPendingCleanups = 0;
+                mStopped = true;
+            }
+            mPendingCv.notify_all();
         }
 
         bool waitForCleanup(
             std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
-            return mCleanupWorker.waitQueuedItems(timeout);
+            std::unique_lock<std::mutex> lock(mPendingMutex);
+            auto drained = [this]() {
+                gfxstream::base::ScopedLockAssertion lockAssertion(mPendingMutex);
+                return mPendingCleanups == 0 || mStopped;
+            };
+            if (timeout.has_value()) {
+                return mPendingCv.wait_for(lock, *timeout, drained);
+            }
+            mPendingCv.wait(lock, drained);
+            return true;
         }
 
        private:
@@ -1067,6 +1097,24 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
         using Cmd = std::variant<GenericCleanup, Exit>;
         DISALLOW_COPY_AND_ASSIGN(ProcessCleanupThread);
 
+        void onCleanupFinished() {
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lock(mPendingMutex);
+                if (mPendingCleanups > 0 && --mPendingCleanups == 0) {
+                    notify = true;
+                }
+            }
+            if (notify) {
+                mPendingCv.notify_all();
+            }
+        }
+
+        std::mutex mPendingMutex;
+        std::condition_variable mPendingCv;
+        size_t mPendingCleanups GUARDED_BY(mPendingMutex) = 0;
+        bool mStopping GUARDED_BY(mPendingMutex) = false;
+        bool mStopped GUARDED_BY(mPendingMutex) = false;
         gfxstream::base::WorkerThread<Cmd> mCleanupWorker;
     };
     ProcessCleanupThread m_processCleanupThread;
@@ -1617,6 +1665,7 @@ FrameBuffer::Impl::Impl(FrameBuffer* framebuffer, int p_width, int p_height,
 }
 
 FrameBuffer::Impl::~Impl() {
+    m_shuttingDown = true;
     m_processCleanupThread.stop();
 
     AutoLock fbLock(m_lock);
@@ -2549,8 +2598,8 @@ void FrameBuffer::Impl::signalGuestProcessDead(uint64_t puid) {
         processResources->setGuestProcessDead(true);
     }
 
-    enqueueAsyncCleanup([this, puid, processResources = std::move(processResources)]() {
-        this->cleanupGuestProcess(puid, processResources.get());
+    enqueueAsyncCleanup([this, puid, processResources = std::move(processResources)]() mutable {
+        this->cleanupGuestProcess(puid, std::move(processResources), /*attempt=*/0);
     });
 }
 
@@ -2564,23 +2613,54 @@ bool FrameBuffer::Impl::waitForAllPendingCleanups(
 }
 
 void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
-                                            const GuestProcessResources* guestProcessResources) {
-    bool renderThreadWithThisPuidExists = false;
+                                            std::shared_ptr<GuestProcessResources> processResources,
+                                            uint32_t attempt) {
+    static constexpr auto kWaitSlice = std::chrono::seconds(2);
+    static constexpr uint32_t kMaxRetries = 10;
+    static constexpr uint64_t kPollIntervalUs = 10000;
 
-    do {
-        renderThreadWithThisPuidExists = false;
+    const GuestProcessResources* guestProcessResources = processResources.get();
+    const auto hasRenderThreadForProcess = [puid, guestProcessResources]() {
+        bool exists = false;
         RenderThreadInfo::forAllRenderThreadInfos(
-            [puid, guestProcessResources, &renderThreadWithThisPuidExists](RenderThreadInfo* i) {
+            [puid, guestProcessResources, &exists](RenderThreadInfo* i) {
                 if ((guestProcessResources && i->m_processResources)
                         ? (i->m_processResources.get() == guestProcessResources)
                         : (i->m_puid == puid)) {
-                    renderThreadWithThisPuidExists = true;
+                    exists = true;
                 }
             });
-        if (renderThreadWithThisPuidExists && !m_shuttingDown) {
-            gfxstream::base::sleepUs(10000);
+        return exists;
+    };
+
+    const auto deadline = std::chrono::steady_clock::now() + kWaitSlice;
+    bool renderThreadWithThisPuidExists = hasRenderThreadForProcess();
+    while (renderThreadWithThisPuidExists && !m_shuttingDown &&
+           std::chrono::steady_clock::now() < deadline) {
+        gfxstream::base::sleepUs(kPollIntervalUs);
+        renderThreadWithThisPuidExists = hasRenderThreadForProcess();
+    }
+
+    if (renderThreadWithThisPuidExists && !m_shuttingDown) {
+        if (attempt < kMaxRetries) {
+            GFXSTREAM_ERROR(
+                "cleanupGuestProcess: RenderThread for puid %" PRIu64
+                " still alive after attempt %u/%u; requeuing cleanup so other processes are not "
+                "blocked.",
+                puid, attempt + 1, kMaxRetries + 1);
+            enqueueAsyncCleanup([this, puid, processResources = std::move(processResources),
+                                 nextAttempt = attempt + 1]() mutable {
+                this->cleanupGuestProcess(puid, std::move(processResources), nextAttempt);
+            });
+        } else {
+            GFXSTREAM_ERROR(
+                "cleanupGuestProcess: RenderThread for puid %" PRIu64
+                " still alive after %u attempts; abandoning cleanup to prevent permanent worker "
+                "wedge or use-after-free.",
+                puid, kMaxRetries + 1);
         }
-    } while (renderThreadWithThisPuidExists && !m_shuttingDown);
+        return;
+    }
 
     AutoLock mutex(m_lock);
 

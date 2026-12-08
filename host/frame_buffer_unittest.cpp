@@ -2634,6 +2634,112 @@ TEST_F(FrameBufferTest, ReusePuidBeforeAsyncCleanupCompletes) {
     EXPECT_TRUE(secondCleanupRan);
 }
 
+TEST_F(FrameBufferTest, StuckRenderThreadDoesNotBlockOtherGuestProcessCleanup) {
+    const uint64_t stuckPuid = 101;
+    const uint64_t healthyPuid = 102;
+    mFb->createGraphicsProcessResources(stuckPuid);
+    mFb->createGraphicsProcessResources(healthyPuid);
+
+    auto stuckResources = mFb->getProcessResources(stuckPuid);
+    auto healthyResources = mFb->getProcessResources(healthyPuid);
+    ASSERT_NE(nullptr, stuckResources);
+    ASSERT_NE(nullptr, healthyResources);
+
+    std::promise<void> healthyCleanupPromise;
+    std::future<void> healthyCleanupFuture = healthyCleanupPromise.get_future();
+    int healthyKey = 1;
+    mRenderThreadInfo->setPuid(healthyPuid);
+    mRenderThreadInfo->setProcessResources(healthyResources);
+    mFb->registerProcessCleanupCallback(&healthyKey, healthyPuid,
+                                        [&]() { healthyCleanupPromise.set_value(); });
+
+    std::promise<void> stuckCleanupPromise;
+    std::future<void> stuckCleanupFuture = stuckCleanupPromise.get_future();
+    std::atomic<bool> stuckCleanupRan{false};
+    int stuckKey = 2;
+    mRenderThreadInfo->setPuid(stuckPuid);
+    mRenderThreadInfo->setProcessResources(stuckResources);
+    mFb->registerProcessCleanupCallback(&stuckKey, stuckPuid, [&]() {
+        stuckCleanupRan.store(true);
+        stuckCleanupPromise.set_value();
+    });
+
+    // Signal stuckPuid dead first while mRenderThreadInfo still keeps its RenderThread alive,
+    // then signal healthyPuid dead behind it on m_processCleanupThread.
+    mFb->signalGuestProcessDead(stuckPuid);
+    mFb->signalGuestProcessDead(healthyPuid);
+
+    // healthyPuid cleanup must run after stuckPuid's bounded wait slice requeues it, without
+    // prematurely running stuckPuid's cleanup while its RenderThreadInfo is still live.
+    ASSERT_EQ(std::future_status::ready, healthyCleanupFuture.wait_for(std::chrono::seconds(6)));
+    EXPECT_FALSE(stuckCleanupRan.load());
+
+    // Once stuckPuid's RenderThreadInfo exits, the requeued cleanup runs and completes.
+    mRenderThreadInfo->setProcessResources(nullptr);
+    mRenderThreadInfo->setPuid(0);
+    ASSERT_EQ(std::future_status::ready, stuckCleanupFuture.wait_for(std::chrono::seconds(6)));
+    EXPECT_TRUE(stuckCleanupRan.load());
+    EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(2)));
+}
+
+TEST_F(FrameBufferTest, WaitForAllPendingCleanupsDoesNotReturnTrueWhileCleanupRequeued) {
+    const uint64_t stuckPuid = 103;
+    mFb->createGraphicsProcessResources(stuckPuid);
+    auto stuckResources = mFb->getProcessResources(stuckPuid);
+    ASSERT_NE(nullptr, stuckResources);
+
+    std::promise<void> stuckCleanupPromise;
+    std::future<void> stuckCleanupFuture = stuckCleanupPromise.get_future();
+    std::atomic<bool> stuckCleanupRan{false};
+    int stuckKey = 3;
+    mRenderThreadInfo->setPuid(stuckPuid);
+    mRenderThreadInfo->setProcessResources(stuckResources);
+    mFb->registerProcessCleanupCallback(&stuckKey, stuckPuid, [&]() {
+        stuckCleanupRan.store(true);
+        stuckCleanupPromise.set_value();
+    });
+
+    mFb->signalGuestProcessDead(stuckPuid);
+
+    // While stuckPuid's RenderThread is still alive, waitForAllPendingCleanups(4s) must time out
+    // (return false) rather than returning true when attempt 0 requeues attempt 1 behind the
+    // WorkerThread sync sentinel.
+    const bool drainedWhileStuck = mFb->waitForAllPendingCleanups(std::chrono::seconds(4));
+    EXPECT_FALSE(drainedWhileStuck);
+    EXPECT_FALSE(stuckCleanupRan.load());
+
+    mRenderThreadInfo->setProcessResources(nullptr);
+    mRenderThreadInfo->setPuid(0);
+    ASSERT_EQ(std::future_status::ready, stuckCleanupFuture.wait_for(std::chrono::seconds(6)));
+    EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(2)));
+}
+
+TEST_F(FrameBufferTest, FinalizeWhileStuckCleanupActiveStopsCleanlyWithoutHanging) {
+    const uint64_t stuckPuid = 104;
+    mFb->createGraphicsProcessResources(stuckPuid);
+    auto stuckResources = mFb->getProcessResources(stuckPuid);
+    ASSERT_NE(nullptr, stuckResources);
+
+    mRenderThreadInfo->setPuid(stuckPuid);
+    mRenderThreadInfo->setProcessResources(stuckResources);
+    mFb->signalGuestProcessDead(stuckPuid);
+
+    // Give the cleanup worker a moment to enter its wait slice while mRenderThreadInfo is still
+    // attached, then finalize FrameBuffer and verify teardown completes promptly without wedging.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto start = std::chrono::steady_clock::now();
+    FrameBuffer::finalize();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    mFb = nullptr;
+    mRenderThreadInfo->setProcessResources(nullptr);
+    mRenderThreadInfo->setPuid(0);
+    delete mRenderThreadInfo;
+    mRenderThreadInfo = nullptr;
+
+    EXPECT_LT(elapsed, std::chrono::seconds(3));
+}
+
+
 TEST_F(FrameBufferTest, HeadlessPostAndDrainRenderThreadSurfaces) {
     if (!mFb->hasEmulationGl()) {
         GTEST_SKIP() << "GL emulation not enabled.";
