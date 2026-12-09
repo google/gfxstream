@@ -18621,24 +18621,40 @@ TEST_F(VkDecoderGlobalStateDirectMapTest, SnapshotLoadReplayTearsDownStaleMappin
     mBoxedInstance = reinterpret_cast<VkInstance>(snap.instRaw);
 
     // During load(), mem1's stale mapping was torn down (replaying the missing DEALLOCATE_BLOCK)
-    // before mem2 was mapped at the same GPA.
+    // before mem2 was mapped at the same GPA. Real Vulkan drivers (e.g. SwiftShader) may return
+    // non-page-aligned host pointers, causing a pageSize allocation to span 2 * pageSize once
+    // page-aligned.
     const VkDeviceMemory mem1Unboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(mem1Raw));
     const VkDeviceMemory mem2Unboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(mem2Raw));
+    const uintptr_t mem1Ptr =
+        reinterpret_cast<uintptr_t>(mState->getMappedHostPointer(mem1Unboxed));
+    ASSERT_NE(0u, mem1Ptr);
+    const uint64_t mem1Size = mState->getDeviceMemorySize(mem1Unboxed);
+    const uintptr_t mem1PageOffset = mem1Ptr & static_cast<uintptr_t>(pageSize - 1);
+    void* const expectedMem1AlignedHva = reinterpret_cast<void*>(mem1Ptr - mem1PageOffset);
+    const uint64_t expectedMem1Size =
+        (mem1Size + static_cast<uint64_t>(mem1PageOffset) + pageSize - 1) & ~(pageSize - 1);
     const uintptr_t mem2Ptr = reinterpret_cast<uintptr_t>(mState->getMappedHostPointer(mem2Unboxed));
     ASSERT_NE(0u, mem2Ptr);
-    void* const expectedMem2AlignedHva =
-        reinterpret_cast<void*>(mem2Ptr & ~static_cast<uintptr_t>(pageSize - 1));
+    const uint64_t mem2Size = mState->getDeviceMemorySize(mem2Unboxed);
+    const uintptr_t mem2PageOffset = mem2Ptr & static_cast<uintptr_t>(pageSize - 1);
+    void* const expectedMem2AlignedHva = reinterpret_cast<void*>(mem2Ptr - mem2PageOffset);
+    const uint64_t expectedMem2Size =
+        (mem2Size + static_cast<uint64_t>(mem2PageOffset) + pageSize - 1) & ~(pageSize - 1);
 
     const auto events = recorder.snapshot();
     ASSERT_EQ(3u, events.size());
     EXPECT_EQ("map", events[0].kind);
     EXPECT_EQ(kGpa, events[0].gpa);
+    EXPECT_EQ(expectedMem1AlignedHva, events[0].hva);
+    EXPECT_EQ(expectedMem1Size, events[0].size);
     EXPECT_EQ("unmap", events[1].kind);
     EXPECT_EQ(kGpa, events[1].gpa);
-    EXPECT_EQ(pageSize, events[1].size);
+    EXPECT_EQ(events[0].size, events[1].size);
     EXPECT_EQ("map", events[2].kind);
     EXPECT_EQ(kGpa, events[2].gpa);
     EXPECT_EQ(expectedMem2AlignedHva, events[2].hva);
+    EXPECT_EQ(expectedMem2Size, events[2].size);
 
     // Freeing the stale mem1 must not touch mem2's live mapping.
     mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, mem1Unboxed,
@@ -18809,17 +18825,22 @@ TEST_F(VkDecoderGlobalStateDirectMapTest, RejectedMapLeavesOverlappingMappingsUn
 
     const uint64_t pageSize = gfxstream::host::get_gfxstream_guest_page_size();
     constexpr uint64_t kGpa = 0x8a00'0000ULL;
+    // Real Vulkan drivers (e.g. SwiftShader) may return non-page-aligned host pointers, causing a
+    // pageSize allocation to span up to 2 * pageSize once page-aligned. Place memB at
+    // kGpa + 2 * pageSize so memA and memB never overlap during recording or replay regardless of
+    // host pointer alignment, and size memC to 3 * pageSize so it always overlaps both.
+    const uint64_t kGpaB = kGpa + 2 * pageSize;
 
     // Record in exact timestamp order:
-    // alloc(memA), map(memA, kGpa), alloc(memB), map(memB, kGpa + pageSize),
-    // [guest DEALLOCATE_BLOCK both - unrecorded], alloc(memC, 2*pageSize), map(memC, kGpa).
+    // alloc(memA), map(memA, kGpa), alloc(memB), map(memB, kGpaB),
+    // [guest DEALLOCATE_BLOCK both - unrecorded], alloc(memC, 3*pageSize), map(memC, kGpa).
     const uint64_t memARaw = snap.allocateMemory(pageSize);
     ASSERT_EQ(VK_SUCCESS, snap.mapDirect(memARaw, kGpa));
     const uint64_t memBRaw = snap.allocateMemory(pageSize);
-    ASSERT_EQ(VK_SUCCESS, snap.mapDirect(memBRaw, kGpa + pageSize));
+    ASSERT_EQ(VK_SUCCESS, snap.mapDirect(memBRaw, kGpaB));
     get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa);
-    get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpa + pageSize);
-    const uint64_t memCRaw = snap.allocateMemory(2 * pageSize);
+    get_gfxstream_address_space_ops().run_deallocation_callbacks(kGpaB);
+    const uint64_t memCRaw = snap.allocateMemory(3 * pageSize);
     ASSERT_EQ(VK_SUCCESS, snap.mapDirect(memCRaw, kGpa));
 
     gfxstream::host::MemStream snapshotStream;
@@ -18831,7 +18852,7 @@ TEST_F(VkDecoderGlobalStateDirectMapTest, RejectedMapLeavesOverlappingMappingsUn
     mBoxedInstance = VK_NULL_HANDLE;
 
     recorder.clear();
-    block.blockGpa = kGpa + pageSize;
+    block.blockGpa = kGpaB;
     block.devRaw = snap.devRaw;
     block.memBRaw = memBRaw;
     block.inReplayLoad = true;
@@ -18865,7 +18886,7 @@ TEST_F(VkDecoderGlobalStateDirectMapTest, RejectedMapLeavesOverlappingMappingsUn
 
     // memA's mapping must still be live: freeing memA unmaps kGpa once.
     EXPECT_EQ(0, recorder.unmapCountAt(kGpa));
-    EXPECT_EQ(1, recorder.unmapCountAt(kGpa + pageSize));
+    EXPECT_EQ(1, recorder.unmapCountAt(kGpaB));
     const VkDeviceMemory memAUnboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(memARaw));
     const VkDeviceMemory memCUnboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(memCRaw));
     mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, memAUnboxed,
@@ -20142,6 +20163,86 @@ TEST_F(VkDecoderGlobalStateDirectMapTest, ConcurrentFreeMemorySyncWaitsForDriver
 
     EXPECT_EQ(VK_SUCCESS, syncRes);
     EXPECT_TRUE(syncFreeSawDriverFreeDone.load());
+}
+
+TEST_F(VkDecoderGlobalStateDirectMapTest, UnalignedHostPointerSpansExtraPageAndEnforcesOverlap) {
+    DirectMapEventRecorder recorder;
+    sRecorder = &recorder;
+    gfxstream_vm_ops vmOps = get_gfxstream_vm_operations();
+    vmOps.map_user_memory = [](uint64_t gpa, void* hva, uint64_t size) {
+        sRecorder->record("map", gpa, hva, size);
+    };
+    vmOps.unmap_user_memory = [](uint64_t gpa, uint64_t size) {
+        sRecorder->record("unmap", gpa, nullptr, size);
+    };
+    address_space_device_control_ops asOps = get_gfxstream_address_space_ops();
+    asOps.control_get_hw_funcs = getNewCleanupPathHwFuncs;
+    ScopedGfxstreamVmAndAsOps opsGuard(vmOps, &asOps);
+
+    initGlobalState(/*glDirectMemEnabled=*/true);
+    createInstanceAndPhysDev();
+    createMockedDevice();
+
+    const uint64_t pageSize = gfxstream::host::get_gfxstream_guest_page_size();
+    constexpr uintptr_t kHostBase = sizeof(uintptr_t) >= 8
+                                        ? static_cast<uintptr_t>(0x7fb4'0000'0000ULL)
+                                        : static_cast<uintptr_t>(0x3400'0000ULL);
+    constexpr uintptr_t kSubPageOffset = 0x240;
+    constexpr uint64_t kGpa = 0x9500'0000ULL;
+
+    // A pageSize allocation at a non-page-aligned host VA spans 2 * pageSize once page-aligned.
+    DirectMapMockMem unalignedMem = allocateMockMemory(
+        mBoxedDevice, pageSize, reinterpret_cast<void*>(kHostBase + kSubPageOffset));
+    DirectMapMockMem adjacentMem =
+        allocateMockMemory(mBoxedDevice, pageSize, reinterpret_cast<void*>(kHostBase + 0x10000));
+
+    uint64_t addr = kGpa;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                              unalignedMem.unboxed, &addr));
+    EXPECT_EQ(static_cast<uint64_t>(kSubPageOffset), addr);
+
+    // Mapping at kGpa + pageSize overlaps the second page of unalignedMem and must be rejected.
+    uint64_t overlappingAddr = kGpa + pageSize;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                                               &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                               adjacentMem.unboxed, &overlappingAddr));
+
+    // Mapping at kGpa + 2 * pageSize lies strictly past unalignedMem's 2-page span and succeeds.
+    uint64_t nonOverlappingAddr = kGpa + 2 * pageSize;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                              adjacentMem.unboxed, &nonOverlappingAddr));
+    EXPECT_EQ(0ULL, nonOverlappingAddr);
+
+    freeMockMemory(mBoxedDevice, unalignedMem);
+    freeMockMemory(mBoxedDevice, adjacentMem);
+
+    const auto events = recorder.snapshot();
+    int unalignedMapCount = 0;
+    int unalignedUnmapCount = 0;
+    int adjacentMapCount = 0;
+    int adjacentUnmapCount = 0;
+    for (const auto& e : events) {
+        if (e.kind == "map" && e.gpa == kGpa) {
+            ++unalignedMapCount;
+            EXPECT_EQ(reinterpret_cast<void*>(kHostBase), e.hva);
+            EXPECT_EQ(2 * pageSize, e.size);
+        } else if (e.kind == "unmap" && e.gpa == kGpa) {
+            ++unalignedUnmapCount;
+            EXPECT_EQ(2 * pageSize, e.size);
+        } else if (e.kind == "map" && e.gpa == kGpa + 2 * pageSize) {
+            ++adjacentMapCount;
+            EXPECT_EQ(pageSize, e.size);
+        } else if (e.kind == "unmap" && e.gpa == kGpa + 2 * pageSize) {
+            ++adjacentUnmapCount;
+            EXPECT_EQ(pageSize, e.size);
+        }
+    }
+    EXPECT_EQ(1, unalignedMapCount);
+    EXPECT_EQ(1, unalignedUnmapCount);
+    EXPECT_EQ(1, adjacentMapCount);
+    EXPECT_EQ(1, adjacentUnmapCount);
 }
 
 }  // namespace
