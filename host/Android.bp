@@ -55,7 +55,6 @@ gfxstream_backend_static_deps = [
     "libgfxstream_host_address_space",
     "libgfxstream_host_common",
     "libgfxstream_host_compressedtextures",
-    "libgfxstream_host_compressedtextures",
     "libgfxstream_host_decoder_common",
     "libgfxstream_host_features",
     "libgfxstream_host_gl_server",
@@ -163,6 +162,7 @@ cc_defaults {
             whole_static_libs: gfxstream_backend_snapshot_static_deps,
         },
         android: {
+            version_script: "gfxstream_backend.map.txt",
             shared_libs: [
                 "libnativewindow",
             ],
