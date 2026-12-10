@@ -398,6 +398,7 @@ class VkDecoderGlobalState::Impl {
         mImageViewInfo.clear();
         mBufferViewInfo.clear();
         mEventInfo.clear();
+        mQueryPoolInfo.clear();
         mSamplerInfo.clear();
         mCommandBufferInfo.clear();
         mCommandPoolInfo.clear();
@@ -5275,6 +5276,11 @@ class VkDecoderGlobalState::Impl {
     void destroyEventWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
                                        VkEvent event, EventInfo& eventInfo) {
         deviceDispatch->vkDestroyEvent(device, event, nullptr);
+    }
+
+    void destroyQueryPoolWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
+                                           VkQueryPool queryPool, QueryPoolInfo&) {
+        deviceDispatch->vkDestroyQueryPool(device, queryPool, nullptr);
     }
 
     void destroySamplerLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkSampler sampler)
@@ -12073,6 +12079,59 @@ class VkDecoderGlobalState::Impl {
         mEventInfo.erase(event);
     }
 
+    VkResult on_vkCreateQueryPool(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                  Boxed<VkDevice> boxed_device,
+                                  const VkQueryPoolCreateInfo* pCreateInfo,
+                                  const VkAllocationCallbacks*, VkQueryPool* pQueryPool) {
+        auto device = unbox_VkDevice(boxed_device);
+        auto deviceDispatch = dispatch_VkDevice(boxed_device);
+
+        VkResult result =
+            deviceDispatch->vkCreateQueryPool(device, pCreateInfo, nullptr, pQueryPool);
+        if (result != VK_SUCCESS) {
+            return result;
+        }
+
+        std::lock_guard<std::mutex> lock(mMutex);
+
+        VALIDATE_NEW_HANDLE_INFO_ENTRY(mQueryPoolInfo, *pQueryPool);
+        auto& queryPoolInfo = mQueryPoolInfo[*pQueryPool];
+        queryPoolInfo.device = device;
+        queryPoolInfo.boxed = new_boxed_non_dispatchable_VkQueryPool(*pQueryPool);
+        *pQueryPool = queryPoolInfo.boxed.value();
+
+        return result;
+    }
+
+    void destroyQueryPoolLocked(VkDevice device, VulkanDispatch* deviceDispatch,
+                                VkQueryPool queryPool) REQUIRES(mMutex) {
+        auto queryPoolInfoIt = mQueryPoolInfo.find(queryPool);
+        if (queryPoolInfoIt == mQueryPoolInfo.end()) return;
+        auto& queryPoolInfo = queryPoolInfoIt->second;
+        if (queryPoolInfo.device != device) {
+            GFXSTREAM_ERROR(
+                "%s: refusing to destroy VkQueryPool:%p owned by VkDevice:%p through "
+                "mismatched VkDevice:%p",
+                __func__, queryPool, queryPoolInfo.device, device);
+            return;
+        }
+
+        destroyQueryPoolWithExclusiveInfo(device, deviceDispatch, queryPool, queryPoolInfo);
+
+        mQueryPoolInfo.erase(queryPoolInfoIt);
+    }
+
+    void on_vkDestroyQueryPool(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                               Boxed<VkDevice> boxed_device, VkQueryPool queryPool,
+                               const VkAllocationCallbacks*) {
+        if (queryPool == VK_NULL_HANDLE) return;
+        auto device = unbox_VkDevice(boxed_device);
+        auto deviceDispatch = dispatch_VkDevice(boxed_device);
+
+        std::lock_guard<std::mutex> lock(mMutex);
+        destroyQueryPoolLocked(device, deviceDispatch, queryPool);
+    }
+
     VkResult on_vkCreateFramebuffer(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                                     Boxed<VkDevice> boxed_device,
                                     const VkFramebufferCreateInfo* pCreateInfo,
@@ -14547,6 +14606,7 @@ class VkDecoderGlobalState::Impl {
         extractInfosWithDeviceInto(device, mRenderPassInfo, deviceObjects.renderPasses);
         extractInfosWithDeviceInto(device, mSamplerInfo, deviceObjects.samplers);
         extractInfosWithDeviceInto(device, mEventInfo, deviceObjects.events);
+        extractInfosWithDeviceInto(device, mQueryPoolInfo, deviceObjects.queryPools);
         extractInfosWithDeviceInto(device, mSemaphoreInfo, deviceObjects.semaphores);
         extractInfosWithDeviceInto(device, mShaderModuleInfo, deviceObjects.shaderModules);
         extractInfosWithDeviceInto(device, mSamplerYcbcrConversionInfo, deviceObjects.samplerYcbcrConversions);
@@ -14688,6 +14748,12 @@ class VkDecoderGlobalState::Impl {
                 destroyCommandPoolWithExclusiveInfo(device, deviceDispatch, commandPool,
                                                     commandPoolInfo, deviceObjects.commandBuffers);
                 delete_VkCommandPool(commandPoolInfo.boxed);
+            }
+
+            LOG_CALLS_VERBOSE("%s: %zu queryPools.", __func__, deviceObjects.queryPools.size());
+            for (auto& [queryPool, queryPoolInfo] : deviceObjects.queryPools) {
+                destroyQueryPoolWithExclusiveInfo(device, deviceDispatch, queryPool, queryPoolInfo);
+                delete_VkQueryPool(queryPoolInfo.boxed);
             }
 
             LOG_CALLS_VERBOSE("%s: %zu descriptorUpdateTemplates.", __func__,
@@ -15025,6 +15091,7 @@ class VkDecoderGlobalState::Impl {
     std::unordered_map<VkRenderPass, RenderPassInfo> mRenderPassInfo GUARDED_BY(mMutex);
     std::unordered_map<VkSampler, SamplerInfo> mSamplerInfo GUARDED_BY(mMutex);
     std::unordered_map<VkEvent, EventInfo> mEventInfo GUARDED_BY(mMutex);
+    std::unordered_map<VkQueryPool, QueryPoolInfo> mQueryPoolInfo GUARDED_BY(mMutex);
     std::unordered_map<VkSemaphore, SemaphoreInfo> mSemaphoreInfo GUARDED_BY(mMutex);
     std::unordered_map<VkShaderModule, ShaderModuleInfo> mShaderModuleInfo GUARDED_BY(mMutex);
     std::unordered_map<VkSamplerYcbcrConversion, SamplerYcbcrConversionInfo> mSamplerYcbcrConversionInfo GUARDED_BY(mMutex);
@@ -16586,6 +16653,24 @@ void VkDecoderGlobalState::on_vkDestroyEvent(gfxstream::base::BumpPool* pool,
                                              VkDevice boxed_device, VkEvent event,
                                              const VkAllocationCallbacks*) {
     mImpl->on_vkDestroyEvent(pool, apiCallHandle, Boxed<VkDevice>(boxed_device), event, nullptr);
+}
+
+VkResult VkDecoderGlobalState::on_vkCreateQueryPool(gfxstream::base::BumpPool* pool,
+                                                    VkSnapshotApiCallHandle apiCallHandle,
+                                                    VkDevice boxed_device,
+                                                    const VkQueryPoolCreateInfo* pCreateInfo,
+                                                    const VkAllocationCallbacks*,
+                                                    VkQueryPool* pQueryPool) {
+    return mImpl->on_vkCreateQueryPool(pool, apiCallHandle, Boxed<VkDevice>(boxed_device),
+                                       pCreateInfo, nullptr, pQueryPool);
+}
+
+void VkDecoderGlobalState::on_vkDestroyQueryPool(gfxstream::base::BumpPool* pool,
+                                                 VkSnapshotApiCallHandle apiCallHandle,
+                                                 VkDevice boxed_device, VkQueryPool queryPool,
+                                                 const VkAllocationCallbacks*) {
+    mImpl->on_vkDestroyQueryPool(pool, apiCallHandle, Boxed<VkDevice>(boxed_device), queryPool,
+                                 nullptr);
 }
 
 void VkDecoderGlobalState::on_vkQueueHostSyncGOOGLE(gfxstream::base::BumpPool* pool,

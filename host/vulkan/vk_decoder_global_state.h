@@ -931,6 +931,15 @@ class VkDecoderGlobalState {
     VkResult on_vkResetEvent(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
                              VkDevice device, VkEvent event);
 
+    VkResult on_vkCreateQueryPool(gfxstream::base::BumpPool* pool,
+                                  VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                  const VkQueryPoolCreateInfo* pCreateInfo,
+                                  const VkAllocationCallbacks* pAllocator,
+                                  VkQueryPool* pQueryPool);
+    void on_vkDestroyQueryPool(gfxstream::base::BumpPool* pool,
+                               VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                               VkQueryPool queryPool, const VkAllocationCallbacks* pAllocator);
+
     VkResult on_vkCreateFramebuffer(gfxstream::base::BumpPool* pool,
                                     VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
                                     const VkFramebufferCreateInfo* pCreateInfo,

@@ -1257,6 +1257,16 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, DeviceCleanupDeletesAllExtrac
     ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateFramebuffer(&mPool, kInvalidSnapshotApiCallHandle,
                                                          mBoxedDevice, &fbCi, nullptr, &boxedFb));
 
+    const VkQueryPoolCreateInfo queryPoolCi = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 2,
+    };
+    VkQueryPool boxedQueryPool = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateQueryPool(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedDevice, &queryPoolCi, nullptr,
+                                                       &boxedQueryPool));
+
     // Destroy the device directly without destroying its child objects first;
     // extractDeviceAndDependenciesLocked + destroyDeviceObjects must release
     // every extracted child object and its boxed handle.
@@ -1279,6 +1289,7 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, DeviceCleanupDeletesAllExtrac
     EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkPipelineLayout>(boxedLayout)));
     EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkFramebuffer>(boxedFb)));
     EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkRenderPass>(boxedRp)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkQueryPool>(boxedQueryPool)));
     EXPECT_EQ(1, cmdBufOrder.use_count());
     EXPECT_EQ(baselineBeforeDevice, sBoxedHandleManager.getHandlesCount());
 }
@@ -1332,13 +1343,25 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, InstanceCleanupDestroysLostDe
                                                       mBoxedDevice, &memAllocInfo, nullptr,
                                                       &boxedMem));
 
+    const VkQueryPoolCreateInfo queryPoolCi = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 2,
+    };
+    VkQueryPool boxedQueryPool = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateQueryPool(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedDevice, &queryPoolCi, nullptr,
+                                                       &boxedQueryPool));
+
     struct LostCleanupState {
         PFN_vkDeviceWaitIdle realWaitIdle = nullptr;
         PFN_vkFreeMemory realFreeMemory = nullptr;
+        PFN_vkDestroyQueryPool realDestroyQueryPool = nullptr;
         PFN_vkDestroyDevice realDestroyDevice = nullptr;
         PFN_vkDestroyInstance realDestroyInstance = nullptr;
         int nextOrder = 1;
         int freeMemoryOrder = 0;
+        int destroyQueryPoolOrder = 0;
         int destroyDeviceOrder = 0;
         int destroyInstanceOrder = 0;
     };
@@ -1352,6 +1375,7 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, InstanceCleanupDestroysLostDe
     ASSERT_NE(instanceVk, nullptr);
     state.realWaitIdle = deviceVk->vkDeviceWaitIdle;
     state.realFreeMemory = deviceVk->vkFreeMemory;
+    state.realDestroyQueryPool = deviceVk->vkDestroyQueryPool;
     state.realDestroyDevice =
         deviceVk->vkDestroyDevice ? deviceVk->vkDestroyDevice : mVk->vkDestroyDevice;
     state.realDestroyInstance =
@@ -1368,6 +1392,13 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, InstanceCleanupDestroysLostDe
         sState->freeMemoryOrder = sState->nextOrder++;
         if (sState->realFreeMemory) {
             sState->realFreeMemory(dev, mem, alloc);
+        }
+    };
+    deviceVk->vkDestroyQueryPool = [](VkDevice dev, VkQueryPool queryPool,
+                                      const VkAllocationCallbacks* alloc) {
+        sState->destroyQueryPoolOrder = sState->nextOrder++;
+        if (sState->realDestroyQueryPool) {
+            sState->realDestroyQueryPool(dev, queryPool, alloc);
         }
     };
     deviceVk->vkDestroyDevice = [](VkDevice dev, const VkAllocationCallbacks* alloc) {
@@ -1391,7 +1422,9 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, InstanceCleanupDestroysLostDe
     sState = nullptr;
 
     EXPECT_GT(state.freeMemoryOrder, 0);
+    EXPECT_GT(state.destroyQueryPoolOrder, 0);
     EXPECT_GT(state.destroyDeviceOrder, state.freeMemoryOrder);
+    EXPECT_GT(state.destroyDeviceOrder, state.destroyQueryPoolOrder);
     EXPECT_GT(state.destroyInstanceOrder, state.destroyDeviceOrder);
     EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkInstance>(destroyedBoxedInstance)));
     EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDevice>(destroyedBoxedDevice)));
@@ -1399,6 +1432,7 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, InstanceCleanupDestroysLostDe
     EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkCommandBuffer>(boxedCmdBuf)));
     EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkBuffer>(boxedBuffer)));
     EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDeviceMemory>(boxedMem)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkQueryPool>(boxedQueryPool)));
     EXPECT_EQ(1, cmdBufOrder.use_count());
     EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
 }
@@ -1428,15 +1462,27 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
                                                       mBoxedDevice, &memAllocInfo, nullptr,
                                                       &boxedMem));
 
+    const VkQueryPoolCreateInfo queryPoolCi = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 2,
+    };
+    VkQueryPool boxedQueryPool = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateQueryPool(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedDevice, &queryPoolCi, nullptr,
+                                                       &boxedQueryPool));
+
     VkDevice unboxedDevice = unbox_VkDevice(Boxed<VkDevice>(mBoxedDevice));
     VkBuffer unboxedBuffer = unbox_VkBuffer(Boxed<VkBuffer>(boxedBuffer));
     VkDeviceMemory unboxedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    VkQueryPool unboxedQueryPool = unbox_VkQueryPool(Boxed<VkQueryPool>(boxedQueryPool));
 
     VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
     ASSERT_NE(deviceVk, nullptr);
     PFN_vkDeviceWaitIdle realWaitIdle = deviceVk->vkDeviceWaitIdle;
     PFN_vkDestroyBuffer realDestroyBuffer = deviceVk->vkDestroyBuffer;
     PFN_vkFreeMemory realFreeMemory = deviceVk->vkFreeMemory;
+    PFN_vkDestroyQueryPool realDestroyQueryPool = deviceVk->vkDestroyQueryPool;
     PFN_vkDestroyDevice realDestroyDevice =
         deviceVk->vkDestroyDevice ? deviceVk->vkDestroyDevice : mVk->vkDestroyDevice;
 
@@ -1447,6 +1493,9 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
         ++sDestroyCalls;
     };
     deviceVk->vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
+        ++sDestroyCalls;
+    };
+    deviceVk->vkDestroyQueryPool = [](VkDevice, VkQueryPool, const VkAllocationCallbacks*) {
         ++sDestroyCalls;
     };
     deviceVk->vkDestroyDevice = [](VkDevice, const VkAllocationCallbacks*) { ++sDestroyCalls; };
@@ -1461,11 +1510,15 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
     EXPECT_TRUE(sBoxedHandleManager.isLive(Boxed<VkDevice>(skippedBoxedDevice)));
     EXPECT_TRUE(sBoxedHandleManager.isLive(Boxed<VkBuffer>(boxedBuffer)));
     EXPECT_TRUE(sBoxedHandleManager.isLive(Boxed<VkDeviceMemory>(boxedMem)));
+    EXPECT_TRUE(sBoxedHandleManager.isLive(Boxed<VkQueryPool>(boxedQueryPool)));
 
     // Release the real Vulkan objects and boxed handles skipped above so Lavapipe and
     // sBoxedHandleManager remain leak-free.
     if (realWaitIdle) {
         (void)realWaitIdle(unboxedDevice);
+    }
+    if (realDestroyQueryPool) {
+        realDestroyQueryPool(unboxedDevice, unboxedQueryPool, nullptr);
     }
     if (realDestroyBuffer) {
         realDestroyBuffer(unboxedDevice, unboxedBuffer, nullptr);
@@ -1476,11 +1529,314 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
     if (realDestroyDevice) {
         realDestroyDevice(unboxedDevice, nullptr);
     }
+    delete_VkQueryPool(Boxed<VkQueryPool>(boxedQueryPool));
     delete_VkBuffer(Boxed<VkBuffer>(boxedBuffer));
     delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
     delete_VkQueue(Boxed<VkQueue>(skippedBoxedQueue));
     delete_VkDevice(Boxed<VkDevice>(skippedBoxedDevice));
     EXPECT_EQ(baselineBeforeDevice, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
+       DecoderQueryPoolCreateDestroyAndProcessTeardownCleanup) {
+    struct ReplyStream : public TrivialStream {
+        int writeFully(const void* buf, size_t len) override {
+            const auto* bytes = static_cast<const uint8_t*>(buf);
+            mBytes.insert(mBytes.end(), bytes, bytes + len);
+            return 0;
+        }
+        std::vector<uint8_t> mBytes;
+    };
+
+    struct QueryPoolLifecycleRecorder {
+        VulkanDispatch realVk = {};
+        PFN_vkDestroyDevice realDestroyDevice = nullptr;
+        int nextOrder = 1;
+        int destroyDeviceOrder = 0;
+        VkQueryPool lastCreatedDriverPool = VK_NULL_HANDLE;
+        std::unordered_set<uint64_t> liveDriverPools;
+        std::unordered_map<uint64_t, int> destroyOrders;
+        std::unordered_map<uint64_t, int> destroyCounts;
+
+        static uint64_t key(VkQueryPool pool) {
+            uint64_t value = 0;
+            static_assert(sizeof(pool) <= sizeof(value));
+            std::memcpy(&value, &pool, sizeof(pool));
+            return value;
+        }
+    };
+    static QueryPoolLifecycleRecorder sRecorder;
+    sRecorder = QueryPoolLifecycleRecorder{};
+
+    const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+
+    VkDecoder decoder;
+    auto resources = ProcessResources::create();
+    ASSERT_NE(resources, nullptr);
+    GfxApiLogger logger;
+    std::atomic<bool> shouldExit{false};
+    VkDecoderContext ctx = {
+        .processName = "query-pool-cleanup-test",
+        .gfxApiLogger = &logger,
+        .shouldExit = &shouldExit,
+    };
+
+    auto sendPacket = [&](uint32_t opcode,
+                          const std::function<void(VulkanStream&)>& writePayload)
+        -> std::vector<uint8_t> {
+        ReplyStream payloadIo;
+        VulkanStream payloadStream(&payloadIo, mState->getFeatures());
+        writePayload(payloadStream);
+        payloadStream.commitWrite();
+
+        const uint32_t packetLen = static_cast<uint32_t>(8 + payloadIo.mBytes.size());
+        std::vector<uint8_t> pkt(packetLen);
+        std::memcpy(pkt.data(), &opcode, 4);
+        std::memcpy(pkt.data() + 4, &packetLen, 4);
+        if (!payloadIo.mBytes.empty()) {
+            std::memcpy(pkt.data() + 8, payloadIo.mBytes.data(), payloadIo.mBytes.size());
+        }
+
+        ReplyStream replyIo;
+        const size_t consumed =
+            decoder.decode(pkt.data(), pkt.size(), &replyIo, resources.get(), ctx);
+        EXPECT_EQ(pkt.size(), consumed);
+        return replyIo.mBytes;
+    };
+
+    auto installRecorder = [&](VulkanDispatch* deviceVk) {
+        sRecorder.realVk = *deviceVk;
+        sRecorder.realDestroyDevice =
+            deviceVk->vkDestroyDevice ? deviceVk->vkDestroyDevice : mVk->vkDestroyDevice;
+        sRecorder.destroyDeviceOrder = 0;
+        sRecorder.destroyCounts.clear();
+        sRecorder.destroyOrders.clear();
+        deviceVk->vkCreateQueryPool = [](VkDevice device,
+                                         const VkQueryPoolCreateInfo* pCreateInfo,
+                                         const VkAllocationCallbacks* pAllocator,
+                                         VkQueryPool* pQueryPool) -> VkResult {
+            VkResult res =
+                sRecorder.realVk.vkCreateQueryPool(device, pCreateInfo, pAllocator, pQueryPool);
+            if (res == VK_SUCCESS) {
+                sRecorder.lastCreatedDriverPool = *pQueryPool;
+                sRecorder.liveDriverPools.insert(QueryPoolLifecycleRecorder::key(*pQueryPool));
+            }
+            return res;
+        };
+        deviceVk->vkDestroyQueryPool = [](VkDevice device, VkQueryPool queryPool,
+                                          const VkAllocationCallbacks* pAllocator) {
+            const uint64_t k = QueryPoolLifecycleRecorder::key(queryPool);
+            sRecorder.destroyOrders[k] = sRecorder.nextOrder++;
+            ++sRecorder.destroyCounts[k];
+            sRecorder.liveDriverPools.erase(k);
+            sRecorder.realVk.vkDestroyQueryPool(device, queryPool, pAllocator);
+        };
+        deviceVk->vkDestroyDevice = [](VkDevice device, const VkAllocationCallbacks* pAllocator) {
+            sRecorder.destroyDeviceOrder = sRecorder.nextOrder++;
+            sRecorder.realDestroyDevice(device, pAllocator);
+        };
+    };
+
+    const VkQueryPoolCreateInfo timestampPoolCi = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 2,
+    };
+
+    // Simulate 4 guest process lifecycles (like consecutive adb reboots):
+    // cycle 0 exercises explicit OP_vkDestroyQueryPool plus a leaked pool on teardown;
+    // cycles 1..3 leak timestamp query pools and rely on instance/device teardown cleanup.
+    for (int cycle = 0; cycle < 4; ++cycle) {
+        createInstanceAndDevice();
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        ASSERT_NE(nullptr, deviceVk);
+        installRecorder(deviceVk);
+
+        const uint64_t devRaw = Boxed<VkDevice>(mBoxedDevice).toRaw();
+
+        if (cycle == 0) {
+            auto reply = sendPacket(OP_vkCreateQueryPool, [&](VulkanStream& s) {
+                s.write(&devRaw, sizeof(devRaw));
+                marshal_VkQueryPoolCreateInfo(&s, VK_STRUCTURE_TYPE_MAX_ENUM, &timestampPoolCi);
+                s.putBe64(0);  // pAllocator
+                s.putBe64(0);  // pQueryPool
+            });
+            ASSERT_EQ(sizeof(uint64_t) + sizeof(VkResult), reply.size());
+            uint64_t boxedPoolRaw = 0;
+            VkResult res = VK_ERROR_UNKNOWN;
+            std::memcpy(&boxedPoolRaw, reply.data(), sizeof(boxedPoolRaw));
+            std::memcpy(&res, reply.data() + sizeof(boxedPoolRaw), sizeof(res));
+            ASSERT_EQ(VK_SUCCESS, res);
+            ASSERT_NE(0u, boxedPoolRaw);
+
+            const Boxed<VkQueryPool> boxedPool = Boxed<VkQueryPool>::fromRaw(boxedPoolRaw);
+            const VkQueryPool unboxedPool = unbox_VkQueryPool(boxedPool);
+            // Must unbox directly to the driver handle (no double boxing).
+            EXPECT_EQ(sRecorder.lastCreatedDriverPool, unboxedPool);
+            EXPECT_EQ(1u, sRecorder.liveDriverPools.size());
+
+            sendPacket(OP_vkDestroyQueryPool, [&](VulkanStream& s) {
+                s.write(&devRaw, sizeof(devRaw));
+                s.write(&boxedPoolRaw, sizeof(boxedPoolRaw));
+                s.putBe64(0);  // pAllocator
+            });
+            EXPECT_FALSE(sBoxedHandleManager.isLive(boxedPool));
+            EXPECT_EQ(1, sRecorder.destroyCounts[QueryPoolLifecycleRecorder::key(unboxedPool)]);
+            EXPECT_TRUE(sRecorder.liveDriverPools.empty());
+            sRecorder.destroyCounts.clear();
+            sRecorder.destroyOrders.clear();
+        }
+
+        // Create a timestamp VkQueryPool via wire OP_vkCreateQueryPool and intentionally skip
+        // OP_vkDestroyQueryPool before tearing down the instance.
+        auto reply = sendPacket(OP_vkCreateQueryPool, [&](VulkanStream& s) {
+            s.write(&devRaw, sizeof(devRaw));
+            marshal_VkQueryPoolCreateInfo(&s, VK_STRUCTURE_TYPE_MAX_ENUM, &timestampPoolCi);
+            s.putBe64(0);  // pAllocator
+            s.putBe64(0);  // pQueryPool
+        });
+        ASSERT_EQ(sizeof(uint64_t) + sizeof(VkResult), reply.size());
+        uint64_t leakedBoxedRaw = 0;
+        VkResult res = VK_ERROR_UNKNOWN;
+        std::memcpy(&leakedBoxedRaw, reply.data(), sizeof(leakedBoxedRaw));
+        std::memcpy(&res, reply.data() + sizeof(leakedBoxedRaw), sizeof(res));
+        ASSERT_EQ(VK_SUCCESS, res);
+        ASSERT_NE(0u, leakedBoxedRaw);
+
+        const Boxed<VkQueryPool> leakedBoxed = Boxed<VkQueryPool>::fromRaw(leakedBoxedRaw);
+        const VkQueryPool leakedDriverPool = unbox_VkQueryPool(leakedBoxed);
+        EXPECT_EQ(sRecorder.lastCreatedDriverPool, leakedDriverPool);
+        EXPECT_EQ(1u, sRecorder.liveDriverPools.size());
+
+        // Tear down the instance directly (matches cleanupGuestProcess -> vkDestroyInstanceImpl ->
+        // destroyDeviceObjects).
+        mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance,
+                                     nullptr);
+        mBoxedDevice = VK_NULL_HANDLE;
+        mBoxedInstance = VK_NULL_HANDLE;
+        mBoxedPhysDev = VK_NULL_HANDLE;
+        mBoxedQueue = VK_NULL_HANDLE;
+
+        const uint64_t k = QueryPoolLifecycleRecorder::key(leakedDriverPool);
+        EXPECT_EQ(1, sRecorder.destroyCounts[k]);
+        EXPECT_GT(sRecorder.destroyOrders[k], 0);
+        EXPECT_LT(sRecorder.destroyOrders[k], sRecorder.destroyDeviceOrder);
+        EXPECT_TRUE(sRecorder.liveDriverPools.empty());
+        EXPECT_FALSE(sBoxedHandleManager.isLive(leakedBoxed));
+        EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+    }
+}
+
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
+       QueryPoolCreateFailureNullAndMismatchedDeviceDestroy) {
+    createInstanceAndDevice();
+
+    const float queuePriority = 1.0f;
+    const VkDeviceQueueCreateInfo queueCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = 0,
+        .queueCount = 1,
+        .pQueuePriorities = &queuePriority,
+    };
+    const VkDeviceCreateInfo deviceCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queueCi,
+    };
+    VkDevice secondBoxedDevice = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateDevice(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    mBoxedPhysDev, &deviceCi, nullptr,
+                                                    &secondBoxedDevice));
+    ASSERT_NE(VK_NULL_HANDLE, secondBoxedDevice);
+
+    VulkanDispatch* dev1Vk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    VulkanDispatch* dev2Vk = dispatch_VkDevice(Boxed<VkDevice>(secondBoxedDevice));
+    ASSERT_NE(nullptr, dev1Vk);
+    ASSERT_NE(nullptr, dev2Vk);
+
+    struct EdgeCaseHooks {
+        VulkanDispatch realDev1Vk = {};
+        VulkanDispatch realDev2Vk = {};
+        bool failCreate = false;
+        int dev1DestroyCalls = 0;
+        int dev2DestroyCalls = 0;
+    };
+    static EdgeCaseHooks sHooks;
+    sHooks = EdgeCaseHooks{
+        .realDev1Vk = *dev1Vk,
+        .realDev2Vk = *dev2Vk,
+    };
+
+    dev1Vk->vkCreateQueryPool = [](VkDevice device, const VkQueryPoolCreateInfo* pCreateInfo,
+                                   const VkAllocationCallbacks* pAllocator,
+                                   VkQueryPool* pQueryPool) -> VkResult {
+        if (sHooks.failCreate) {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        return sHooks.realDev1Vk.vkCreateQueryPool(device, pCreateInfo, pAllocator, pQueryPool);
+    };
+    dev1Vk->vkDestroyQueryPool = [](VkDevice device, VkQueryPool queryPool,
+                                    const VkAllocationCallbacks* pAllocator) {
+        ++sHooks.dev1DestroyCalls;
+        sHooks.realDev1Vk.vkDestroyQueryPool(device, queryPool, pAllocator);
+    };
+    dev2Vk->vkDestroyQueryPool = [](VkDevice device, VkQueryPool queryPool,
+                                    const VkAllocationCallbacks* pAllocator) {
+        ++sHooks.dev2DestroyCalls;
+        sHooks.realDev2Vk.vkDestroyQueryPool(device, queryPool, pAllocator);
+    };
+
+    const VkQueryPoolCreateInfo queryPoolCi = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 1,
+    };
+
+    // 1. Driver failure must not leak boxed handles or register tracking entries.
+    const uint64_t handlesBeforeFail = sBoxedHandleManager.getHandlesCount();
+    sHooks.failCreate = true;
+    VkQueryPool failedPool = VK_NULL_HANDLE;
+    EXPECT_EQ(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+              mState->on_vkCreateQueryPool(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                           &queryPoolCi, nullptr, &failedPool));
+    EXPECT_EQ(VK_NULL_HANDLE, failedPool);
+    EXPECT_EQ(handlesBeforeFail, sBoxedHandleManager.getHandlesCount());
+    sHooks.failCreate = false;
+
+    // 2. VK_NULL_HANDLE destroy is a no-op.
+    mState->on_vkDestroyQueryPool(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                  VK_NULL_HANDLE, nullptr);
+    EXPECT_EQ(0, sHooks.dev1DestroyCalls);
+
+    // 3. Create a pool on device 1 and verify mismatched-device destroy via device 2 is rejected.
+    VkQueryPool boxedPool1 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateQueryPool(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedDevice, &queryPoolCi, nullptr,
+                                                       &boxedPool1));
+    const VkQueryPool unboxedPool1 = unbox_VkQueryPool(Boxed<VkQueryPool>(boxedPool1));
+
+    mState->on_vkDestroyQueryPool(&mPool, kInvalidSnapshotApiCallHandle, secondBoxedDevice,
+                                  unboxedPool1, nullptr);
+    EXPECT_EQ(0, sHooks.dev1DestroyCalls);
+    EXPECT_EQ(0, sHooks.dev2DestroyCalls);
+    EXPECT_TRUE(sBoxedHandleManager.isLive(Boxed<VkQueryPool>(boxedPool1)));
+
+    // Destroying device 2 leaves device 1's query pool untouched.
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, secondBoxedDevice, nullptr);
+    EXPECT_EQ(0, sHooks.dev1DestroyCalls);
+    EXPECT_EQ(0, sHooks.dev2DestroyCalls);
+    EXPECT_TRUE(sBoxedHandleManager.isLive(Boxed<VkQueryPool>(boxedPool1)));
+
+    // Explicit destroy on the owning device destroys it once; repeated destroy is a no-op.
+    mState->on_vkDestroyQueryPool(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, unboxedPool1,
+                                  nullptr);
+    delete_VkQueryPool(Boxed<VkQueryPool>(boxedPool1));
+    EXPECT_EQ(1, sHooks.dev1DestroyCalls);
+
+    mState->on_vkDestroyQueryPool(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, unboxedPool1,
+                                  nullptr);
+    EXPECT_EQ(1, sHooks.dev1DestroyCalls);
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkQueryPool>(boxedPool1)));
 }
 
 TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
