@@ -2394,11 +2394,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 const VkQueryPoolCreateInfo* pCreateInfo;
                 const VkAllocationCallbacks* pAllocator;
                 VkQueryPool* pQueryPool;
-                // Begin non wrapped dispatchable handle unboxing for device;
+                // Begin global wrapped dispatchable handle unboxing for device;
                 device = readStreamHandle<VkDevice>(readStreamPtrPtr);
-                auto unboxed_device = unbox_VkDevice(Boxed<VkDevice>(device));
                 auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
-                // End manual dispatchable handle unboxing for device;
                 vkReadStream->alloc((void**)&pCreateInfo, sizeof(const VkQueryPoolCreateInfo));
                 reservedunmarshal_VkQueryPoolCreateInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                         (VkQueryPoolCreateInfo*)(pCreateInfo),
@@ -2424,20 +2422,20 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 VkResult vkCreateQueryPool_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
                     vkCreateQueryPool_VkResult_return =
-                        vk->vkCreateQueryPool(unboxed_device, pCreateInfo, pAllocator, pQueryPool);
+                        m_state->on_vkCreateQueryPool(&m_pool, snapshotApiCallHandle, device,
+                                                      pCreateInfo, pAllocator, pQueryPool);
                 }
                 if ((vkCreateQueryPool_VkResult_return) == VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
                 vkStream->unsetHandleMapping();
-                // Begin auto non dispatchable handle create for pQueryPool;
-                if (vkCreateQueryPool_VkResult_return == VK_SUCCESS)
-                    vkStream->setHandleMapping(&m_boxedHandleCreateMapping);
+                // Begin manual non dispatchable handle create for pQueryPool;
+                vkStream->unsetHandleMapping();
                 uint64_t cgen_var_0;
                 static_assert(8 == sizeof(VkQueryPool),
                               "handle map overwrite requires VkQueryPool to be 8 bytes long");
                 vkStream->handleMapping()->mapHandles_VkQueryPool((VkQueryPool*)pQueryPool, 1);
                 vkStream->write((VkQueryPool*)pQueryPool, 8 * 1);
-                // Begin auto non dispatchable handle create for pQueryPool;
+                // Begin manual non dispatchable handle create for pQueryPool;
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateQueryPool_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
@@ -2458,11 +2456,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 VkDevice device;
                 VkQueryPool queryPool;
                 const VkAllocationCallbacks* pAllocator;
-                // Begin non wrapped dispatchable handle unboxing for device;
+                // Begin global wrapped dispatchable handle unboxing for device;
                 device = readStreamHandle<VkDevice>(readStreamPtrPtr);
-                auto unboxed_device = unbox_VkDevice(Boxed<VkDevice>(device));
                 auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
-                // End manual dispatchable handle unboxing for device;
                 // Begin manual non dispatchable handle destroy unboxing for queryPool;
                 VkQueryPool boxed_queryPool_preserve;
                 queryPool = readStreamHandle<VkQueryPool>(readStreamPtrPtr);
@@ -2482,7 +2478,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                    (unsigned long long)queryPool, (unsigned long long)pAllocator);
                 }
                 if (CC_LIKELY(vk)) {
-                    vk->vkDestroyQueryPool(unboxed_device, queryPool, pAllocator);
+                    m_state->on_vkDestroyQueryPool(&m_pool, snapshotApiCallHandle, device,
+                                                   queryPool, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {

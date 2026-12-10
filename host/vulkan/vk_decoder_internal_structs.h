@@ -250,6 +250,11 @@ struct EventInfo {
     VkPipelineStageFlags flags{0};
 };
 
+struct QueryPoolInfo {
+    VkDevice device = VK_NULL_HANDLE;
+    Boxed<VkQueryPool> boxed;
+};
+
 struct InstanceInfo {
     std::vector<std::string> enabledExtensionNames;
     uint32_t apiVersion = VK_MAKE_VERSION(1, 0, 0);
@@ -939,6 +944,7 @@ struct InstanceObjects {
         std::unordered_map<VkRenderPass, RenderPassInfo> renderPasses;
         std::unordered_map<VkSampler, SamplerInfo> samplers;
         std::unordered_map<VkEvent, EventInfo> events;
+        std::unordered_map<VkQueryPool, QueryPoolInfo> queryPools;
         std::unordered_map<VkSemaphore, SemaphoreInfo> semaphores;
         std::unordered_map<VkShaderModule, ShaderModuleInfo> shaderModules;
         std::unordered_map<VkSamplerYcbcrConversion, SamplerYcbcrConversionInfo> samplerYcbcrConversions;
