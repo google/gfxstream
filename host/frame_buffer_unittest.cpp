@@ -3794,6 +3794,8 @@ TEST_F(FrameBufferTest, ComposeWithNeedPostDoesNotPostWithoutPostCallback) {
     EXPECT_TRUE(
         mFb->compose(static_cast<uint32_t>(composeBuf.size()), composeBuf.data(), /*post=*/true));
     EXPECT_FALSE(mFb->hasGuestPostedAFrame());
+    // Callers that never call setPostCallback() (e.g. virtio-gpu) keep compose-only behavior.
+    EXPECT_EQ((HandleType)0, mFb->getLastPostedColorBuffer());
 
     // The composition itself still happened.
     std::vector<uint8_t> readPixels(static_cast<size_t>(mWidth) * mHeight * 4, 0);
@@ -3805,6 +3807,315 @@ TEST_F(FrameBufferTest, ComposeWithNeedPostDoesNotPostWithoutPostCallback) {
     EXPECT_EQ(255u, readPixels[3]);
 
     mFb->closeColorBuffer(targetHandle);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeTracksLastColorBufferAfterPostCallbackOptIn) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    HandleType targetHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, targetHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(targetHandle));
+
+    // Opt into post-callback tracking via a deferred nullptr call (no readback thread yet).
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    std::vector<uint8_t> composeBuf(sizeof(ComposeDevice_v2) + sizeof(ComposeLayer), 0);
+    auto* composeDev = reinterpret_cast<ComposeDevice_v2*>(composeBuf.data());
+    composeDev->version = 2;
+    composeDev->displayId = 0;
+    composeDev->targetHandle = targetHandle;
+    composeDev->numLayers = 1;
+    composeDev->layer[0].cbHandle = 0;
+    composeDev->layer[0].composeMode = HWC2_COMPOSITION_SOLID_COLOR;
+    composeDev->layer[0].displayFrame = {0, 0, mWidth, mHeight};
+    composeDev->layer[0].crop = {0.0f, 0.0f, static_cast<float>(mWidth),
+                                 static_cast<float>(mHeight)};
+    composeDev->layer[0].blendMode = HWC2_BLEND_MODE_NONE;
+    composeDev->layer[0].alpha = 1.0f;
+    composeDev->layer[0].color = {0, 255, 0, 255};
+    composeDev->layer[0].transform = HWC_TRANSFORM_NONE;
+
+    mFb->resetGuestPostedAFrame();
+    EXPECT_TRUE(
+        mFb->compose(static_cast<uint32_t>(composeBuf.size()), composeBuf.data(), /*post=*/true));
+    EXPECT_FALSE(mFb->hasGuestPostedAFrame());
+    EXPECT_EQ(targetHandle, mFb->getLastPostedColorBuffer());
+
+    // Attaching a post callback later and calling repost() must deliver the
+    // ColorBuffer composed while headless.
+    struct RepostContext {
+        FrameBuffer* fb = nullptr;
+        int count = 0;
+        std::vector<uint8_t> firstPixel;
+    } repostCtx{mFb};
+    mFb->setPostCallback(
+        [](void* context, uint32_t displayId, int width, int height, int /*ydir*/, int /*format*/,
+           int /*type*/, unsigned char* pixels) {
+            auto* ctx = static_cast<RepostContext*>(context);
+            ++ctx->count;
+            if (width <= 0 || height <= 0) {
+                return;
+            }
+            const size_t bytes = static_cast<size_t>(width) * height * 4;
+            if (ctx->fb->asyncReadbackSupported()) {
+                std::vector<uint8_t> buf(bytes, 0);
+                ctx->fb->getPixels(buf.data(), static_cast<uint32_t>(bytes), displayId);
+                ctx->firstPixel.assign(buf.begin(), buf.begin() + 4);
+            } else if (pixels != nullptr) {
+                ctx->firstPixel.assign(pixels, pixels + 4);
+            }
+        },
+        &repostCtx, /*displayId=*/0, /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_GE(repostCtx.count, 1);
+    ASSERT_EQ(4u, repostCtx.firstPixel.size());
+    EXPECT_EQ(0u, repostCtx.firstPixel[0]);
+    EXPECT_EQ(255u, repostCtx.firstPixel[1]);
+    EXPECT_EQ(0u, repostCtx.firstPixel[2]);
+    EXPECT_EQ(255u, repostCtx.firstPixel[3]);
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+
+    mFb->closeColorBuffer(targetHandle);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeIgnoresUnknownAndSecondaryV1Targets) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const HandleType primaryHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    const HandleType secondaryHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, primaryHandle);
+    ASSERT_NE((HandleType)0, secondaryHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(primaryHandle));
+    EXPECT_EQ(0, mFb->openColorBuffer(secondaryHandle));
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    uint32_t secondaryDisplayId = 1;
+    ASSERT_EQ(0, mFb->createDisplay(&secondaryDisplayId));
+    ASSERT_EQ(0, mFb->setDisplayColorBuffer(secondaryDisplayId, secondaryHandle));
+
+    std::vector<uint8_t> v2Buf(sizeof(ComposeDevice_v2), 0);
+    auto* v2 = reinterpret_cast<ComposeDevice_v2*>(v2Buf.data());
+    v2->version = 2;
+    v2->displayId = 0;
+    v2->targetHandle = primaryHandle;
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(v2Buf.size()), v2Buf.data(), /*post=*/true));
+    ASSERT_EQ(primaryHandle, mFb->getLastPostedColorBuffer());
+
+    // 1. Unknown/stale targetHandle must not clobber the last valid frame.
+    v2->targetHandle = 0xdeadbeef;
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(v2Buf.size()), v2Buf.data(), /*post=*/true));
+    EXPECT_EQ(primaryHandle, mFb->getLastPostedColorBuffer());
+
+    // 2. Compose v1 targeting a secondary display must not clobber display 0.
+    std::vector<uint8_t> v1Buf(sizeof(ComposeDevice), 0);
+    auto* v1 = reinterpret_cast<ComposeDevice*>(v1Buf.data());
+    v1->version = 1;
+    v1->targetHandle = secondaryHandle;
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(v1Buf.size()), v1Buf.data(), /*post=*/true));
+    EXPECT_EQ(primaryHandle, mFb->getLastPostedColorBuffer());
+
+    mFb->closeColorBuffer(secondaryHandle);
+    mFb->closeColorBuffer(primaryHandle);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeTracksFoldableDisplay6WithoutOverwritingDisplay0) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const int kOuterWidth = 128;
+    const int kOuterHeight = 320;
+    const HandleType innerHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    const HandleType outerHandle =
+        mFb->createColorBuffer(kOuterWidth, kOuterHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, innerHandle);
+    ASSERT_NE((HandleType)0, outerHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(innerHandle));
+    EXPECT_EQ(0, mFb->openColorBuffer(outerHandle));
+
+    uint32_t outerDisplayId = 6;
+    ASSERT_EQ(0, mFb->createDisplay(&outerDisplayId));
+    ASSERT_EQ(6u, outerDisplayId);
+    ASSERT_EQ(0, mFb->setDisplayPose(6, 0, 0, kOuterWidth, kOuterHeight, 420));
+
+    struct ScopedDisplayOps {
+        gfxstream_multi_display_ops saved = get_gfxstream_multi_display_operations();
+        ~ScopedDisplayOps() { set_gfxstream_multi_display_operations(saved); }
+    } scopedOps;
+    gfxstream_multi_display_ops pixelFoldOps = scopedOps.saved;
+    pixelFoldOps.is_pixel_fold = []() { return true; };
+    set_gfxstream_multi_display_operations(pixelFoldOps);
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    std::vector<uint8_t> v2Buf(sizeof(ComposeDevice_v2), 0);
+    auto* v2 = reinterpret_cast<ComposeDevice_v2*>(v2Buf.data());
+    v2->version = 2;
+    v2->displayId = 0;
+    v2->targetHandle = innerHandle;
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(v2Buf.size()), v2Buf.data(), /*post=*/true));
+    ASSERT_EQ(innerHandle, mFb->getLastPostedColorBuffer());
+
+    // Headless outer display 6 compose updates m_lastPostedColorBuffer symmetrically
+    // with postImpl() (for snapshot onSave()) while preserving display 0's handle.
+    v2->displayId = 6;
+    v2->targetHandle = outerHandle;
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(v2Buf.size()), v2Buf.data(), /*post=*/true));
+    EXPECT_EQ(outerHandle, mFb->getLastPostedColorBuffer());
+
+    struct OrderCtx {
+        std::vector<uint32_t> order;
+    } orderCtx;
+    auto cb = +[](void* context, uint32_t displayId, int /*w*/, int /*h*/, int /*ydir*/,
+                  int /*format*/, int /*type*/, unsigned char* /*pixels*/) {
+        static_cast<OrderCtx*>(context)->order.push_back(displayId);
+    };
+    mFb->setPostCallback(cb, &orderCtx, /*displayId=*/0, /*useBgraReadback=*/false);
+    mFb->setPostCallback(cb, &orderCtx, /*displayId=*/6, /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_EQ(outerHandle, mFb->getLastPostedColorBuffer());
+    ASSERT_EQ(2u, orderCtx.order.size());
+    EXPECT_EQ(0u, orderCtx.order[0]);
+    EXPECT_EQ(6u, orderCtx.order[1]);
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/6);
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(outerHandle);
+    mFb->closeColorBuffer(innerHandle);
+}
+
+TEST_F(FrameBufferTest, FoldableRepostPreservesDisplay0AfterOuterPostAndMaintainsRecencyOrder) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const int kOuterWidth = 128;
+    const int kOuterHeight = 320;
+    const HandleType innerHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    const HandleType outerHandle =
+        mFb->createColorBuffer(kOuterWidth, kOuterHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, innerHandle);
+    ASSERT_NE((HandleType)0, outerHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(innerHandle));
+    EXPECT_EQ(0, mFb->openColorBuffer(outerHandle));
+
+    uint32_t outerDisplayId = 6;
+    ASSERT_EQ(0, mFb->createDisplay(&outerDisplayId));
+    ASSERT_EQ(6u, outerDisplayId);
+    ASSERT_EQ(0, mFb->setDisplayPose(6, 0, 0, kOuterWidth, kOuterHeight, 420));
+
+    struct ScopedDisplayOps {
+        gfxstream_multi_display_ops saved = get_gfxstream_multi_display_operations();
+        ~ScopedDisplayOps() { set_gfxstream_multi_display_operations(saved); }
+    } scopedOps;
+    gfxstream_multi_display_ops pixelFoldOps = scopedOps.saved;
+    pixelFoldOps.is_pixel_fold = []() { return true; };
+    set_gfxstream_multi_display_operations(pixelFoldOps);
+
+    struct RecCtx {
+        std::vector<uint32_t> order;
+    } rec;
+    auto cb = +[](void* context, uint32_t displayId, int /*w*/, int /*h*/, int /*ydir*/,
+                  int /*format*/, int /*type*/, unsigned char* /*pixels*/) {
+        static_cast<RecCtx*>(context)->order.push_back(displayId);
+    };
+
+    std::vector<uint8_t> v2Buf(sizeof(ComposeDevice_v2), 0);
+    auto* v2 = reinterpret_cast<ComposeDevice_v2*>(v2Buf.data());
+    v2->version = 2;
+
+    // 1. Folded with display 6 attached, display 0 detached: outer post must not clobber display 0.
+    mFb->setPostCallback(cb, &rec, /*displayId=*/6, /*useBgraReadback=*/false);
+    v2->displayId = 0;
+    v2->targetHandle = innerHandle;
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(v2Buf.size()), v2Buf.data(), /*post=*/true));
+    v2->displayId = 6;
+    v2->targetHandle = outerHandle;
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(v2Buf.size()), v2Buf.data(), /*post=*/true));
+
+    // Unfold: detach display 6, attach display 0, and repost.
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/6);
+    rec.order.clear();
+    mFb->setPostCallback(cb, &rec, /*displayId=*/0, /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_EQ(std::vector<uint32_t>{0u}, rec.order);
+
+    // 2. Unfolded display 0 draws last: repost with both callbacks attached must deliver 0 last.
+    v2->displayId = 0;
+    v2->targetHandle = innerHandle;
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(v2Buf.size()), v2Buf.data(), /*post=*/true));
+    mFb->setPostCallback(cb, &rec, /*displayId=*/6, /*useBgraReadback=*/false);
+    rec.order.clear();
+    EXPECT_TRUE(mFb->repost());
+    ASSERT_EQ(2u, rec.order.size());
+    EXPECT_EQ(6u, rec.order[0]);
+    EXPECT_EQ(0u, rec.order[1]);
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/6);
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(outerHandle);
+    mFb->closeColorBuffer(innerHandle);
+}
+
+TEST_F(FrameBufferTest, NonFoldRepostDeliversToDisplay6Callback) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const int kSecondaryWidth = 128;
+    const int kSecondaryHeight = 320;
+    const HandleType primaryHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    const HandleType secondaryHandle =
+        mFb->createColorBuffer(kSecondaryWidth, kSecondaryHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, primaryHandle);
+    ASSERT_NE((HandleType)0, secondaryHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(primaryHandle));
+    EXPECT_EQ(0, mFb->openColorBuffer(secondaryHandle));
+
+    uint32_t secondaryDisplayId = 6;
+    ASSERT_EQ(0, mFb->createDisplay(&secondaryDisplayId));
+    ASSERT_EQ(6u, secondaryDisplayId);
+    ASSERT_EQ(0, mFb->setDisplayPose(6, 0, 0, kSecondaryWidth, kSecondaryHeight, 420));
+    ASSERT_EQ(0, mFb->setDisplayColorBuffer(6, secondaryHandle));
+
+    struct ScopedDisplayOps {
+        gfxstream_multi_display_ops saved = get_gfxstream_multi_display_operations();
+        ~ScopedDisplayOps() { set_gfxstream_multi_display_operations(saved); }
+    } scopedOps;
+    gfxstream_multi_display_ops nonFoldOps = scopedOps.saved;
+    nonFoldOps.is_pixel_fold = []() { return false; };
+    set_gfxstream_multi_display_operations(nonFoldOps);
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    std::vector<uint8_t> v2Buf(sizeof(ComposeDevice_v2), 0);
+    auto* v2 = reinterpret_cast<ComposeDevice_v2*>(v2Buf.data());
+    v2->version = 2;
+    v2->displayId = 0;
+    v2->targetHandle = primaryHandle;
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(v2Buf.size()), v2Buf.data(), /*post=*/true));
+    ASSERT_EQ(primaryHandle, mFb->getLastPostedColorBuffer());
+
+    // On a non-fold device, display 6 is a normal secondary display: repost()
+    // of display 0 must still fan out to an attached display-6 callback.
+    std::vector<uint32_t> delivered;
+    auto cb = +[](void* context, uint32_t displayId, int /*w*/, int /*h*/, int /*ydir*/,
+                  int /*format*/, int /*type*/, unsigned char* /*pixels*/) {
+        static_cast<std::vector<uint32_t>*>(context)->push_back(displayId);
+    };
+    mFb->setPostCallback(cb, &delivered, /*displayId=*/6, /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_EQ(std::vector<uint32_t>{6u}, delivered);
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/6);
+    mFb->closeColorBuffer(secondaryHandle);
+    mFb->closeColorBuffer(primaryHandle);
 }
 #endif
 
