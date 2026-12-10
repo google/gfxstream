@@ -6119,11 +6119,16 @@ class VkDecoderGlobalState::Impl {
                                          [] { return false; });
     }
 
-    VkResult on_vkWaitSemaphores(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
-                                 Boxed<VkDevice> boxed_device, const VkSemaphoreWaitInfo* pWaitInfo,
-                                 uint64_t timeout) {
+    VkResult waitSemaphoresImpl(Boxed<VkDevice> boxed_device, const VkSemaphoreWaitInfo* pWaitInfo,
+                                uint64_t timeout, bool isKhr) {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
+        auto waitFn = (isKhr && deviceDispatch->vkWaitSemaphoresKHR)
+                          ? deviceDispatch->vkWaitSemaphoresKHR
+                          : deviceDispatch->vkWaitSemaphores;
+        if (!waitFn) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
 
         ScopedAsyncDeviceOp asyncOp;
         {
@@ -6138,9 +6143,7 @@ class VkDecoderGlobalState::Impl {
 
         VkResult res = waitWithProcessDeathCheck(
             timeout,
-            [&](uint64_t stepTimeoutNs) {
-                return deviceDispatch->vkWaitSemaphores(device, pWaitInfo, stepTimeoutNs);
-            },
+            [&](uint64_t stepTimeoutNs) { return waitFn(device, pWaitInfo, stepTimeoutNs); },
             [&]() { return asyncOp.isClosing() || asyncOp.isDeviceLost(); });
         if (res == VK_ERROR_DEVICE_LOST) {
             markDeviceLost(device);
@@ -6154,6 +6157,20 @@ class VkDecoderGlobalState::Impl {
                                        CoherentEmulationSyncDirection::kInvalidateToHost);
         }
         return res;
+    }
+
+    VkResult on_vkWaitSemaphores(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                 Boxed<VkDevice> boxed_device, const VkSemaphoreWaitInfo* pWaitInfo,
+                                 uint64_t timeout) {
+        (void)pool;
+        return waitSemaphoresImpl(boxed_device, pWaitInfo, timeout, /*isKhr=*/false);
+    }
+
+    VkResult on_vkWaitSemaphoresKHR(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                    Boxed<VkDevice> boxed_device,
+                                    const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout) {
+        (void)pool;
+        return waitSemaphoresImpl(boxed_device, pWaitInfo, timeout, /*isKhr=*/true);
     }
 
     VkResult onSemaphoreSignalledOnSharedQueue(VulkanDispatch* deviceDispatch,
@@ -6310,10 +6327,16 @@ class VkDecoderGlobalState::Impl {
         return VK_SUCCESS;
     }
 
-    VkResult on_vkSignalSemaphore(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
-                                  Boxed<VkDevice> boxed_device, const VkSemaphoreSignalInfo* pSignalInfo) {
+    VkResult signalSemaphoreImpl(Boxed<VkDevice> boxed_device,
+                                 const VkSemaphoreSignalInfo* pSignalInfo, bool isKhr) {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
+        auto signalFn = (isKhr && deviceDispatch->vkSignalSemaphoreKHR)
+                            ? deviceDispatch->vkSignalSemaphoreKHR
+                            : deviceDispatch->vkSignalSemaphore;
+        if (!signalFn) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
 
         std::shared_ptr<AsyncDeviceWaitState> waitState;
         {
@@ -6326,7 +6349,10 @@ class VkDecoderGlobalState::Impl {
             return VK_ERROR_DEVICE_LOST;
         }
 
-        VkResult res = deviceDispatch->vkSignalSemaphore(device, pSignalInfo);
+        syncEmulatedCoherentMemory(device, deviceDispatch,
+                                   CoherentEmulationSyncDirection::kFlushToDevice);
+
+        VkResult res = signalFn(device, pSignalInfo);
         if (res != VK_SUCCESS) {
             if (res == VK_ERROR_DEVICE_LOST) {
                 markDeviceLost(device);
@@ -6343,6 +6369,20 @@ class VkDecoderGlobalState::Impl {
         }
 
         return VK_SUCCESS;
+    }
+
+    VkResult on_vkSignalSemaphore(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                  Boxed<VkDevice> boxed_device,
+                                  const VkSemaphoreSignalInfo* pSignalInfo) {
+        (void)pool;
+        return signalSemaphoreImpl(boxed_device, pSignalInfo, /*isKhr=*/false);
+    }
+
+    VkResult on_vkSignalSemaphoreKHR(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                     Boxed<VkDevice> boxed_device,
+                                     const VkSemaphoreSignalInfo* pSignalInfo) {
+        (void)pool;
+        return signalSemaphoreImpl(boxed_device, pSignalInfo, /*isKhr=*/true);
     }
 
     enum class DestroyFenceStatus { kDestroyed, kRecycled };
@@ -11984,12 +12024,56 @@ class VkDecoderGlobalState::Impl {
                                       dstOffset, stride, flags);
     }
 
-    VkResult on_vkSetEvent(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
-                           Boxed<VkDevice> boxed_device, VkEvent event) {
+    VkResult on_vkGetEventStatus(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                 Boxed<VkDevice> boxed_device, VkEvent event) {
+        (void)pool;
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
+        std::shared_ptr<AsyncDeviceWaitState> waitState;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (auto* devInfo = gfxstream::base::find(mDeviceInfo, device)) {
+                waitState = devInfo->asyncWaitState;
+            }
+        }
+        if (isWaitStateDeviceLost(waitState)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+
+        VkResult result = deviceDispatch->vkGetEventStatus(device, event);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            markDeviceLost(device);
+        } else if (result == VK_EVENT_SET && device != VK_NULL_HANDLE) {
+            syncEmulatedCoherentMemory(device, deviceDispatch,
+                                       CoherentEmulationSyncDirection::kInvalidateToHost);
+        }
+        return result;
+    }
+
+    VkResult on_vkSetEvent(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                           Boxed<VkDevice> boxed_device, VkEvent event) {
+        (void)pool;
+        auto device = unbox_VkDevice(boxed_device);
+        auto deviceDispatch = dispatch_VkDevice(boxed_device);
+        std::shared_ptr<AsyncDeviceWaitState> waitState;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (auto* devInfo = gfxstream::base::find(mDeviceInfo, device)) {
+                waitState = devInfo->asyncWaitState;
+            }
+        }
+        if (isWaitStateDeviceLost(waitState)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+
+        syncEmulatedCoherentMemory(device, deviceDispatch,
+                                   CoherentEmulationSyncDirection::kFlushToDevice);
+
         VkResult result = deviceDispatch->vkSetEvent(device, event);
         if (result != VK_SUCCESS) {
+            if (result == VK_ERROR_DEVICE_LOST) {
+                markDeviceLost(device);
+            }
             return result;
         }
         {
@@ -15630,11 +15714,28 @@ VkResult VkDecoderGlobalState::on_vkWaitSemaphores(gfxstream::base::BumpPool* po
     return mImpl->on_vkWaitSemaphores(pool, apiCallHandle, Boxed<VkDevice>(device), pWaitInfo, timeout);
 }
 
+VkResult VkDecoderGlobalState::on_vkWaitSemaphoresKHR(gfxstream::base::BumpPool* pool,
+                                                      VkSnapshotApiCallHandle apiCallHandle,
+                                                      VkDevice device,
+                                                      const VkSemaphoreWaitInfo* pWaitInfo,
+                                                      uint64_t timeout) {
+    return mImpl->on_vkWaitSemaphoresKHR(pool, apiCallHandle, Boxed<VkDevice>(device), pWaitInfo,
+                                         timeout);
+}
+
 VkResult VkDecoderGlobalState::on_vkSignalSemaphore(gfxstream::base::BumpPool* pool,
-                                                   VkSnapshotApiCallHandle apiCallHandle,
-                                                   VkDevice device,
-                                                   const VkSemaphoreSignalInfo* pSignalInfo) {
+                                                    VkSnapshotApiCallHandle apiCallHandle,
+                                                    VkDevice device,
+                                                    const VkSemaphoreSignalInfo* pSignalInfo) {
     return mImpl->on_vkSignalSemaphore(pool, apiCallHandle, Boxed<VkDevice>(device), pSignalInfo);
+}
+
+VkResult VkDecoderGlobalState::on_vkSignalSemaphoreKHR(gfxstream::base::BumpPool* pool,
+                                                       VkSnapshotApiCallHandle apiCallHandle,
+                                                       VkDevice device,
+                                                       const VkSemaphoreSignalInfo* pSignalInfo) {
+    return mImpl->on_vkSignalSemaphoreKHR(pool, apiCallHandle, Boxed<VkDevice>(device),
+                                          pSignalInfo);
 }
 
 VkResult VkDecoderGlobalState::on_vkCreateFence(gfxstream::base::BumpPool* pool,
@@ -16542,6 +16643,12 @@ VkResult VkDecoderGlobalState::on_vkCreateFramebuffer(gfxstream::base::BumpPool*
                                                       VkFramebuffer* pFramebuffer) {
     return mImpl->on_vkCreateFramebuffer(pool, apiCallHandle, Boxed<VkDevice>(boxed_device), pCreateInfo, nullptr,
                                          pFramebuffer);
+}
+
+VkResult VkDecoderGlobalState::on_vkGetEventStatus(gfxstream::base::BumpPool* pool,
+                                                   VkSnapshotApiCallHandle apiCallHandle,
+                                                   VkDevice boxed_device, VkEvent event) {
+    return mImpl->on_vkGetEventStatus(pool, apiCallHandle, Boxed<VkDevice>(boxed_device), event);
 }
 
 VkResult VkDecoderGlobalState::on_vkSetEvent(gfxstream::base::BumpPool* pool,

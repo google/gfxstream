@@ -7824,6 +7824,28 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
     deviceVk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_SUCCESS; };
     deviceVk->vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32,
                                    uint64_t) -> VkResult { return VK_SUCCESS; };
+    deviceVk->vkSignalSemaphore = [](VkDevice, const VkSemaphoreSignalInfo*) -> VkResult {
+        sSyncOrder.push_back("signal");
+        return VK_SUCCESS;
+    };
+    deviceVk->vkSignalSemaphoreKHR = [](VkDevice, const VkSemaphoreSignalInfo*) -> VkResult {
+        sSyncOrder.push_back("signal_khr");
+        return VK_SUCCESS;
+    };
+    deviceVk->vkWaitSemaphoresKHR = [](VkDevice, const VkSemaphoreWaitInfo*,
+                                       uint64_t) -> VkResult {
+        sSyncOrder.push_back("wait_khr");
+        return VK_SUCCESS;
+    };
+    static VkResult sEventStatus = VK_EVENT_SET;
+    deviceVk->vkGetEventStatus = [](VkDevice, VkEvent) -> VkResult {
+        sSyncOrder.push_back("get_event_status");
+        return sEventStatus;
+    };
+    deviceVk->vkSetEvent = [](VkDevice, VkEvent) -> VkResult {
+        sSyncOrder.push_back("set_event");
+        return VK_SUCCESS;
+    };
 
     VkFenceCreateInfo fenceCi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence rawBoxedFence = VK_NULL_HANDLE;
@@ -7934,6 +7956,74 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
     EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sFlushedMemories);
     EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sInvalidatedMemories);
     EXPECT_EQ((std::vector<std::string>{"flush", "invalidate"}), sSyncOrder);
+
+    sFlushedMemories.clear();
+    sInvalidatedMemories.clear();
+    sSyncOrder.clear();
+    VkSemaphoreSignalInfo signalInfo = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+        .semaphore = reinterpret_cast<VkSemaphore>(0xf010'9001ULL),
+        .value = 1,
+    };
+    ASSERT_EQ(VK_SUCCESS, state->on_vkSignalSemaphore(&pool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &signalInfo));
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sFlushedMemories);
+    EXPECT_TRUE(sInvalidatedMemories.empty());
+    EXPECT_EQ((std::vector<std::string>{"flush", "signal"}), sSyncOrder);
+
+    sFlushedMemories.clear();
+    sInvalidatedMemories.clear();
+    sSyncOrder.clear();
+    ASSERT_EQ(VK_SUCCESS, state->on_vkSignalSemaphoreKHR(&pool, kInvalidSnapshotApiCallHandle,
+                                                         boxedDevice, &signalInfo));
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sFlushedMemories);
+    EXPECT_TRUE(sInvalidatedMemories.empty());
+    EXPECT_EQ((std::vector<std::string>{"flush", "signal_khr"}), sSyncOrder);
+
+    sFlushedMemories.clear();
+    sInvalidatedMemories.clear();
+    sSyncOrder.clear();
+    uint64_t waitVal = 1;
+    VkSemaphore waitSem = reinterpret_cast<VkSemaphore>(0xf010'9001ULL);
+    VkSemaphoreWaitInfo waitInfo = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores = &waitSem,
+        .pValues = &waitVal,
+    };
+    ASSERT_EQ(VK_SUCCESS, state->on_vkWaitSemaphoresKHR(&pool, kInvalidSnapshotApiCallHandle,
+                                                        boxedDevice, &waitInfo, 0));
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sInvalidatedMemories);
+    EXPECT_EQ((std::vector<std::string>{"wait_khr", "flush", "invalidate"}), sSyncOrder);
+
+    sFlushedMemories.clear();
+    sInvalidatedMemories.clear();
+    sSyncOrder.clear();
+    sEventStatus = VK_EVENT_RESET;
+    ASSERT_EQ(VK_EVENT_RESET,
+              state->on_vkGetEventStatus(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                         reinterpret_cast<VkEvent>(0xf010'9002ULL)));
+    EXPECT_TRUE(sInvalidatedMemories.empty());
+    EXPECT_EQ((std::vector<std::string>{"get_event_status"}), sSyncOrder);
+
+    sFlushedMemories.clear();
+    sInvalidatedMemories.clear();
+    sSyncOrder.clear();
+    sEventStatus = VK_EVENT_SET;
+    ASSERT_EQ(VK_EVENT_SET,
+              state->on_vkGetEventStatus(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                         reinterpret_cast<VkEvent>(0xf010'9002ULL)));
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sInvalidatedMemories);
+    EXPECT_EQ((std::vector<std::string>{"get_event_status", "flush", "invalidate"}), sSyncOrder);
+
+    sFlushedMemories.clear();
+    sInvalidatedMemories.clear();
+    sSyncOrder.clear();
+    ASSERT_EQ(VK_SUCCESS, state->on_vkSetEvent(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                               reinterpret_cast<VkEvent>(0xf010'9002ULL)));
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sFlushedMemories);
+    EXPECT_TRUE(sInvalidatedMemories.empty());
+    EXPECT_EQ((std::vector<std::string>{"flush", "set_event"}), sSyncOrder);
 
     state->on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
     boxedDevice = VK_NULL_HANDLE;
