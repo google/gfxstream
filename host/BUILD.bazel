@@ -207,8 +207,25 @@ cc_binary(
         "render_api.cpp",
         "virtio_gpu_gfxstream_renderer.cpp",
     ],
+    additional_linker_inputs = select({
+        "@platforms//os:android": [":gfxstream_backend.lds"],
+        "@platforms//os:linux": [":gfxstream_backend.lds"],
+        "@platforms//os:macos": [":gfxstream_backend_macos.exp"],
+        "//conditions:default": [],
+    }),
     copts = GFXSTREAM_HOST_COPTS,
-    linkopts = GFXSTREAM_HOST_LINKOPTS,
+    linkopts = GFXSTREAM_HOST_LINKOPTS + select({
+        "@platforms//os:android": [
+            "-Wl,--version-script=$(execpath :gfxstream_backend.lds)",
+        ],
+        "@platforms//os:linux": [
+            "-Wl,--version-script=$(execpath :gfxstream_backend.lds)",
+        ],
+        "@platforms//os:macos": [
+            "-Wl,-exported_symbols_list,$(execpath :gfxstream_backend_macos.exp)",
+        ],
+        "//conditions:default": [],
+    }),
     linkshared = True,
     local_defines = GFXSTREAM_HOST_DEFINES,
     visibility = ["//visibility:public"],
