@@ -1,0 +1,37 @@
+name: Standalone Gfxstream Bug Report
+description: Report a bug in Gfxstream
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!WARNING]
+        > **Using the Android Emulator?** Please file your issues through the
+        > Android Emulator public bug tracker by following the
+        > [Android Emulator bug reporting instructions](https://developer.android.com/studio/report-bugs#emulator-bugs).
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Describe the bug, expected behavior, and observed behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Provide minimal steps, commands, or tests to reproduce the issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Build & Environment
+      description: >-
+        Build system (Bazel, CMake, Meson, or Soong), commit hash, OS, compiler,
+        and GPU/driver details (if applicable).
+    validations:
+      required: true

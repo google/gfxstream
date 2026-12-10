@@ -172,6 +172,18 @@ There are a bunch of test executables generated. They require `libEGL.dll` and
 `libGLESv2.dll` and `vulkan-1.dll` to be available, possibly from your GPU
 vendor or ANGLE, in the `%PATH%`.
 
+## Reporting Issues
+
+-   **Android Emulator issues:** Please follow the
+    [Android Emulator bug reporting instructions](https://developer.android.com/studio/report-bugs#emulator-bugs)
+    to collect emulator logs and AVD configuration details and submit your
+    report. Gfxstream-related bugs, crashes, or GPU acceleration issues
+    encountered while running the Android Emulator should be reported on the
+    Android Emulator public bug tracker.
+-   **Standalone Gfxstream and Cuttlefish issues:** Bugs or feature requests
+    specific to building or developing Gfxstream directly can be filed using
+    GitHub Issues in this repository.
+
 ## Notice
 
 This is not an officially supported Google product. This project is not eligible

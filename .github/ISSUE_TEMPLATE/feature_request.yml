@@ -1,0 +1,27 @@
+name: Standalone Gfxstream Feature Request
+description: Suggest a feature or improvement for Gfxstream
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!WARNING]
+        > **Using the Android Emulator?** Please submit your feature requests and
+        > bugs through the Android Emulator public bug tracker by following the
+        > [Android Emulator bug reporting instructions](https://developer.android.com/studio/report-bugs#emulator-bugs).
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Describe the feature or improvement you would like to see and the problem it solves.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Add any design notes, links, or alternatives considered.
+    validations:
+      required: false
