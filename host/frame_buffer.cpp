@@ -23,14 +23,17 @@
 #endif
 #include <time.h>
 
+#include <algorithm>
 #include <condition_variable>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #if GFXSTREAM_ENABLE_HOST_GLES
 #include "host/gl/gles_version_detector.h"
@@ -879,9 +882,15 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     std::optional<uint32_t> resolveColorBufferDisplayId(HandleType colorBufferHandle) const;
     bool shouldPostColorBufferToMainDisplay(std::optional<uint32_t> displayId) const;
+    void recordLastPostedColorBufferLocked(HandleType colorBufferHandle,
+                                           std::optional<uint32_t> displayId);
+    void recordHeadlessComposeLocked(const void* buffer);
     PostResult postImpl(HandleType p_colorbuffer, Post::CompletionCallback callback,
                         bool needLockAndBind = true, bool repaint = false,
                         std::optional<uint32_t> postedDisplayId = std::nullopt);
+    PostResult postImplWithLockMode(HandleType p_colorbuffer, Post::CompletionCallback callback,
+                                    bool needLock, bool needBind, bool repaint,
+                                    std::optional<uint32_t> postedDisplayId, bool postToSubWin);
     PostResult postImplSync(HandleType p_colorbuffer, bool needLockAndBind = true,
                             bool repaint = false,
                             std::optional<uint32_t> postedDisplayId = std::nullopt);
@@ -949,6 +958,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     EGLNativeWindowType m_subWin = {};
     HandleType m_lastPostedColorBuffer = 0;
+    std::optional<uint32_t> m_lastPostedDisplayId;
+    HandleType m_lastPrimaryColorBuffer = 0;
+    HandleType m_lastExternalFoldableColorBuffer = 0;
+    bool m_usesPostCallback = false;
     float m_zRot = 0;
     float m_px = 0;
     float m_py = 0;
@@ -986,12 +999,16 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
         // True once the first frame was read back; the first frame is always
         // read back synchronously so static screens deliver immediately.
         bool readbackPrimed = false;
+        // True once at least one frame has been delivered to this callback
+        // entry since registration (or the last mode resize).
+        bool delivered = false;
         // Rate-limits the size-mismatch warning to once per callback entry.
         bool warnedSizeMismatch = false;
 
         void imageChanged() {
             hasUnflushedFrame = false;
             readbackPrimed = false;
+            delivered = false;
             warnedSizeMismatch = false;
         }
     };
@@ -1878,6 +1895,11 @@ std::future<void> FrameBuffer::Impl::sendPostWorkerCmd(Post post) {
 void FrameBuffer::Impl::setPostCallback(Renderer::OnPostCallback onPost, void* onPostContext,
                                         uint32_t displayId, bool useBgraReadback) {
     AutoLock lock(m_lock);
+    // Latch that this embedder uses post callbacks (even when opting in via a
+    // deferred nullptr registration) so headless compose() tracks the latest
+    // main-display ColorBuffer without changing virtio-gpu / stream_renderer
+    // callers that never call setPostCallback().
+    m_usesPostCallback = true;
     if (onPost) {
         uint32_t w, h;
         if (!get_gfxstream_multi_display_operations().get_display_info(
@@ -2942,10 +2964,29 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImplSync(
     return posted;
 }
 
+void FrameBuffer::Impl::recordLastPostedColorBufferLocked(HandleType colorBufferHandle,
+                                                          std::optional<uint32_t> displayId) {
+    m_lastPostedColorBuffer = colorBufferHandle;
+    m_lastPostedDisplayId = displayId;
+    if (displayId.has_value() && *displayId == kExternalFoldableDisplayId) {
+        m_lastExternalFoldableColorBuffer = colorBufferHandle;
+    } else {
+        m_lastPrimaryColorBuffer = colorBufferHandle;
+    }
+}
+
 FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuffer,
                                                           Post::CompletionCallback callback,
                                                           bool needLockAndBind, bool repaint,
                                                           std::optional<uint32_t> postedDisplayId) {
+    return postImplWithLockMode(p_colorbuffer, std::move(callback), needLockAndBind,
+                                needLockAndBind, repaint, postedDisplayId,
+                                /*postToSubWin=*/true);
+}
+
+FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImplWithLockMode(
+    HandleType p_colorbuffer, Post::CompletionCallback callback, bool needLock, bool needBind,
+    bool repaint, std::optional<uint32_t> postedDisplayId, bool postToSubWin) {
     ColorBufferPtr colorBuffer = nullptr;
     {
         AutoLock colorBufferMapLock(m_colorBufferMapLock);
@@ -2973,23 +3014,24 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuff
     }
 
     std::optional<AutoLock> lock;
+    if (needLock) {
+        lock.emplace(m_lock);
+    }
 #if GFXSTREAM_ENABLE_HOST_GLES
     std::optional<RecursiveScopedContextBind> bind;
-#endif
-    if (needLockAndBind) {
-        lock.emplace(m_lock);
-#if GFXSTREAM_ENABLE_HOST_GLES
-        if (m_emulationGl) {
-            bind.emplace(getPbufferSurfaceContextHelper());
-        }
-#endif
+    if (needBind && m_emulationGl) {
+        bind.emplace(getPbufferSurfaceContextHelper());
     }
+#endif
     AsyncResult ret = AsyncResult::FAIL_AND_CALLBACK_NOT_SCHEDULED;
 
-    m_lastPostedColorBuffer = p_colorbuffer;
+    if (!repaint) {
+        recordLastPostedColorBufferLocked(p_colorbuffer, effectiveDisplayId);
+    }
 
     colorBuffer->touch();
-    if (m_subWin) {
+    const bool shouldPostToSubWin = m_subWin && postToSubWin;
+    if (shouldPostToSubWin) {
         Post postCmd;
         postCmd.cmd = PostCmd::Post;
         postCmd.cb = colorBuffer.get();
@@ -2999,8 +3041,9 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuff
         sendPostWorkerCmd(std::move(postCmd));
         ret = AsyncResult::OK_AND_CALLBACK_SCHEDULED;
     } else {
-        // If there is no sub-window, don't display anything, the client will
-        // rely on m_onPost to get the pixels instead.
+        // If there is no sub-window (or this repost target only primes an
+        // older display's post callback), don't display anything; the client
+        // relies on m_onPost to get the pixels instead.
         ret = AsyncResult::OK_AND_CALLBACK_NOT_SCHEDULED;
     }
 
@@ -3034,7 +3077,7 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuff
         dispatchPostCallbacks(p_colorbuffer, colorBuffer, repaint, effectiveDisplayId);
     }
 
-    if (!m_subWin) {  // m_subWin is supposed to be false
+    if (!shouldPostToSubWin) {
         decColorBufferRefCountLocked(p_colorbuffer);
     }
 
@@ -3292,11 +3335,12 @@ void FrameBuffer::Impl::dispatchPostCallbacks(HandleType postedColorBufferHandle
 }
 
 void FrameBuffer::Impl::doPostCallback(void* pixels, uint32_t displayId) {
-    const auto& iter = m_onPost.find(displayId);
+    auto iter = m_onPost.find(displayId);
     if (iter == m_onPost.end()) {
         GFXSTREAM_ERROR("Cannot find post callback function for display %d", displayId);
         return;
     }
+    iter->second.delivered = true;
     iter->second.cb(iter->second.context, displayId, iter->second.width, iter->second.height, -1,
                     GL_RGBA, GL_UNSIGNED_BYTE, (unsigned char*)pixels);
 }
@@ -3384,22 +3428,129 @@ Renderer::FlushReadPixelPipeline FrameBuffer::Impl::getFlushReadPixelPipeline() 
 
 bool FrameBuffer::Impl::repost(bool needLockAndBind) {
     GFXSTREAM_DEBUG("Reposting framebuffer.");
-    if (m_lastPostedColorBuffer && isFrameBufferInitialized()) {
-        GFXSTREAM_DEBUG("Has last posted colorbuffer and is initialized; post.");
-        PostResult res = postImplSync(m_lastPostedColorBuffer, needLockAndBind, true);
-        if (res.postedToMainDisplay) {
+    if (!isFrameBufferInitialized()) {
+        if (m_displayVk) {
             setGuestPostedAFrame();
+            return true;
         }
-        return res.asyncResult.Succeeded();
+        GFXSTREAM_DEBUG("No repost: no last posted color buffer");
+        GFXSTREAM_DEBUG("No repost: initialization is not finished.");
+        return false;
+    }
+
+    struct RepostTarget {
+        HandleType handle;
+        std::optional<uint32_t> displayId;
+        bool postToSubWin;
+    };
+    std::vector<std::future<void>> pendingFutures;
+    bool reposted = false;
+    bool postedToMainDisplay = false;
+    bool hadTarget = false;
+
+    {
+        std::optional<AutoLock> lock;
+        if (needLockAndBind) {
+            lock.emplace(m_lock);
+        }
+
+        const auto& multiDisplay = get_gfxstream_multi_display_operations();
+        const bool isPixelFold =
+            multiDisplay.is_pixel_fold != nullptr && multiDisplay.is_pixel_fold();
+        const bool hasSubWin = m_subWin != (EGLNativeWindowType)0;
+
+        std::vector<RepostTarget> targets;
+        targets.reserve(2);
+
+        if (!isPixelFold) {
+            if (m_lastPostedColorBuffer != 0) {
+                targets.push_back(
+                    {m_lastPostedColorBuffer, m_lastPostedDisplayId, /*postToSubWin=*/true});
+            }
+        } else {
+            const bool hasFoldableCallback =
+                m_onPost.find(kExternalFoldableDisplayId) != m_onPost.end();
+            const bool hasNonFoldableCallback =
+                hasSubWin || m_onPost.empty() ||
+                std::any_of(m_onPost.begin(), m_onPost.end(), [](const auto& entry) {
+                    return entry.first != kExternalFoldableDisplayId;
+                });
+            const bool lastWasFoldable = m_lastPostedDisplayId.has_value() &&
+                                         *m_lastPostedDisplayId == kExternalFoldableDisplayId;
+
+            // Post any older foldable display whose callback has not yet received
+            // its frame (or is the only attached display) first as callback-only,
+            // and the most recently posted display last so callers observe recency
+            // order without flashing the older display onto m_subWin.
+            if (lastWasFoldable) {
+                auto primaryIt = m_onPost.find(0);
+                if (m_lastPrimaryColorBuffer != 0 &&
+                    m_lastPrimaryColorBuffer != m_lastPostedColorBuffer &&
+                    primaryIt != m_onPost.end() &&
+                    (!primaryIt->second.delivered || (!hasSubWin && !hasFoldableCallback))) {
+                    targets.push_back({m_lastPrimaryColorBuffer, 0u, /*postToSubWin=*/false});
+                }
+                if (m_lastPostedColorBuffer != 0 &&
+                    (hasSubWin || m_onPost.empty() || hasFoldableCallback)) {
+                    targets.push_back(
+                        {m_lastPostedColorBuffer, m_lastPostedDisplayId, /*postToSubWin=*/true});
+                }
+            } else {
+                auto foldableIt = m_onPost.find(kExternalFoldableDisplayId);
+                if (m_lastExternalFoldableColorBuffer != 0 &&
+                    m_lastExternalFoldableColorBuffer != m_lastPostedColorBuffer &&
+                    foldableIt != m_onPost.end() &&
+                    (!foldableIt->second.delivered || !hasNonFoldableCallback)) {
+                    targets.push_back({m_lastExternalFoldableColorBuffer,
+                                       kExternalFoldableDisplayId, /*postToSubWin=*/false});
+                }
+                if (m_lastPostedColorBuffer != 0 &&
+                    (hasNonFoldableCallback || !m_lastPostedDisplayId.has_value())) {
+                    targets.push_back(
+                        {m_lastPostedColorBuffer, m_lastPostedDisplayId, /*postToSubWin=*/true});
+                }
+            }
+        }
+
+        hadTarget = !targets.empty();
+        if (hadTarget) {
+            GFXSTREAM_DEBUG("Has last posted colorbuffer and is initialized; post.");
+        }
+        for (const RepostTarget& target : targets) {
+            auto promise = std::make_shared<std::promise<void>>();
+            std::future<void> completeFuture = promise->get_future();
+            PostResult res = postImplWithLockMode(
+                target.handle,
+                [promise](std::shared_future<void> waitForGpu) {
+                    waitForGpu.wait();
+                    promise->set_value();
+                },
+                /*needLock=*/false, /*needBind=*/needLockAndBind, /*repaint=*/true,
+                target.displayId, target.postToSubWin);
+            if (res.asyncResult.CallbackScheduledOrFired()) {
+                pendingFutures.push_back(std::move(completeFuture));
+            }
+            if (res.postedToMainDisplay) {
+                postedToMainDisplay = true;
+            }
+            reposted = reposted || res.asyncResult.Succeeded();
+        }
+    }
+
+    for (std::future<void>& future : pendingFutures) {
+        future.wait();
+    }
+    if (postedToMainDisplay) {
+        setGuestPostedAFrame();
+    }
+    if (hadTarget) {
+        return reposted;
     }
     if (m_displayVk) {
         setGuestPostedAFrame();
         return true;
     }
     GFXSTREAM_DEBUG("No repost: no last posted color buffer");
-    if (!isFrameBufferInitialized()) {
-        GFXSTREAM_DEBUG("No repost: initialization is not finished.");
-    }
     return false;
 }
 
@@ -3653,6 +3804,30 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
     return false;
 }
 
+void FrameBuffer::Impl::recordHeadlessComposeLocked(const void* buffer) {
+    const auto* composeDevice = static_cast<const ComposeDevice*>(buffer);
+    HandleType targetHandle = 0;
+    std::optional<uint32_t> displayId;
+    if (composeDevice->version == 1) {
+        targetHandle = composeDevice->targetHandle;
+        displayId = resolveColorBufferDisplayId(targetHandle);
+    } else if (composeDevice->version == 2) {
+        const auto* composeDeviceV2 = static_cast<const ComposeDevice_v2*>(buffer);
+        targetHandle = composeDeviceV2->targetHandle;
+        displayId = composeDeviceV2->displayId;
+    }
+    if (targetHandle == 0 || !shouldPostColorBufferToMainDisplay(displayId)) {
+        return;
+    }
+    {
+        AutoLock colorBufferMapLock(m_colorBufferMapLock);
+        if (m_colorbuffers.find(targetHandle) == m_colorbuffers.end()) {
+            return;
+        }
+    }
+    recordLastPostedColorBufferLocked(targetHandle, displayId);
+}
+
 bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost) {
     std::promise<void> promise;
     std::future<void> completeFuture = promise.get_future();
@@ -3682,6 +3857,9 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
 #else
         AutoLock lock(m_lock);
         shouldPost = (m_subWin != (EGLNativeWindowType)0) || !m_onPost.empty();
+        if (!shouldPost && m_usesPostCallback) {
+            recordHeadlessComposeLocked(buffer);
+        }
 #endif
     }
     if (shouldPost) {
@@ -4129,6 +4307,9 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
         GFXSTREAM_DEBUG("snapshot load: %zu color buffers loaded", m_colorbuffers.size());
     }
     m_lastPostedColorBuffer = static_cast<HandleType>(stream->getBe32());
+    m_lastPostedDisplayId = std::nullopt;
+    m_lastPrimaryColorBuffer = 0;
+    m_lastExternalFoldableColorBuffer = 0;
     GFXSTREAM_DEBUG("Got lasted posted color buffer from snapshot");
 
     {
