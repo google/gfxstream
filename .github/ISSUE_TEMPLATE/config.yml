@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Android Emulator Bug Report
+    url: https://developer.android.com/studio/report-bugs#emulator-bugs
+    about: >-
+      Report Android Emulator crashes (including in libgfxstream_backend.so),
+      rendering glitches, or GPU acceleration issues using the Android Emulator
+      public bug tracker instead of GitHub Issues.
