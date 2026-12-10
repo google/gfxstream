@@ -198,11 +198,22 @@ if (APPLE)
     set_target_properties(gfxstream_backend
         PROPERTIES
         LINK_FLAGS  "-undefined dynamic_lookup -flat_namespace")
+    target_link_options(gfxstream_backend PRIVATE
+        "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/gfxstream_backend_macos.exp")
+    set_property(TARGET gfxstream_backend APPEND PROPERTY LINK_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/gfxstream_backend_macos.exp")
 endif()
 
 if (LINUX)
     # Make sure we embed an build-id that can be used by crashpad.
     target_link_options(gfxstream_backend PRIVATE "LINKER:--build-id=sha1")
+endif()
+
+if (LINUX OR ANDROID)
+    target_link_options(gfxstream_backend PRIVATE
+        "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/gfxstream_backend.lds")
+    set_property(TARGET gfxstream_backend APPEND PROPERTY LINK_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/gfxstream_backend.lds")
 endif()
 
 # https://gcc.gnu.org/bugzilla/show_bug.cgi?id=90050

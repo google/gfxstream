@@ -148,18 +148,38 @@ endif
 deps_gfxstream_backend = []
 
 link_args_gfxstream_backend = []
+link_depends_gfxstream_backend = []
+
+if host_machine.system() in ['linux', 'android']
+  gfxstream_backend_lds = files('gfxstream_backend.lds')
+  link_args_gfxstream_backend += '-Wl,--version-script=' + join_paths(
+    meson.current_source_dir(),
+    'gfxstream_backend.lds',
+  )
+  link_depends_gfxstream_backend += gfxstream_backend_lds
+endif
 
 if host_machine.system() == 'linux'
   deps_gfxstream_backend += [
     thread_dep,
   ]
-  link_args_gfxstream_backend = ['-Wl,-lpthread,-lrt,-ldl']
+  link_args_gfxstream_backend += ['-Wl,-lpthread,-lrt,-ldl']
 elif host_machine.system() == 'darwin'
   deps_gfxstream_backend += [
     thread_dep,
     dependency('appleframeworks', modules: ['AppKit', 'QuartzCore', 'IOSurface']),
   ]
-  link_args_gfxstream_backend = ['-undefined', 'dynamic_lookup', '-flat_namespace']
+  gfxstream_backend_exp = files('gfxstream_backend_macos.exp')
+  link_args_gfxstream_backend += [
+    '-undefined',
+    'dynamic_lookup',
+    '-flat_namespace',
+    '-Wl,-exported_symbols_list,' + join_paths(
+      meson.current_source_dir(),
+      'gfxstream_backend_macos.exp',
+    ),
+  ]
+  link_depends_gfxstream_backend += gfxstream_backend_exp
 elif host_machine.system() == 'qnx'
   deps_gfxstream_backend += [
     qnx_egl_dep,
@@ -174,10 +194,11 @@ gfxstream_backend = library(
   cpp_args: gfxstream_host_args + gfxstream_backend_cpp_args,
   objcpp_args: gfxstream_host_args + gfxstream_backend_cpp_args,
   include_directories: [inc_gfxstream_backend],
-  gnu_symbol_visibility: 'default',
+  gnu_symbol_visibility: 'hidden',
   dependencies: deps_gfxstream_backend,
   link_with: link_gfxstream_backend,
   link_args : link_args_gfxstream_backend,
+  link_depends : link_depends_gfxstream_backend,
   version: '0.1.2',
   install: true,
 )
