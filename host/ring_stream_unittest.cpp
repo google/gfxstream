@@ -2050,6 +2050,83 @@ TEST(ReplyBufferZeroInitTest, VulkanStreamAllocZeroInitializesPooledAndLargeBuff
     vkStream.clearPool();
 }
 
+TEST(RingStreamSpinAndDekkerTest, ConcurrentGuestWritesAndDekkerRecheckNoLostWakeups) {
+    std::vector<char> ringStorage(kAsgConsumerRingStorageSize, 0);
+    std::vector<char> auxBuffer(kAsgWriteBufferSize, 0);
+    auto guestCtx = AttachGuestContext(ringStorage.data(), auxBuffer.data(), kAsgWriteBufferSize);
+
+    std::mutex notifyMutex;
+    std::condition_variable notifyCv;
+    bool notified = false;
+    std::atomic<bool> timedOut{false};
+
+    auto info = MakeCreateInfo(ringStorage.data(), auxBuffer.data(), kAsgWriteBufferSize,
+                               kAsgWriteStepSize);
+    info.callbacks.onUnavailableRead = [&]() {
+        std::unique_lock<std::mutex> lock(notifyMutex);
+        if (!notifyCv.wait_for(lock, std::chrono::seconds(5), [&]() { return notified; })) {
+            timedOut.store(true, std::memory_order_release);
+            return AsgOnUnavailableReadStatus::kExit;
+        }
+        notified = false;
+        return AsgOnUnavailableReadStatus::kContinue;
+    };
+
+    RingStream stream(info, kTestInitialStreamBufSize);
+    constexpr uint32_t kNumMessages = 64;
+
+    std::thread producer([&]() {
+        for (uint32_t i = 0; i < kNumMessages && !timedOut.load(std::memory_order_acquire); ++i) {
+            // Vary inter-message spacing across 0..80 us to straddle both the bounded pause spin
+            // window (~48 us) and the SEQ_CST Dekker NEED_NOTIFY transition.
+            const uint32_t delayUs = (i % 5) * 20;
+            if (delayUs > 0) {
+                std::this_thread::sleep_for(std::chrono::microseconds(delayUs));
+            }
+            const uint32_t offset = (i * 16) % (kAsgWriteBufferSize - 16);
+            const uint32_t payload = 0xA5000000u | i;
+            std::memcpy(auxBuffer.data() + offset, &payload, sizeof(payload));
+            struct asg_type1_xfer xfer = {.offset = offset, .size = sizeof(payload)};
+            while (ring_buffer_write(guestCtx.to_host, &xfer, sizeof(xfer), 1) != 1) {
+                if (timedOut.load(std::memory_order_acquire)) {
+                    return;
+                }
+                std::this_thread::yield();
+            }
+            // Real guest Dekker protocol: SEQ_CST fence after ring publish, then check host_state.
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            const uint32_t hostState =
+                __atomic_load_n(guestCtx.host_state, __ATOMIC_SEQ_CST);
+            if (hostState == ASG_HOST_STATE_NEED_NOTIFY) {
+                std::lock_guard<std::mutex> lock(notifyMutex);
+                notified = true;
+                notifyCv.notify_one();
+            }
+        }
+    });
+
+    for (uint32_t i = 0; i < kNumMessages; ++i) {
+        uint32_t received = 0;
+        size_t off = 0;
+        while (off < sizeof(received)) {
+            const size_t n =
+                stream.read(reinterpret_cast<char*>(&received) + off, sizeof(received) - off);
+            if (n == 0) {
+                timedOut.store(true, std::memory_order_release);
+                ADD_FAILURE() << "EOF or lost wakeup waiting for message " << i;
+                break;
+            }
+            off += n;
+        }
+        if (timedOut.load(std::memory_order_acquire)) {
+            break;
+        }
+        EXPECT_EQ(received, 0xA5000000u | i) << "mismatch at message " << i;
+    }
+    producer.join();
+    EXPECT_FALSE(timedOut.load(std::memory_order_acquire));
+}
+
 }  // namespace
 }  // namespace host
 }  // namespace gfxstream
