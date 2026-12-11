@@ -204,6 +204,7 @@ class VkEmulation {
     bool isLavapipe() const;
     bool isImg() const;
     bool isArm() const;
+    bool supportsRawCpuCacheOps() const;
 
     bool isShaderFloatControls2Disabled() const;
 

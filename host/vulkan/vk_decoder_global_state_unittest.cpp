@@ -7852,6 +7852,7 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
     // 2. Pre-mapped host-pointer memory (when host supports VK_EXT_external_memory_host ->
     // HeapMemoryStrategy -> preMappedHostPtr != nullptr, needUnmap = false, tracked but skipped
     // by driver range flush/invalidate).
+    VkDeviceMemory heapMappedMem = VK_NULL_HANDLE;
     if (vkEmu->supportsExternalMemoryHostProperties()) {
         VkMemoryAllocateInfo heapAllocCi = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -7863,8 +7864,34 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
         ASSERT_EQ(VK_SUCCESS, state->on_vkAllocateMemory(&pool, kInvalidSnapshotApiCallHandle,
                                                          boxedDevice, &heapAllocCi, nullptr,
                                                          &boxedHeapMem));
-        EXPECT_NE(nullptr,
-                  state->getMappedHostPointer(unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedHeapMem))));
+        heapMappedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedHeapMem));
+        EXPECT_NE(nullptr, state->getMappedHostPointer(heapMappedMem));
+
+        // Explicit flush/invalidate must forward driver-mapped memory but skip pre-mapped
+        // (needUnmap == false) memory so the host driver is never passed an unmapped handle.
+        sFlushedMemories.clear();
+        sInvalidatedMemories.clear();
+        VkMappedMemoryRange explicitRanges[2] = {
+            {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+             .memory = driverMappedMem,
+             .offset = 0,
+             .size = VK_WHOLE_SIZE},
+            {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+             .memory = heapMappedMem,
+             .offset = 0,
+             .size = VK_WHOLE_SIZE},
+        };
+        ASSERT_EQ(VK_SUCCESS,
+                  state->on_vkFlushMappedMemoryRanges(&pool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, 2, explicitRanges));
+        EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sFlushedMemories);
+        ASSERT_EQ(VK_SUCCESS,
+                  state->on_vkInvalidateMappedMemoryRanges(&pool, kInvalidSnapshotApiCallHandle,
+                                                           boxedDevice, 2, explicitRanges));
+        EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sInvalidatedMemories);
+        sFlushedMemories.clear();
+        sInvalidatedMemories.clear();
+        sSyncOrder.clear();
     }
 
     // 3. Unmapped host-visible blob memory (blobId suppresses map after alloc -> ptr == nullptr).
