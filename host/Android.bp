@@ -260,15 +260,21 @@ cc_test_host {
 cc_test_host {
     name: "GfxstreamRingStreamTests",
     defaults: ["gfxstream_host_cc_defaults"],
+    header_libs: [
+        "libgfxstream_host_vulkan_cereal_common",
+    ],
     srcs: [
         "ring_stream_unittest.cpp",
     ],
     shared_libs: [
         "libbase",
         "libgfxstream_backend",
+        "liblog",
     ],
     static_libs: [
+        "libgfxstream_host_decoder_common",
         "libgfxstream_host_iostream",
+        "libgfxstream_host_vulkan_server",
         "libgmock",
     ],
     test_options: {
