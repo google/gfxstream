@@ -51,4 +51,9 @@ cc_test_library {
         "libgmock",
     ],
     export_include_dirs: ["include"],
+    target: {
+        android: {
+            enabled: false,
+        },
+    },
 }
