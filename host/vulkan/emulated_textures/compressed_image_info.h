@@ -68,8 +68,12 @@ class CompressedImageInfo {
     // Returns the VkImageCreateInfo needed to create the output image
     VkImageCreateInfo getOutputCreateInfo(const VkImageCreateInfo& createInfo) const;
 
-    // Creates the compressed mipmap images, that is the VkImages holding the compressed data
-    void createCompressedMipmapImages(VulkanDispatch* vk, const VkImageCreateInfo& createInfo);
+    // Returns the base VkImageCreateInfo (excluding per-mip extent) used to create the
+    // compressed mipmap images.
+    VkImageCreateInfo getCompressedMipmapCreateInfo(const VkImageCreateInfo& createInfo) const;
+
+    // Creates the compressed mipmap images, that is the VkImages holding the compressed data.
+    VkResult createCompressedMipmapImages(VulkanDispatch* vk, const VkImageCreateInfo& createInfo);
 
     // Initializes the resources needed to perform CPU decompression of ASTC textures
     void initAstcCpuDecompression(VulkanDispatch* vk, VkPhysicalDevice physicalDevice);
