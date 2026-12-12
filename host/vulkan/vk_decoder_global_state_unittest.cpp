@@ -9183,6 +9183,388 @@ TEST(VkAndroidNativeBufferDeviceLostTest, AnbQsriRuntimeDeviceLostPathsRecoverAn
     }
 }
 
+class VkDecoderGlobalStateVirtualQueueTimelineTest : public ::testing::Test {
+   protected:
+    static void SetUpTestSuite() {
+        ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+            << "Failed to configure graphics test environment";
+    }
+
+    void SetUp() override {
+        mBaselineHandles = sBoxedHandleManager.getHandlesCount();
+
+        mVk = vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+        ASSERT_NE(mVk, nullptr);
+
+        gfxstream::host::FeatureSet features;
+        features.GlDirectMem.setEnabled(true);
+        features.VulkanBatchedDescriptorSetUpdate.setEnabled(true);
+        features.VulkanVirtualQueue.setEnabled(true);
+
+        gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+        mVkEmu = VkEmulation::create(mVk, {}, features);
+        ASSERT_NE(mVkEmu, nullptr);
+
+        VkDecoderGlobalState::initialize(mVkEmu.get());
+        mState = VkDecoderGlobalState::get();
+        ASSERT_NE(mState, nullptr);
+
+        mThreadInfo = std::make_unique<RenderThreadInfoVk>();
+        mThreadInfo->ctx_id = 1;
+
+        {
+            std::lock_guard<std::mutex> lock(sFakeMutex);
+            sNextFence = 0x4310'0000ULL;
+            sNextSemaphore = 0x4320'0000ULL;
+            sSubmitCount.store(0);
+            sRealDestroyDevice.clear();
+        }
+    }
+
+    void TearDown() override {
+        for (const auto& boxedSem : mSemaphores) {
+            mState->on_vkDestroySemaphore(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                          try_unbox_VkSemaphore(boxedSem), nullptr);
+            delete_VkSemaphore(boxedSem);
+        }
+        mSemaphores.clear();
+        for (const auto& boxedFence : mFences) {
+            mState->on_vkDestroyFence(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                      try_unbox_VkFence(boxedFence), nullptr);
+            delete_VkFence(boxedFence);
+        }
+        mFences.clear();
+        if (mBoxedDevice != VK_NULL_HANDLE) {
+            mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+            mBoxedDevice = VK_NULL_HANDLE;
+        }
+        if (mBoxedInstance != VK_NULL_HANDLE) {
+            mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance,
+                                         nullptr);
+            mBoxedInstance = VK_NULL_HANDLE;
+        }
+        mThreadInfo.reset();
+        VkDecoderGlobalState::reset();
+        mVkEmu.reset();
+        {
+            std::lock_guard<std::mutex> lock(sFakeMutex);
+            sRealDestroyDevice.clear();
+        }
+        EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+    }
+
+    void createVirtualQueueDevice() {
+        const VkApplicationInfo appInfo = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "VkDecoderGlobalStateVirtualQueueTimelineTest",
+            .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+            .pEngineName = "gfxstream",
+            .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+            .apiVersion = VK_API_VERSION_1_2,
+        };
+        const VkInstanceCreateInfo instanceCi = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &appInfo,
+        };
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateInstance(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          &instanceCi, nullptr, &mBoxedInstance));
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedInstance);
+
+        uint32_t physDevCount = 0;
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkEnumeratePhysicalDevices(&mPool, kInvalidSnapshotApiCallHandle,
+                                                        mBoxedInstance, &physDevCount, nullptr));
+        ASSERT_GT(physDevCount, 0u);
+        std::vector<VkPhysicalDevice> physDevs(physDevCount, VK_NULL_HANDLE);
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkEnumeratePhysicalDevices(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance,
+                                  &physDevCount, physDevs.data()));
+        mBoxedPhysDev = physDevs[0];
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedPhysDev);
+
+        uint32_t qfCount = 0;
+        mState->on_vkGetPhysicalDeviceQueueFamilyProperties(&mPool, kInvalidSnapshotApiCallHandle,
+                                                            mBoxedPhysDev, &qfCount, nullptr);
+        ASSERT_GT(qfCount, 0u);
+        std::vector<VkQueueFamilyProperties> qfProps(qfCount);
+        mState->on_vkGetPhysicalDeviceQueueFamilyProperties(
+            &mPool, kInvalidSnapshotApiCallHandle, mBoxedPhysDev, &qfCount, qfProps.data());
+
+        uint32_t graphicsFamily = 0;
+        bool foundVirtualGraphicsFamily = false;
+        for (uint32_t i = 0; i < qfCount; ++i) {
+            if ((qfProps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && qfProps[i].queueCount >= 2) {
+                graphicsFamily = i;
+                foundVirtualGraphicsFamily = true;
+                break;
+            }
+        }
+        ASSERT_TRUE(foundVirtualGraphicsFamily);
+
+        const float queuePriorities[2] = {1.0f, 1.0f};
+        const VkDeviceQueueCreateInfo queueCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = graphicsFamily,
+            .queueCount = 2,
+            .pQueuePriorities = queuePriorities,
+        };
+        const VkDeviceCreateInfo deviceCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount = 1,
+            .pQueueCreateInfos = &queueCi,
+        };
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkCreateDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedPhysDev,
+                                            &deviceCi, nullptr, &mBoxedDevice));
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedDevice);
+
+        mState->on_vkGetDeviceQueue(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                    graphicsFamily, 0, &mBoxedQueue0);
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedQueue0);
+
+        VkDevice unboxedDevice = unbox_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        ASSERT_NE(nullptr, deviceVk);
+        {
+            std::lock_guard<std::mutex> lock(sFakeMutex);
+            sRealDestroyDevice[unboxedDevice] =
+                deviceVk->vkDestroyDevice ? deviceVk->vkDestroyDevice : mVk->vkDestroyDevice;
+        }
+        deviceVk->vkSetDebugUtilsObjectNameEXT = nullptr;
+        deviceVk->vkDestroyDevice = &fakeDestroyDevice;
+        deviceVk->vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_SUCCESS; };
+        deviceVk->vkCreateFence = &fakeCreateFence;
+        deviceVk->vkDestroyFence = [](VkDevice, VkFence, const VkAllocationCallbacks*) {};
+        deviceVk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_SUCCESS; };
+        deviceVk->vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult {
+            return VK_SUCCESS;
+        };
+        deviceVk->vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32,
+                                       uint64_t) -> VkResult { return VK_SUCCESS; };
+        deviceVk->vkCreateSemaphore = &fakeCreateSemaphore;
+        deviceVk->vkDestroySemaphore = [](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
+        deviceVk->vkSignalSemaphore = [](VkDevice, const VkSemaphoreSignalInfo*) -> VkResult {
+            return VK_SUCCESS;
+        };
+        deviceVk->vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+            sSubmitCount.fetch_add(1, std::memory_order_seq_cst);
+            return VK_SUCCESS;
+        };
+        deviceVk->vkQueueSubmit2 = [](VkQueue, uint32_t, const VkSubmitInfo2*,
+                                      VkFence) -> VkResult {
+            sSubmitCount.fetch_add(1, std::memory_order_seq_cst);
+            return VK_SUCCESS;
+        };
+    }
+
+    VkSemaphore createSemaphore(bool timeline, uint64_t initialValue = 0) {
+        VkSemaphoreTypeCreateInfo typeCi = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .semaphoreType = timeline ? VK_SEMAPHORE_TYPE_TIMELINE : VK_SEMAPHORE_TYPE_BINARY,
+            .initialValue = initialValue,
+        };
+        VkSemaphoreCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            .pNext = timeline ? &typeCi : nullptr,
+        };
+        VkSemaphore rawBoxed = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS, mState->on_vkCreateSemaphore(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, &ci, nullptr, &rawBoxed));
+        Boxed<VkSemaphore> boxed(rawBoxed);
+        mSemaphores.push_back(boxed);
+        return unbox_VkSemaphore(boxed);
+    }
+
+    VkFence createFence() {
+        VkFenceCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        };
+        VkFence rawBoxed = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS, mState->on_vkCreateFence(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedDevice, &ci, nullptr, &rawBoxed));
+        Boxed<VkFence> boxed(rawBoxed);
+        mFences.push_back(boxed);
+        return unbox_VkFence(boxed);
+    }
+
+    static void fakeDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
+        PFN_vkDestroyDevice realDestroy = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(sFakeMutex);
+            auto it = sRealDestroyDevice.find(device);
+            if (it != sRealDestroyDevice.end()) {
+                realDestroy = it->second;
+                sRealDestroyDevice.erase(it);
+            }
+        }
+        if (realDestroy) {
+            realDestroy(device, pAllocator);
+        }
+    }
+
+    static VkResult fakeCreateFence(VkDevice, const VkFenceCreateInfo*,
+                                    const VkAllocationCallbacks*, VkFence* pFence) {
+        std::lock_guard<std::mutex> lock(sFakeMutex);
+        *pFence = reinterpret_cast<VkFence>(sNextFence++);
+        return VK_SUCCESS;
+    }
+
+    static VkResult fakeCreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*,
+                                        const VkAllocationCallbacks*, VkSemaphore* pSemaphore) {
+        std::lock_guard<std::mutex> lock(sFakeMutex);
+        *pSemaphore = reinterpret_cast<VkSemaphore>(sNextSemaphore++);
+        return VK_SUCCESS;
+    }
+
+    VulkanDispatch* mVk = nullptr;
+    std::unique_ptr<VkEmulation> mVkEmu;
+    VkDecoderGlobalState* mState = nullptr;
+    std::unique_ptr<RenderThreadInfoVk> mThreadInfo;
+    gfxstream::base::BumpPool mPool;
+    VkInstance mBoxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice mBoxedPhysDev = VK_NULL_HANDLE;
+    VkDevice mBoxedDevice = VK_NULL_HANDLE;
+    VkQueue mBoxedQueue0 = VK_NULL_HANDLE;
+    uint64_t mBaselineHandles = 0;
+    std::vector<Boxed<VkSemaphore>> mSemaphores;
+    std::vector<Boxed<VkFence>> mFences;
+
+    static inline std::mutex sFakeMutex;
+    static inline uint64_t sNextFence = 0x4310'0000ULL;
+    static inline uint64_t sNextSemaphore = 0x4320'0000ULL;
+    static inline std::atomic<int> sSubmitCount{0};
+    static inline std::unordered_map<VkDevice, PFN_vkDestroyDevice> sRealDestroyDevice;
+};
+
+TEST_F(VkDecoderGlobalStateVirtualQueueTimelineTest,
+       SubmitWaitTimelineSignalBinaryWithNullSignalValues) {
+    createVirtualQueueDevice();
+
+    VkSemaphore waitTimeline = createSemaphore(/*timeline=*/true, /*initialValue=*/1);
+    VkSemaphore signalBinary = createSemaphore(/*timeline=*/false);
+    VkFence fence = createFence();
+
+    uint64_t waitValue = 1;
+    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkTimelineSemaphoreSubmitInfo timelineSi = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = 1,
+        .pWaitSemaphoreValues = &waitValue,
+        .signalSemaphoreValueCount = 0,
+        .pSignalSemaphoreValues = nullptr,
+    };
+    VkSubmitInfo submitInfo = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = &timelineSi,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &waitTimeline,
+        .pWaitDstStageMask = &waitStage,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &signalBinary,
+    };
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue0, 1, &submitInfo, fence));
+    EXPECT_EQ(1, sSubmitCount.load());
+}
+
+TEST_F(VkDecoderGlobalStateVirtualQueueTimelineTest,
+       SubmitWaitBinarySignalTimelineWithNullWaitValues) {
+    createVirtualQueueDevice();
+
+    VkSemaphore waitBinary = createSemaphore(/*timeline=*/false);
+    VkSemaphore signalTimeline = createSemaphore(/*timeline=*/true, /*initialValue=*/0);
+    VkFence fence1 = createFence();
+    VkFence fence2 = createFence();
+
+    uint64_t signalValue = 2;
+    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkTimelineSemaphoreSubmitInfo timelineSi1 = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = 0,
+        .pWaitSemaphoreValues = nullptr,
+        .signalSemaphoreValueCount = 1,
+        .pSignalSemaphoreValues = &signalValue,
+    };
+    VkSubmitInfo submit1 = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = &timelineSi1,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &waitBinary,
+        .pWaitDstStageMask = &waitStage,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &signalTimeline,
+    };
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue0, 1, &submit1, fence1));
+    EXPECT_EQ(1, sSubmitCount.load());
+
+    uint64_t waitValue = 2;
+    VkTimelineSemaphoreSubmitInfo timelineSi2 = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = 1,
+        .pWaitSemaphoreValues = &waitValue,
+    };
+    VkSubmitInfo submit2 = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = &timelineSi2,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &signalTimeline,
+        .pWaitDstStageMask = &waitStage,
+    };
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue0, 1, &submit2, fence2));
+    EXPECT_EQ(2, sSubmitCount.load());
+}
+
+TEST_F(VkDecoderGlobalStateVirtualQueueTimelineTest,
+       DeferredWaitBeforeSignalWithMixedBinaryAndNullSignalValues) {
+    createVirtualQueueDevice();
+
+    VkSemaphore waitTimeline = createSemaphore(/*timeline=*/true, /*initialValue=*/0);
+    VkSemaphore waitBinary = createSemaphore(/*timeline=*/false);
+    VkSemaphore signalBinary = createSemaphore(/*timeline=*/false);
+    VkFence fence = createFence();
+
+    VkSemaphore waitSemaphores[2] = {waitTimeline, waitBinary};
+    uint64_t waitValues[2] = {5, 0xdeadbeefULL};
+    VkPipelineStageFlags waitStages[2] = {
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    };
+    VkTimelineSemaphoreSubmitInfo timelineSi = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = 2,
+        .pWaitSemaphoreValues = waitValues,
+        .signalSemaphoreValueCount = 0,
+        .pSignalSemaphoreValues = nullptr,
+    };
+    VkSubmitInfo submitInfo = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = &timelineSi,
+        .waitSemaphoreCount = 2,
+        .pWaitSemaphores = waitSemaphores,
+        .pWaitDstStageMask = waitStages,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &signalBinary,
+    };
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedQueue0, 1, &submitInfo, fence));
+    EXPECT_EQ(0, sSubmitCount.load());
+
+    VkSemaphoreSignalInfo signalInfo = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+        .semaphore = waitTimeline,
+        .value = 5,
+    };
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkSignalSemaphore(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedDevice, &signalInfo));
+    EXPECT_EQ(1, sSubmitCount.load());
+}
+
 }  // namespace
 }  // namespace vk
 }  // namespace host
