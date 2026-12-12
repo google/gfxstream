@@ -55,49 +55,55 @@ namespace host {
 // clang-format on
 
 inline std::optional<GfxstreamFormat> ToGfxstreamFormat(uint32_t virglFormat) {
-    switch (virglFormat) {
-        case VIRGL_FORMAT_B8G8R8X8_UNORM:
-        case VIRGL_FORMAT_B8G8R8A8_UNORM:
-            return GfxstreamFormat::B8G8R8A8_UNORM;
-        case VIRGL_FORMAT_R8G8B8X8_UNORM:
-            return GfxstreamFormat::R8G8B8X8_UNORM;
-        case VIRGL_FORMAT_R8G8B8A8_UNORM:
-            return GfxstreamFormat::R8G8B8A8_UNORM;
-        case VIRGL_FORMAT_B5G6R5_UNORM:
-            return GfxstreamFormat::R5G6B5_UNORM;
-        case VIRGL_FORMAT_R16_UNORM:
-            return GfxstreamFormat::R16_UNORM;
-        case VIRGL_FORMAT_R16G16B16A16_FLOAT:
-            return GfxstreamFormat::R16G16B16A16_FLOAT;
-        case VIRGL_FORMAT_R8_UNORM:
-            return GfxstreamFormat::R8_UNORM;
-        case VIRGL_FORMAT_R8G8_UNORM:
-            return GfxstreamFormat::R8G8_UNORM;
-        case VIRGL_FORMAT_R8G8B8_UNORM:
-            return GfxstreamFormat::R8G8B8_UNORM;
-        case VIRGL_FORMAT_NV12:
-            return GfxstreamFormat::NV12;
-        case VIRGL_FORMAT_P010:
-            return GfxstreamFormat::P010;
-        case VIRGL_FORMAT_P210:
-            return GfxstreamFormat::P210;
-        case VIRGL_FORMAT_YV12:
-            return GfxstreamFormat::YV12;
-        case VIRGL_FORMAT_R10G10B10A2_UNORM:
-            return GfxstreamFormat::R10G10B10A2_UNORM;
-        case VIRGL_FORMAT_Z16_UNORM:
-            return GfxstreamFormat::D16_UNORM;
-        case VIRGL_FORMAT_Z24X8_UNORM:
-            return GfxstreamFormat::D24_UNORM;
-        case VIRGL_FORMAT_Z24_UNORM_S8_UINT:
-            return GfxstreamFormat::D24_UNORM_S8_UINT;
-        case VIRGL_FORMAT_Z32_FLOAT:
-            return GfxstreamFormat::D32_FLOAT;
-        case VIRGL_FORMAT_Z32_FLOAT_S8X24_UINT:
-            return GfxstreamFormat::D32_FLOAT_S8_UINT;
-        default: {
+    return GetGfxstreamFormatFromVirglFormat(virglFormat);
+}
+
+/// Converts an official DRM fourcc format code into the corresponding Virgl
+/// format constant.
+///
+/// Formats without a Virgl constant (`DRM_FORMAT_NV21`, `DRM_FORMAT_YUV420`,
+/// `DRM_FORMAT_ARGB2101010`, `DRM_FORMAT_XRGB2101010`) or whose byte order or
+/// alpha semantics differ from the only matching Virgl format
+/// (`DRM_FORMAT_RGB888`, `DRM_FORMAT_RG88`, `DRM_FORMAT_XBGR2101010`) return
+/// `std::nullopt` rather than aliasing, so the result always round-trips with
+/// `VirtioGpuResource::GetInfo()`'s `drm_fourcc`.
+///
+/// @param drmFourcc Official DRM fourcc code.
+/// @return Matching `VIRGL_FORMAT_*` constant, or `std::nullopt` if unmapped.
+inline std::optional<uint32_t> DrmFourccToVirglFormat(uint32_t drmFourcc) {
+    switch (drmFourcc) {
+        case DRM_FORMAT_ARGB8888:
+            return VIRGL_FORMAT_B8G8R8A8_UNORM;
+        case DRM_FORMAT_XRGB8888:
+            return VIRGL_FORMAT_B8G8R8X8_UNORM;
+        case DRM_FORMAT_RGB565:
+            return VIRGL_FORMAT_B5G6R5_UNORM;
+        case DRM_FORMAT_ABGR8888:
+            return VIRGL_FORMAT_R8G8B8A8_UNORM;
+        case DRM_FORMAT_XBGR8888:
+            return VIRGL_FORMAT_R8G8B8X8_UNORM;
+        case DRM_FORMAT_BGR888:
+            return VIRGL_FORMAT_R8G8B8_UNORM;
+        case DRM_FORMAT_GR88:
+            return VIRGL_FORMAT_R8G8_UNORM;
+        case DRM_FORMAT_R8:
+            return VIRGL_FORMAT_R8_UNORM;
+        case DRM_FORMAT_R16:
+            return VIRGL_FORMAT_R16_UNORM;
+        case DRM_FORMAT_ABGR16161616F:
+            return VIRGL_FORMAT_R16G16B16A16_FLOAT;
+        case DRM_FORMAT_ABGR2101010:
+            return VIRGL_FORMAT_R10G10B10A2_UNORM;
+        case DRM_FORMAT_NV12:
+            return VIRGL_FORMAT_NV12;
+        case DRM_FORMAT_P010:
+            return VIRGL_FORMAT_P010;
+        case DRM_FORMAT_P210:
+            return VIRGL_FORMAT_P210;
+        case DRM_FORMAT_YVU420:
+            return VIRGL_FORMAT_YV12;
+        default:
             return std::nullopt;
-        }
     }
 }
 

@@ -71,20 +71,36 @@ enum pipe_texture_target {
 #define PIPE_BIND_COMMAND_ARGS_BUFFER (1 << 17) /* pipe_draw_info.indirect */
 #define PIPE_BIND_QUERY_BUFFER (1 << 18)        /* get_query_result_resource */
 
-static inline uint32_t AlignUp(uint32_t n, uint32_t a) { return ((n + a - 1) / a) * a; }
+static inline uint64_t AlignUpU64(uint64_t n, uint64_t a) { return ((n + a - 1) / a) * a; }
 
 struct ResourceFormatInfo {
     uint32_t drm_fourcc;
     int bpp;
 };
 
+// Maps Virgl format IDs to official DRM fourcc codes (or DRM_FORMAT_INVALID for
+// depth/stencil formats that have no standard DRM fourcc) and row bpp.
 static std::unordered_map<int, struct ResourceFormatInfo> virglFormatInfoMap = {
     {VIRGL_FORMAT_B8G8R8A8_UNORM, {DRM_FORMAT_ARGB8888, 4}},
     {VIRGL_FORMAT_B8G8R8X8_UNORM, {DRM_FORMAT_XRGB8888, 4}},
     {VIRGL_FORMAT_B5G6R5_UNORM, {DRM_FORMAT_RGB565, 2}},
     {VIRGL_FORMAT_R8G8B8A8_UNORM, {DRM_FORMAT_ABGR8888, 4}},
     {VIRGL_FORMAT_R8G8B8X8_UNORM, {DRM_FORMAT_XBGR8888, 4}},
+    {VIRGL_FORMAT_R8G8B8_UNORM, {DRM_FORMAT_BGR888, 3}},
+    {VIRGL_FORMAT_R8G8_UNORM, {DRM_FORMAT_GR88, 2}},
     {VIRGL_FORMAT_R8_UNORM, {DRM_FORMAT_R8, 1}},
+    {VIRGL_FORMAT_R16_UNORM, {DRM_FORMAT_R16, 2}},
+    {VIRGL_FORMAT_R16G16B16A16_FLOAT, {DRM_FORMAT_ABGR16161616F, 8}},
+    {VIRGL_FORMAT_R10G10B10A2_UNORM, {DRM_FORMAT_ABGR2101010, 4}},
+    {VIRGL_FORMAT_NV12, {DRM_FORMAT_NV12, 1}},
+    {VIRGL_FORMAT_P010, {DRM_FORMAT_P010, 2}},
+    {VIRGL_FORMAT_P210, {DRM_FORMAT_P210, 2}},
+    {VIRGL_FORMAT_YV12, {DRM_FORMAT_YVU420, 1}},
+    {VIRGL_FORMAT_Z16_UNORM, {DRM_FORMAT_INVALID, 2}},
+    {VIRGL_FORMAT_Z24X8_UNORM, {DRM_FORMAT_INVALID, 4}},
+    {VIRGL_FORMAT_Z24_UNORM_S8_UINT, {DRM_FORMAT_INVALID, 4}},
+    {VIRGL_FORMAT_Z32_FLOAT, {DRM_FORMAT_INVALID, 4}},
+    {VIRGL_FORMAT_Z32_FLOAT_S8X24_UINT, {DRM_FORMAT_INVALID, 8}},
 };
 
 static std::optional<struct ResourceFormatInfo> VirglFormatInfo(uint32_t virglFormat) {
@@ -577,7 +593,19 @@ int VirtioGpuResource::GetInfo(struct stream_renderer_resource_info* outInfo) co
     }
 
     outInfo->drm_fourcc = formatInfo->drm_fourcc;
-    outInfo->stride = AlignUp(mCreateArgs->width * formatInfo->bpp, 16U);
+    // YV12 luma rows are 32-byte aligned to match GetTransferSize() and the
+    // YUV converter's plane layout; every other format uses 16-byte alignment.
+    const uint64_t strideAlignment = mCreateArgs->format == VIRGL_FORMAT_YV12 ? 32ULL : 16ULL;
+    const uint64_t stride = AlignUpU64(
+        static_cast<uint64_t>(mCreateArgs->width) * static_cast<uint64_t>(formatInfo->bpp),
+        strideAlignment);
+    if (stride > std::numeric_limits<uint32_t>::max()) {
+        GFXSTREAM_ERROR("Failed to get info for resource %u: stride %" PRIu64
+                        " overflows uint32_t (width=%u, format=%u).",
+                        mId, stride, mCreateArgs->width, mCreateArgs->format);
+        return EINVAL;
+    }
+    outInfo->stride = static_cast<uint32_t>(stride);
     outInfo->virgl_format = mCreateArgs->format;
     outInfo->handle = mCreateArgs->handle;
     outInfo->height = mCreateArgs->height;
