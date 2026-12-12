@@ -14,6 +14,7 @@
 
 #include "color_buffer_vk.h"
 
+#include "gfxstream/common/logging.h"
 #include "vk_common_operations.h"
 
 namespace gfxstream {
@@ -182,25 +183,31 @@ std::unique_ptr<ColorBufferVkImageInfo> ColorBufferVk::prepareForDisplay() {
 }
 
 std::optional<BlobDescriptorInfo> ColorBufferVk::exportBlob() {
+    if (!mVkEmulation.supportsExternalMemoryExport() &&
+        mVkEmulation.supportsExternalMemoryImport()) {
+        GFXSTREAM_WARNING(
+            "ColorBufferVk::exportBlob(%u): external memory export is not supported in "
+            "import-only mode.",
+            mHandle);
+        return std::nullopt;
+    }
     uint32_t memoryTypeIndex = 0;
     if (!mVkEmulation.getColorBufferAllocationInfo(mHandle, nullptr, &memoryTypeIndex, nullptr,
                                                    nullptr)) {
         return std::nullopt;
     }
-    auto info = mVkEmulation.exportColorBufferMemory(mHandle);
-    if (info) {
-        return BlobDescriptorInfo{
-            .descriptorInfo =
-                {
-                    .descriptor = info->handleInfo.toBlobDescriptorValue(),
-                    .streamHandleType = info->handleInfo.streamHandleType,
-                },
-            .caching = 0,
-            .vulkanInfoOpt = mVkEmulation.getVulkanInfo(memoryTypeIndex),
-        };
-    } else {
+    auto dupHandleInfo = mVkEmulation.dupColorBufferExtMemoryHandle(mHandle);
+    if (!dupHandleInfo) {
         return std::nullopt;
     }
+    return BlobDescriptorInfo{
+        .descriptorInfo = {
+            .descriptor = dupHandleInfo->toBlobDescriptorValue(),
+            .streamHandleType = dupHandleInfo->streamHandleType,
+        },
+        .caching = 0,
+        .vulkanInfoOpt = mVkEmulation.getVulkanInfo(memoryTypeIndex),
+    };
 }
 
 }  // namespace vk

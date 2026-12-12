@@ -1894,6 +1894,10 @@ bool VkEmulation::supportsExternalMemoryImport() const {
     return mDeviceInfo.supportsExternalMemoryImport;
 }
 
+bool VkEmulation::supportsExternalMemoryExport() const {
+    return mDeviceInfo.supportsExternalMemoryExport;
+}
+
 bool VkEmulation::supportsDmaBuf() const { return mDeviceInfo.supportsDmaBuf; }
 
 bool VkEmulation::supportsDrmFormatModifier() const {
@@ -1927,6 +1931,8 @@ VkPhysicalDeviceExternalMemoryHostPropertiesEXT VkEmulation::externalMemoryHostP
 }
 
 bool VkEmulation::isGuestVulkanOnly() const { return mGuestVulkanOnly; }
+
+bool VkEmulation::isGlInteropSupported() const { return mDeviceInfo.glInteropSupported; }
 
 bool VkEmulation::commandBufferCheckpointsEnabled() const {
     return mCommandBufferCheckpointsSupportedAndRequested;
@@ -3884,8 +3890,6 @@ std::optional<VkEmulation::VkColorBufferMemoryExport> VkEmulation::exportColorBu
         return std::nullopt;
     }
 
-    info->glExported = true;
-
     return VkColorBufferMemoryExport{
         .handleInfo = *dupHandle,
         .size = info->memory.size,
@@ -3894,6 +3898,17 @@ std::optional<VkEmulation::VkColorBufferMemoryExport> VkEmulation::exportColorBu
                             VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
         .dedicatedAllocation = info->memory.dedicatedAllocation,
     };
+}
+
+void VkEmulation::setColorBufferGlExported(uint32_t colorBufferHandle, bool glExported) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    auto info = gfxstream::base::find(mColorBuffers, colorBufferHandle);
+    if (!info) {
+        GFXSTREAM_ERROR("setColorBufferGlExported: unknown ColorBuffer handle %u.",
+                        colorBufferHandle);
+        return;
+    }
+    info->glExported = glExported;
 }
 
 bool VkEmulation::teardownVkColorBufferLocked(uint32_t colorBufferHandle) {

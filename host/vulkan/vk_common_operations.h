@@ -203,6 +203,7 @@ class VkEmulation {
     bool supportsFrameBoundary() const;
 
     bool supportsExternalMemoryImport() const;
+    bool supportsExternalMemoryExport() const;
 
     bool supportsDmaBuf() const;
 
@@ -223,6 +224,8 @@ class VkEmulation {
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT externalMemoryHostProperties() const;
 
     bool isGuestVulkanOnly() const;
+
+    bool isGlInteropSupported() const;
 
     std::unique_ptr<VVLContext> createVVLContext(
         const std::string& appName, const std::string& engineName,
@@ -489,6 +492,7 @@ class VkEmulation {
         bool dedicatedAllocation = false;
     };
     std::optional<VkColorBufferMemoryExport> exportColorBufferMemory(uint32_t colorBufferHandle);
+    void setColorBufferGlExported(uint32_t colorBufferHandle, bool glExported);
 
     bool setColorBufferVulkanMode(uint32_t colorBufferHandle, uint32_t vulkanMode);
     int32_t mapGpaToBufferHandle(uint32_t bufferHandle, uint64_t gpa, uint64_t size = 0);
