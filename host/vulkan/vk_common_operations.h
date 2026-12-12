@@ -502,6 +502,8 @@ class VkEmulation {
     bool updateColorBufferFromBytes(uint32_t colorBufferHandle, const std::vector<uint8_t>& bytes);
     bool updateColorBufferFromBytes(uint32_t colorBufferHandle, uint32_t x, uint32_t y, uint32_t w,
                                     uint32_t h, const void* pixels);
+    bool updateColorBufferFromBytes(uint32_t colorBufferHandle, uint32_t x, uint32_t y, uint32_t w,
+                                    uint32_t h, const void* pixels, size_t pixelsSize);
     bool clearColorBuffer(uint32_t colorBufferHandle);
 
     // Data buffer operations
@@ -658,7 +660,8 @@ class VkEmulation {
 
     bool updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, uint32_t x, uint32_t y,
                                           uint32_t w, uint32_t h, const void* pixels,
-                                          size_t inputPixelsSize) REQUIRES(mMutex);
+                                          std::optional<size_t> inputPixelsSize,
+                                          bool requireExactSize) REQUIRES(mMutex);
 
     VkResult waitAndResetCommandBufferFenceLocked(const char* callerName, uint32_t resourceHandle)
         REQUIRES(mMutex);

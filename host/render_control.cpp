@@ -1040,8 +1040,8 @@ static int rcUpdateColorBufferDMA(uint32_t colorBuffer,
         return -1;
     }
 
-    fb->updateColorBufferDeprecated(colorBuffer, x, y, width, height,
-                                    format, type, pixels);
+    fb->updateColorBufferDeprecated(colorBuffer, x, y, width, height, format, type, pixels,
+                                    pixels_size);
 
     GRSYNC_DPRINT("unlock gralloc cb lock");
     sGrallocSync()->unlockColorBufferPrepare();

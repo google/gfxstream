@@ -1494,6 +1494,34 @@ TEST_F(VkEmulationBufferTransferTest, ImportExternalMemoryClosesDupedFdOnAllocat
 }
 #endif
 
+TEST_F(VkEmulationBufferTransferTest, UpdateColorBufferFromBytesChecksPixelsSize) {
+    constexpr uint32_t kHandle = 10030;
+    constexpr uint32_t kWidth = 4;
+    constexpr uint32_t kHeight = 4;
+    constexpr size_t kExactBytes = kWidth * kHeight * 4;
+
+    ASSERT_TRUE(mVkEmu->createVkColorBuffer(kWidth, kHeight, GfxstreamFormat::R8G8B8A8_UNORM,
+                                            kHandle, /*vulkanOnly=*/true,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+    std::vector<uint8_t> oversized(kExactBytes * 2, 0x5A);
+    std::vector<uint8_t> exact(kExactBytes, 0x3C);
+
+    // The explicit-size overload enforces at-least sizing (rejects short, accepts exact and
+    // larger).
+    EXPECT_FALSE(mVkEmu->updateColorBufferFromBytes(kHandle, 0, 0, kWidth, kHeight,
+                                                    oversized.data(), kExactBytes - 1));
+    EXPECT_TRUE(mVkEmu->updateColorBufferFromBytes(kHandle, 0, 0, kWidth, kHeight, exact.data(),
+                                                   kExactBytes));
+    EXPECT_TRUE(mVkEmu->updateColorBufferFromBytes(kHandle, 0, 0, kWidth, kHeight, oversized.data(),
+                                                   oversized.size()));
+
+    // The std::vector overload enforces exact sizing.
+    EXPECT_FALSE(mVkEmu->updateColorBufferFromBytes(kHandle, oversized));
+    EXPECT_TRUE(mVkEmu->updateColorBufferFromBytes(kHandle, exact));
+
+    EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kHandle));
+}
+
 struct BarrierRecordingDispatch {
     static inline PFN_vkGetInstanceProcAddr sRealGetInstanceProcAddr = nullptr;
     static inline PFN_vkGetDeviceProcAddr sRealGetDeviceProcAddr = nullptr;

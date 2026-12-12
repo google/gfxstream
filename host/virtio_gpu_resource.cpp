@@ -1180,7 +1180,7 @@ int VirtioGpuResource::WriteToColorBufferFromLinear(uint64_t offset, stream_rend
     // We always xfer the whole thing again to GL
     // since it's fiddly to calc / copy-out subregions
     if (!fb->updateColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
-                               format, mLinear.data())) {
+                               format, mLinear.data(), mLinear.size())) {
         GFXSTREAM_ERROR("Failed to update ColorBuffer %u from linear.", mId);
         return -EINVAL;
     }

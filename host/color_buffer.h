@@ -90,6 +90,8 @@ class ColorBuffer : public IColorBuffer, public LazySnapshotObj<ColorBuffer> {
 
     bool updateFromBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
                          const void* pixels, void* metadata = nullptr) override;
+    bool updateFromBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
+                         const void* pixels, size_t pixelsSize, void* metadata) override;
     bool updateGlFromBytes(const void* bytes, std::size_t bytesSize);
 
     bool invalidateForBackend(Backend backend) override;

@@ -275,8 +275,12 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     // Returns true on success, false otherwise.
     bool updateColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
                            GfxstreamFormat pixelFormat, void* pixels);
+    bool updateColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+                           GfxstreamFormat pixelFormat, void* pixels, size_t pixelsSize);
     bool updateColorBufferDeprecated(HandleType p_colorbuffer, int x, int y, int width, int height,
                                      GLenum format, GLenum type, void* pixels);
+    bool updateColorBufferDeprecated(HandleType p_colorbuffer, int x, int y, int width, int height,
+                                     GLenum format, GLenum type, void* pixels, size_t pixelsSize);
     bool updateColorBufferDeprecated(HandleType p_colorbuffer, int x, int y, int width, int height,
                                      GLenum format, FrameworkFormat frameworkFormat, void* pixels);
 

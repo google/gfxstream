@@ -66,6 +66,10 @@ class IColorBuffer {
 
     virtual bool updateFromBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
                                  const void* pixels, void* metadata = nullptr) = 0;
+    virtual bool updateFromBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
+                                 const void* pixels, size_t /*pixelsSize*/, void* metadata) {
+        return updateFromBytes(x, y, width, height, pixelsFormat, pixels, metadata);
+    }
 
     virtual std::optional<BlobDescriptorInfo> exportBlob() = 0;
 };

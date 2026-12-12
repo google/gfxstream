@@ -469,9 +469,11 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     bool updateBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* pixels);
 
     bool updateColorBuffer(HandleType colorbuffer, int x, int y, int width, int height,
-                           GfxstreamFormat pixelsFormat, void* pixels);
+                           GfxstreamFormat pixelsFormat, void* pixels,
+                           std::optional<size_t> pixelsSize = std::nullopt);
     bool updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width, int height,
-                                     GLenum format, GLenum type, void* pixels);
+                                     GLenum format, GLenum type, void* pixels,
+                                     std::optional<size_t> pixelsSize = std::nullopt);
     bool updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width, int height,
                                      GLenum format, FrameworkFormat frameworkFormat, void* pixels);
 
@@ -2978,7 +2980,8 @@ bool FrameBuffer::Impl::updateBuffer(HandleType p_buffer, uint64_t offset, uint6
 }
 
 bool FrameBuffer::Impl::updateColorBuffer(HandleType p_colorbuffer, int x, int y, int width,
-                                          int height, GfxstreamFormat pixelsFormat, void* pixels) {
+                                          int height, GfxstreamFormat pixelsFormat, void* pixels,
+                                          std::optional<size_t> pixelsSize) {
     GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DEFAULT_CATEGORY,
                           "FrameBuffer::Impl::updateColorBuffer()", "ColorBuffer", p_colorbuffer);
 
@@ -2994,13 +2997,16 @@ bool FrameBuffer::Impl::updateColorBuffer(HandleType p_colorbuffer, int x, int y
         return false;
     }
 
-    return colorBuffer->updateFromBytes(x, y, width, height, pixelsFormat, pixels);
+    return pixelsSize.has_value()
+               ? colorBuffer->updateFromBytes(x, y, width, height, pixelsFormat, pixels,
+                                              *pixelsSize, nullptr)
+               : colorBuffer->updateFromBytes(x, y, width, height, pixelsFormat, pixels);
 }
 
 bool FrameBuffer::Impl::updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
                                                     int height, GLenum pixelsFormat,
-                                                    GLenum pixelsType,
-                                                    void* pixels) {
+                                                    GLenum pixelsType, void* pixels,
+                                                    std::optional<size_t> pixelsSize) {
     auto formatOpt = GetGfxstreamFormat(m_features, pixelsFormat, pixelsType);
     if (!formatOpt) {
         GFXSTREAM_ERROR("Unsupported gl-format:%d gl-type:%d",
@@ -3008,7 +3014,7 @@ bool FrameBuffer::Impl::updateColorBufferDeprecated(HandleType colorbuffer, int 
         return false;
     }
     auto format = *formatOpt;
-    return updateColorBuffer(colorbuffer, x, y, width, height, format, pixels);
+    return updateColorBuffer(colorbuffer, x, y, width, height, format, pixels, pixelsSize);
 }
 
 bool FrameBuffer::Impl::updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
@@ -6252,11 +6258,24 @@ bool FrameBuffer::updateColorBuffer(HandleType colorbuffer, int x, int y, int wi
     return mImpl->updateColorBuffer(colorbuffer, x, y, width, height, pixelsFormat, pixels);
 }
 
+bool FrameBuffer::updateColorBuffer(HandleType colorbuffer, int x, int y, int width, int height,
+                                    GfxstreamFormat pixelsFormat, void* pixels, size_t pixelsSize) {
+    return mImpl->updateColorBuffer(colorbuffer, x, y, width, height, pixelsFormat, pixels,
+                                    pixelsSize);
+}
+
 bool FrameBuffer::updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
                                               int height, GLenum format, GLenum type,
                                               void* pixels) {
     return mImpl->updateColorBufferDeprecated(colorbuffer, x, y, width, height, format, type,
                                               pixels);
+}
+
+bool FrameBuffer::updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
+                                              int height, GLenum format, GLenum type, void* pixels,
+                                              size_t pixelsSize) {
+    return mImpl->updateColorBufferDeprecated(colorbuffer, x, y, width, height, format, type,
+                                              pixels, pixelsSize);
 }
 
 bool FrameBuffer::updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
