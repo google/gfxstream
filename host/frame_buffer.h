@@ -194,6 +194,12 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     // the instance is destroyed automatically.
     void closeColorBuffer(HandleType p_colorbuffer);
 
+    // Synchronously destroy |p_colorbuffer| regardless of its reference count
+    // and remove it from every process-owned set, even when RefCountPipe is
+    // enabled. Only safe for host-side rollback before the handle is exposed
+    // to the guest.
+    void destroyColorBuffer(HandleType p_colorbuffer);
+
     // Destroy a Buffer created previously. |p_buffer| is its handle value as
     // returned by createBuffer().
     void closeBuffer(HandleType p_colorbuffer);

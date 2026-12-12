@@ -436,6 +436,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     void closeColorBuffer(HandleType p_colorbuffer);
 
+    void destroyColorBuffer(HandleType p_colorbuffer);
+
     void closeBuffer(HandleType p_colorbuffer);
 
     bool importBuffer(HandleType handle, const struct stream_renderer_handle* importHandle,
@@ -2513,6 +2515,33 @@ void FrameBuffer::Impl::closeColorBuffer(HandleType p_colorbuffer) {
             toCleanup.push_back(p_colorbuffer);
         }
     }
+}
+
+void FrameBuffer::Impl::destroyColorBuffer(HandleType p_colorbuffer) {
+    AutoLock mutex(m_lock);
+    if (m_refCountPipeEnabled) {
+        decColorBufferRefCountLocked(p_colorbuffer);
+        return;
+    }
+    for (auto procIt = m_procOwnedColorBuffers.begin(); procIt != m_procOwnedColorBuffers.end();) {
+        procIt->second.erase(p_colorbuffer);
+        if (procIt->second.empty()) {
+            procIt = m_procOwnedColorBuffers.erase(procIt);
+        } else {
+            ++procIt;
+        }
+    }
+    {
+        AutoLock colorBufferMapLock(m_colorBufferMapLock);
+        auto c = m_colorbuffers.find(p_colorbuffer);
+        if (c != m_colorbuffers.end()) {
+            if (c->second.closedTs != 0) {
+                eraseDelayedCloseColorBufferLocked(c->first, c->second.closedTs);
+            }
+            m_colorbuffers.erase(c);
+        }
+    }
+    performDelayedColorBufferCloseLocked(false);
 }
 
 void FrameBuffer::Impl::closeBuffer(HandleType p_buffer) {
@@ -5998,6 +6027,10 @@ int FrameBuffer::openColorBuffer(HandleType p_colorbuffer) {
 
 void FrameBuffer::closeColorBuffer(HandleType p_colorbuffer) {
     mImpl->closeColorBuffer(p_colorbuffer);
+}
+
+void FrameBuffer::destroyColorBuffer(HandleType p_colorbuffer) {
+    mImpl->destroyColorBuffer(p_colorbuffer);
 }
 
 void FrameBuffer::closeBuffer(HandleType p_buffer) { mImpl->closeBuffer(p_buffer); }

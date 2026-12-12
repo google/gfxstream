@@ -34,6 +34,7 @@
 #include "gfxstream/host/features.h"
 #include "gfxstream/host/file_stream.h"
 #include "gfxstream/host/gfxstream_format.h"
+#include "gfxstream/host/guest_operations.h"
 #include "gfxstream/host/hwc2.h"
 #include "gfxstream/host/mem_stream.h"
 #include "gfxstream/host/testing/GLSnapshotTesting.h"
@@ -5517,11 +5518,20 @@ class FrameBufferGuestVulkanOnlyTest : public ::testing::Test {
         }
     }
 
-    bool initFrameBuffer(int width, int height, bool vulkanNativeSwapchain = false) {
+    bool initFrameBuffer(int width, int height, bool vulkanNativeSwapchain = false,
+                         bool refCountPipe = false) {
+        return initFrameBuffer(width, height, vulkanNativeSwapchain, refCountPipe,
+                               /*noDelayCloseColorBuffer=*/false);
+    }
+
+    bool initFrameBuffer(int width, int height, bool vulkanNativeSwapchain, bool refCountPipe,
+                         bool noDelayCloseColorBuffer) {
         FeatureSet features = {};
         features.Vulkan.setEnabled(true);
         features.GuestVulkanOnly.setEnabled(true);
         features.VulkanNativeSwapchain.setEnabled(vulkanNativeSwapchain);
+        features.RefCountPipe.setEnabled(refCountPipe);
+        features.NoDelayCloseColorBuffer.setEnabled(noDelayCloseColorBuffer);
         features.HostComposition.setEnabled(true);
         features.HwcMultiConfigs.setEnabled(true);
         features.Surfaceless.setEnabled(true);
@@ -5740,6 +5750,72 @@ TEST_F(FrameBufferGuestVulkanOnlyTest, ComposeWithNeedPostAndDisplayConfigResize
 
     mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
     mFb->closeColorBuffer(target);
+}
+
+TEST_F(FrameBufferGuestVulkanOnlyTest, DestroyColorBufferHandlesRefCountPipeEnabledAndDisabled) {
+    const int savedApiLevel = get_gfxstream_guest_android_api_level();
+    struct ApiLevelGuard {
+        int level;
+        ~ApiLevelGuard() { set_gfxstream_guest_android_api_level(level); }
+    } apiLevelGuard{savedApiLevel};
+
+    // RefCountPipe enabled: destroyColorBuffer() immediately removes the ColorBuffer.
+    ASSERT_TRUE(initFrameBuffer(16, 16, /*vulkanNativeSwapchain=*/false, /*refCountPipe=*/true));
+    constexpr HandleType kRefCountPipeHandle = 41001;
+    ASSERT_TRUE(mFb->createColorBufferWithResourceHandle(4, 4, GfxstreamFormat::R8G8B8A8_UNORM,
+                                                         kRefCountPipeHandle));
+    ASSERT_EQ(0, mFb->openColorBuffer(kRefCountPipeHandle));
+    ASSERT_NE(nullptr, mFb->findColorBuffer(kRefCountPipeHandle));
+    mFb->destroyColorBuffer(kRefCountPipeHandle);
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(kRefCountPipeHandle));
+    FrameBuffer::finalize();
+    mFb = nullptr;
+
+    // RefCountPipe disabled: covers post-O unopened (refcount=0, no underflow), post-O opened
+    // (refcount=1, immediate erase), and pre-O opened (refcount=2 + m_procOwnedColorBuffers).
+    ASSERT_TRUE(initFrameBuffer(16, 16, /*vulkanNativeSwapchain=*/false, /*refCountPipe=*/false,
+                                /*noDelayCloseColorBuffer=*/true));
+    set_gfxstream_guest_android_api_level(34);
+    constexpr HandleType kUnopenedHandle = 41002;
+    ASSERT_TRUE(mFb->createColorBufferWithResourceHandle(4, 4, GfxstreamFormat::R8G8B8A8_UNORM,
+                                                         kUnopenedHandle));
+    ASSERT_NE(nullptr, mFb->findColorBuffer(kUnopenedHandle));
+    mFb->destroyColorBuffer(kUnopenedHandle);
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(kUnopenedHandle));
+
+    constexpr HandleType kOpenedHandle = 41003;
+    ASSERT_TRUE(mFb->createColorBufferWithResourceHandle(4, 4, GfxstreamFormat::R8G8B8A8_UNORM,
+                                                         kOpenedHandle));
+    ASSERT_EQ(0, mFb->openColorBuffer(kOpenedHandle));
+    mFb->destroyColorBuffer(kOpenedHandle);
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(kOpenedHandle));
+
+    // Pre-O (API 25): registerColorBufferLocked initializes refcount=1 and records puid ownership,
+    // and openColorBuffer increments refcount=2. destroyColorBuffer must erase both the map entry
+    // and stale m_procOwnedColorBuffers entries so subsequent process cleanup does not affect a
+    // reused handle.
+    set_gfxstream_guest_android_api_level(25);
+    constexpr HandleType kPreOHandle = 41004;
+    constexpr uint64_t kTestPuid = 777;
+    {
+        RenderThreadInfo rti;
+        rti.setPuid(kTestPuid);
+        ASSERT_TRUE(mFb->createColorBufferWithResourceHandle(4, 4, GfxstreamFormat::R8G8B8A8_UNORM,
+                                                             kPreOHandle));
+        ASSERT_EQ(0, mFb->openColorBuffer(kPreOHandle));
+        mFb->destroyColorBuffer(kPreOHandle);
+        EXPECT_EQ(nullptr, mFb->findColorBuffer(kPreOHandle));
+        rti.setPuid(0);
+    }
+    // Re-create the same handle under puid=0 and signal kTestPuid dead: must remain alive.
+    ASSERT_TRUE(mFb->createColorBufferWithResourceHandle(4, 4, GfxstreamFormat::R8G8B8A8_UNORM,
+                                                         kPreOHandle));
+    ASSERT_EQ(0, mFb->openColorBuffer(kPreOHandle));
+    mFb->signalGuestProcessDead(kTestPuid);
+    mFb->waitForAllPendingCleanups();
+    EXPECT_NE(nullptr, mFb->findColorBuffer(kPreOHandle));
+    mFb->destroyColorBuffer(kPreOHandle);
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(kPreOHandle));
 }
 
 class CapturingPoisonedIOStream : public IOStream {
