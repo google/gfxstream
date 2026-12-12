@@ -164,7 +164,86 @@ TEST_F(GfxStreamBackendTest, ResourceSharingQueriesValidateArguments) {
     uint64_t modifier = 0;
     EXPECT_EQ(stream_renderer_resource_get_modifier(kResId, nullptr), -EINVAL);
     EXPECT_EQ(stream_renderer_resource_get_modifier(kUnknownResId, &modifier), -EINVAL);
+    uint64_t size = 0;
+    EXPECT_EQ(stream_renderer_resource_get_allocation_size(kResId, nullptr), -EINVAL);
+    EXPECT_EQ(stream_renderer_resource_get_allocation_size(kUnknownResId, &size), -EINVAL);
     stream_renderer_resource_unref(kResId);
+}
+
+TEST_F(GfxStreamBackendTest, ResourceGetModifierAndAllocationSizeBehavior) {
+    if (!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver()) {
+        GTEST_SKIP() << "Vulkan driver not provided in test environment.";
+    }
+    std::vector<stream_renderer_param> vkParams = streamRendererParams;
+    for (auto& param : vkParams) {
+        if (param.key == STREAM_RENDERER_PARAM_RENDERER_FLAGS) {
+            param.value = STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT |
+                          STREAM_RENDERER_FLAGS_USE_VK_BIT |
+                          STREAM_RENDERER_FLAGS_VULKAN_NATIVE_SWAPCHAIN_BIT;
+        }
+    }
+    ASSERT_EQ(stream_renderer_init(vkParams.data(), vkParams.size()), 0);
+
+    // Valid ColorBuffer returns a valid DRM modifier and positive allocation size.
+    constexpr uint32_t kCbId = 11;
+    struct stream_renderer_resource_create_args cbArgs = {
+        .handle = kCbId,
+        .target = 2,  // PIPE_TEXTURE_2D
+        .format = VIRGL_FORMAT_R8G8B8A8_UNORM,
+        .bind = VIRGL_BIND_SAMPLER_VIEW,
+        .width = 16,
+        .height = 16,
+        .depth = 1,
+        .array_size = 1,
+    };
+    ASSERT_EQ(stream_renderer_resource_create(&cbArgs, nullptr, 0), 0);
+
+    uint64_t modifier = 0x12345678ULL;
+    EXPECT_EQ(stream_renderer_resource_get_modifier(kCbId, &modifier), 0);
+    EXPECT_TRUE(modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID)
+        << "Unexpected modifier: 0x" << std::hex << modifier;
+
+    uint64_t cbSize = 0;
+    EXPECT_EQ(stream_renderer_resource_get_allocation_size(kCbId, &cbSize), 0);
+    EXPECT_GE(cbSize, 16u * 16u * 4u);
+
+    // BUFFER resource has positive allocation size, but get_modifier rejects non-ColorBuffers.
+    constexpr uint32_t kBufId = 12;
+    struct stream_renderer_resource_create_args bufArgs = {
+        .handle = kBufId,
+        .target = 0,  // PIPE_BUFFER
+        .format = VIRGL_FORMAT_R8_UNORM,
+        .bind = VIRGL_BIND_LINEAR,
+        .width = 4096,
+        .height = 1,
+        .depth = 1,
+        .array_size = 1,
+    };
+    ASSERT_EQ(stream_renderer_resource_create(&bufArgs, nullptr, 0), 0);
+    EXPECT_EQ(stream_renderer_resource_get_modifier(kBufId, &modifier), -EINVAL);
+    uint64_t bufSize = 0;
+    EXPECT_EQ(stream_renderer_resource_get_allocation_size(kBufId, &bufSize), 0);
+    EXPECT_GE(bufSize, 4096u);
+
+    // PIPE resource rejects both get_modifier and get_allocation_size.
+    constexpr uint32_t kPipeId = 13;
+    struct stream_renderer_resource_create_args pipeArgs = {
+        .handle = kPipeId,
+        .target = 0,  // PIPE_BUFFER
+        .format = VIRGL_FORMAT_R8_UNORM,
+        .bind = VIRGL_BIND_CUSTOM,
+        .width = 64,
+        .height = 1,
+        .depth = 1,
+        .array_size = 1,
+    };
+    ASSERT_EQ(stream_renderer_resource_create(&pipeArgs, nullptr, 0), 0);
+    EXPECT_EQ(stream_renderer_resource_get_modifier(kPipeId, &modifier), -EINVAL);
+    EXPECT_EQ(stream_renderer_resource_get_allocation_size(kPipeId, &bufSize), -EINVAL);
+
+    stream_renderer_resource_unref(kPipeId);
+    stream_renderer_resource_unref(kBufId);
+    stream_renderer_resource_unref(kCbId);
 }
 
 // Tests compile and link only.

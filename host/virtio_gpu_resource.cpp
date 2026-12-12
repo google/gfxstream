@@ -791,6 +791,34 @@ int VirtioGpuResource::GetModifier(uint64_t* outModifier) const {
     return 0;
 }
 
+int VirtioGpuResource::GetAllocationSize(uint64_t* outSize) const {
+    if (!outSize) {
+        GFXSTREAM_ERROR("Failed to get allocation size for resource %u: null output.", mId);
+        return -EINVAL;
+    }
+    if (mResourceType != VirtioGpuResourceType::COLOR_BUFFER &&
+        mResourceType != VirtioGpuResourceType::BUFFER) {
+        GFXSTREAM_ERROR(
+            "Failed to get allocation size for resource %u: not a ColorBuffer or Buffer.", mId);
+        return -EINVAL;
+    }
+    auto* fb = FrameBuffer::getFB();
+    if (!fb) {
+        GFXSTREAM_ERROR(
+            "Failed to get allocation size for resource %u: FrameBuffer not initialized.", mId);
+        return -EINVAL;
+    }
+    const std::optional<uint64_t> size =
+        fb->getVulkanAllocationSize(mId, mResourceType == VirtioGpuResourceType::COLOR_BUFFER);
+    if (!size) {
+        GFXSTREAM_ERROR("Failed to get allocation size for resource %u: no Vulkan allocation.",
+                        mId);
+        return -EINVAL;
+    }
+    *outSize = *size;
+    return 0;
+}
+
 int VirtioGpuResource::GetVulkanInfo(struct stream_renderer_vulkan_info* outInfo) const {
     if (!outInfo) {
         GFXSTREAM_ERROR("Failed to get Vulkan info for resource %u: null output.", mId);

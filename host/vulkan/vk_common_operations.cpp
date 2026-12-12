@@ -3266,7 +3266,7 @@ bool VkEmulation::getColorBufferAllocationInfoLocked(uint32_t colorBufferHandle,
                                                      bool* outMemoryIsDedicatedAlloc,
                                                      void** outMappedPtr) {
     auto info = gfxstream::base::find(mColorBuffers, colorBufferHandle);
-    if (!info) {
+    if (!info || !info->initialized) {
         return false;
     }
 
