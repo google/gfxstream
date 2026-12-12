@@ -17,7 +17,9 @@
 #if GFXSTREAM_ENABLE_HOST_GLES
 #include "host/gl/emulation_gl.h"
 #endif
+#include <mutex>
 #include <optional>
+#include <vector>
 
 #include "frame_buffer.h"
 #include "gfxstream/common/logging.h"
@@ -53,6 +55,16 @@ bool isGlImportableExternalHandleType(uint32_t streamHandleType) {
     return streamHandleType == STREAM_HANDLE_TYPE_MEM_OPAQUE_FD;
 #endif
 }
+
+#if GFXSTREAM_ENABLE_HOST_GLES
+// YUVConverter::getYUVOffsets() only implements NV12, YV12, YV21, and P010; NV21 and P210 hit
+// GFXSTREAM_FATAL in ColorBufferGl::getRequiredDataSize()/replaceContents()/readContents() and
+// subUpdate(). Keep EmulationGl::isFormatSupported() unchanged so VirtioGpuFrontend::fillCaps()
+// continues advertising VIRGL_FORMAT_P210 for Vulkan-backed resources.
+bool supportsColorBufferGlByteSync(GfxstreamFormat format) {
+    return format != GfxstreamFormat::NV21 && format != GfxstreamFormat::P210;
+}
+#endif
 
 GfxstreamFormat GfxstreamFormatFromUint32(uint32_t value) {
     if (!IsValidGfxstreamFormat(value)) {
@@ -128,6 +140,12 @@ class ColorBuffer::Impl : public LazySnapshotObj<ColorBuffer::Impl> {
    private:
     Impl(HandleType, uint32_t width, uint32_t height, GfxstreamFormat format);
 
+    bool isCrossProcessSharedLocked() const { return mImportedFromVk || mExportedCrossProcess; }
+    bool flushFromGlLocked();
+    bool flushFromVkLocked();
+    bool flushFromVkBytesLocked(const void* bytes, size_t bytesSize);
+    bool invalidateForVkLocked();
+
     const HandleType mHandle;
     const uint32_t mWidth;
     const uint32_t mHeight;
@@ -141,8 +159,14 @@ class ColorBuffer::Impl : public LazySnapshotObj<ColorBuffer::Impl> {
     // If Vk emulation is enabled.
     std::unique_ptr<ColorBufferVk> mColorBufferVk;
 
+    // Protects mGlTexDirty and cross-backend GL/VK synchronization against
+    // concurrent PostWorker and render/RPC thread access.
+    std::mutex mSyncMutex;
     bool mGlAndVkAreSharingExternalMemory = false;
     bool mGlTexDirty = false;
+    bool mImportedFromVk = false;
+    bool mExportedCrossProcess = false;
+    bool mHasVkImageBacking = true;
 
     static constexpr uint32_t kSnapshotMagicNumber = 0xCAFEFACE;
 };
@@ -243,10 +267,6 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::import(
     gl::EmulationGl* emulationGl, vk::VkEmulation* emulationVk, HandleType handle,
     const struct stream_renderer_handle* importHandle,
     const struct stream_renderer_import_data* importData) {
-    if (emulationGl) {
-        GFXSTREAM_ERROR("Failed to import ColorBuffer:%u: EmulationGl not supported.", handle);
-        return nullptr;
-    }
     if (!emulationVk) {
         GFXSTREAM_ERROR("Failed to import ColorBuffer:%u: VkEmulation not available.", handle);
         return nullptr;
@@ -285,6 +305,61 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::import(
 
     std::unique_ptr<Impl> colorBuffer(new Impl(handle, width, height, format));
     colorBuffer->mColorBufferVk = std::move(colorBufferVk);
+    // Platform AHB imports leave cbInfo.image == VK_NULL_HANDLE in VkEmulation::importColorBuffer()
+    // so they cannot sync pixels via mColorBufferVk byte readback/updates.
+    const bool hasVkImageBacking = (importHandle->handle_type != STREAM_HANDLE_TYPE_PLATFORM_AHB);
+    colorBuffer->mHasVkImageBacking = hasVkImageBacking;
+    colorBuffer->mImportedFromVk = hasVkImageBacking;
+
+#if GFXSTREAM_ENABLE_HOST_GLES
+    // Imported ColorBuffers may intentionally omit a GL backing (AHB, formats without GL byte
+    // sync, or GL creation failure). Snapshotting imported resources with EmulationGl enabled is
+    // not supported because onSave() skips the GL record while create(stream) always loads one;
+    // callers such as VulkanProcessIsolation disable snapshots.
+    if (hasVkImageBacking && emulationGl && emulationGl->isFormatSupported(format) &&
+        supportsColorBufferGlByteSync(format)) {
+        colorBuffer->mColorBufferGl = emulationGl->createColorBuffer(width, height, format, handle);
+        if (!colorBuffer->mColorBufferGl) {
+            GFXSTREAM_WARNING(
+                "ColorBuffer::import(%u): failed to initialize ColorBufferGl; using Vulkan-only "
+                "backing.",
+                handle);
+        } else if (shouldAttemptExternalMemorySharing(format) &&
+                   isGlImportableExternalHandleType(importHandle->handle_type) &&
+                   emulationGl->isGlesVulkanInteropSupported() &&
+                   emulationVk->isGlInteropSupported()) {
+            auto memoryExport = emulationVk->exportColorBufferMemory(handle);
+            if (memoryExport) {
+                if (!isGlImportableExternalHandleType(memoryExport->handleInfo.streamHandleType)) {
+                    (void)memoryExport->handleInfo.toBlobDescriptorValue();
+                } else if (colorBuffer->mColorBufferGl->importMemory(
+                               memoryExport->handleInfo.toManagedDescriptor(), memoryExport->size,
+                               memoryExport->dedicatedAllocation, memoryExport->linearTiling,
+                               /*preserveContents=*/false)) {
+                    colorBuffer->mGlAndVkAreSharingExternalMemory = true;
+                    emulationVk->setColorBufferGlExported(handle, true);
+                } else {
+                    GFXSTREAM_ERROR("Failed to import memory to ColorBufferGl:%d", handle);
+                }
+            }
+        }
+        // Populate the unshared GL texture from the imported Vulkan backing so GL consumers
+        // reading getColorBufferGl() before an explicit invalidateForGl() do not see uninitialized
+        // pixels.
+        if (colorBuffer->mColorBufferGl && colorBuffer->mImportedFromVk &&
+            !colorBuffer->mGlAndVkAreSharingExternalMemory) {
+            if (!colorBuffer->flushFromVk()) {
+                GFXSTREAM_WARNING(
+                    "ColorBuffer::import(%u): failed initial Vulkan-to-GL sync for unshared "
+                    "ColorBufferGl.",
+                    handle);
+            }
+        }
+    }
+#else
+    (void)emulationGl;
+#endif
+
     return colorBuffer;
 }
 
@@ -363,7 +438,14 @@ bool ColorBuffer::Impl::readToBytes(int x, int y, int width, int height,
     touch();
 
 #if GFXSTREAM_ENABLE_HOST_GLES
-    if (mColorBufferGl) {
+    if (mColorBufferGl && (supportsColorBufferGlByteSync(mFormat) || !mColorBufferVk)) {
+        std::lock_guard<std::mutex> lock(mSyncMutex);
+        if (isCrossProcessSharedLocked() && mColorBufferVk && mHasVkImageBacking &&
+            !mGlAndVkAreSharingExternalMemory && !mGlTexDirty) {
+            if (!flushFromVkLocked()) {
+                return false;
+            }
+        }
         return mColorBufferGl->readPixels(x, y, width, height, pixelsFormat, outPixels,
                                           outPixelsSize);
     }
@@ -383,7 +465,14 @@ void ColorBuffer::Impl::readToBytesScaled(
     touch();
 
 #if GFXSTREAM_ENABLE_HOST_GLES
-    if (mColorBufferGl) {
+    if (mColorBufferGl && (supportsColorBufferGlByteSync(mFormat) || !mColorBufferVk)) {
+        std::lock_guard<std::mutex> lock(mSyncMutex);
+        if (isCrossProcessSharedLocked() && mColorBufferVk && mHasVkImageBacking &&
+            !mGlAndVkAreSharingExternalMemory && !mGlTexDirty) {
+            if (!flushFromVkLocked()) {
+                return;
+            }
+        }
         mColorBufferGl->readPixelsScaled(pixelsWidth, pixelsHeight, pixelsRotation, rect,
                                          pixelsFormat, outPixels, colorTransform);
         return;
@@ -404,7 +493,24 @@ bool ColorBuffer::Impl::readYuvToBytes(int x, int y, int width, int height, void
     touch();
 
 #if GFXSTREAM_ENABLE_HOST_GLES
-    if (mColorBufferGl) {
+    if (mColorBufferGl && (supportsColorBufferGlByteSync(mFormat) || !mColorBufferVk)) {
+        std::lock_guard<std::mutex> lock(mSyncMutex);
+        if (!mColorBufferGl->canReadYuvContents()) {
+            if (mColorBufferVk && mHasVkImageBacking && !mGlTexDirty) {
+                return mColorBufferVk->readToBytes(x, y, width, height, outPixels, outPixelsSize);
+            }
+            GFXSTREAM_ERROR(
+                "Failed to read YUV ColorBuffer:%d: glGetTexImage is unavailable and GL backing "
+                "cannot be read back.",
+                mHandle);
+            return false;
+        }
+        if (isCrossProcessSharedLocked() && mColorBufferVk && mHasVkImageBacking &&
+            !mGlAndVkAreSharingExternalMemory && !mGlTexDirty) {
+            if (!flushFromVkLocked()) {
+                return false;
+            }
+        }
         return mColorBufferGl->readPixelsYUVCached(x, y, width, height, outPixels, outPixelsSize);
     }
 #endif
@@ -427,11 +533,31 @@ bool ColorBuffer::Impl::updateFromBytes(int x, int y, int width, int height,
         return false;
     }
 
+    const bool isPartialUpdate = x != 0 || y != 0 || width != static_cast<int>(mWidth) ||
+                                 height != static_cast<int>(mHeight);
+
 #if GFXSTREAM_ENABLE_HOST_GLES
-    if (mColorBufferGl) {
+    if (mColorBufferGl && (supportsColorBufferGlByteSync(mFormat) || !mColorBufferVk)) {
+        std::lock_guard<std::mutex> lock(mSyncMutex);
+        if (!isPartialUpdate && pixelsSize.has_value() && pixelsFormat == mFormat) {
+            const size_t requiredBytes = mColorBufferGl->getRequiredDataSize();
+            if (*pixelsSize < requiredBytes) {
+                GFXSTREAM_ERROR(
+                    "Failed to update ColorBuffer:%u: input buffer size %zu is smaller than "
+                    "required %zu bytes.",
+                    mHandle, *pixelsSize, requiredBytes);
+                return false;
+            }
+        }
+        if (isPartialUpdate && isCrossProcessSharedLocked() && mColorBufferVk &&
+            mHasVkImageBacking && !mGlAndVkAreSharingExternalMemory && !mGlTexDirty) {
+            if (!flushFromVkLocked()) {
+                return false;
+            }
+        }
         bool res = mColorBufferGl->subUpdate(x, y, width, height, pixelsFormat, pixels, metadata);
         if (res) {
-            flushFromGl();
+            return flushFromGlLocked();
         }
         return res;
     }
@@ -449,8 +575,9 @@ bool ColorBuffer::Impl::updateFromBytes(int x, int y, int width, int height,
 
 bool ColorBuffer::Impl::updateGlFromBytes(const void* bytes, std::size_t bytesSize) {
 #if GFXSTREAM_ENABLE_HOST_GLES
-    if (mColorBufferGl) {
+    if (mColorBufferGl && supportsColorBufferGlByteSync(mFormat)) {
         touch();
+        std::lock_guard<std::mutex> lock(mSyncMutex);
 
         return mColorBufferGl->replaceContents(bytes, bytesSize);
     }
@@ -477,28 +604,65 @@ bool ColorBuffer::Impl::importHandle(void* handle, bool preserveContent) {
 }
 
 bool ColorBuffer::Impl::flushFromGl() {
-    if (!(mColorBufferGl && mColorBufferVk)) {
+    std::lock_guard<std::mutex> lock(mSyncMutex);
+    return flushFromGlLocked();
+}
+
+bool ColorBuffer::Impl::flushFromGlLocked() {
+    if (!(mColorBufferGl && mColorBufferVk && mHasVkImageBacking)) {
         return true;
     }
 
     if (mGlAndVkAreSharingExternalMemory) {
         return true;
     }
+
+#if GFXSTREAM_ENABLE_HOST_GLES
+    if (!supportsColorBufferGlByteSync(mFormat)) {
+        GFXSTREAM_WARNING(
+            "Skipping GL-to-VK flush for unsupported GL YUV format on ColorBuffer:%d.", mHandle);
+        return false;
+    }
+    if (!mColorBufferGl->canReadYuvContents()) {
+        // Avoid setting mGlTexDirty = true when GL YUV texture readback is unavailable, which
+        // would permanently stall subsequent VK-to-GL syncs and exportBlob().
+        GFXSTREAM_WARNING(
+            "Skipping GL-to-VK flush for YUV ColorBuffer:%d: glGetTexImage is unavailable.",
+            mHandle);
+        return false;
+    }
+#endif
 
     // ColorBufferGl is currently considered the "main" backing. If this changes,
     // the "main"  should be updated from the current contents of the GL backing.
     mGlTexDirty = true;
+    if (isCrossProcessSharedLocked()) {
+        // Propagate GL writes back to the shared cross-process Vulkan backing immediately and
+        // clear mGlTexDirty so subsequent reads still pick up peer-process Vulkan updates.
+        return invalidateForVkLocked();
+    }
     return true;
 }
 
 bool ColorBuffer::Impl::flushFromVk() {
-    if (!(mColorBufferGl && mColorBufferVk)) {
+    std::lock_guard<std::mutex> lock(mSyncMutex);
+    return flushFromVkLocked();
+}
+
+bool ColorBuffer::Impl::flushFromVkLocked() {
+    if (!(mColorBufferGl && mColorBufferVk && mHasVkImageBacking)) {
         return true;
     }
 
     if (mGlAndVkAreSharingExternalMemory) {
         return true;
     }
+#if GFXSTREAM_ENABLE_HOST_GLES
+    if (!supportsColorBufferGlByteSync(mFormat)) {
+        mGlTexDirty = false;
+        return true;
+    }
+#endif
     std::vector<uint8_t> contents;
     if (!mColorBufferVk->readToBytes(&contents)) {
         GFXSTREAM_ERROR("Failed to get VK contents for ColorBuffer:%d", mHandle);
@@ -520,6 +684,11 @@ bool ColorBuffer::Impl::flushFromVk() {
 }
 
 bool ColorBuffer::Impl::flushFromVkBytes(const void* bytes, size_t bytesSize) {
+    std::lock_guard<std::mutex> lock(mSyncMutex);
+    return flushFromVkBytesLocked(bytes, bytesSize);
+}
+
+bool ColorBuffer::Impl::flushFromVkBytesLocked(const void* bytes, size_t bytesSize) {
     if (!(mColorBufferGl && mColorBufferVk)) {
         return true;
     }
@@ -529,6 +698,10 @@ bool ColorBuffer::Impl::flushFromVkBytes(const void* bytes, size_t bytesSize) {
     }
 
 #if GFXSTREAM_ENABLE_HOST_GLES
+    if (!supportsColorBufferGlByteSync(mFormat)) {
+        mGlTexDirty = false;
+        return true;
+    }
     if (mColorBufferGl) {
         if (!mColorBufferGl->replaceContents(bytes, bytesSize)) {
             GFXSTREAM_ERROR("Failed to update ColorBuffer:%d GL backing from VK bytes.", mHandle);
@@ -541,12 +714,17 @@ bool ColorBuffer::Impl::flushFromVkBytes(const void* bytes, size_t bytesSize) {
 }
 
 bool ColorBuffer::Impl::invalidateForGl() {
-    if (!(mColorBufferGl && mColorBufferVk)) {
+    std::lock_guard<std::mutex> lock(mSyncMutex);
+    if (!(mColorBufferGl && mColorBufferVk && mHasVkImageBacking)) {
         return true;
     }
 
     if (mGlAndVkAreSharingExternalMemory) {
         return true;
+    }
+
+    if (isCrossProcessSharedLocked() && !mGlTexDirty) {
+        return flushFromVkLocked();
     }
 
     // ColorBufferGl is currently considered the "main" backing. If this changes,
@@ -555,7 +733,12 @@ bool ColorBuffer::Impl::invalidateForGl() {
 }
 
 bool ColorBuffer::Impl::invalidateForVk() {
-    if (!(mColorBufferGl && mColorBufferVk)) {
+    std::lock_guard<std::mutex> lock(mSyncMutex);
+    return invalidateForVkLocked();
+}
+
+bool ColorBuffer::Impl::invalidateForVkLocked() {
+    if (!(mColorBufferGl && mColorBufferVk && mHasVkImageBacking)) {
         return true;
     }
 
@@ -568,6 +751,17 @@ bool ColorBuffer::Impl::invalidateForVk() {
     }
 
 #if GFXSTREAM_ENABLE_HOST_GLES
+    if (!supportsColorBufferGlByteSync(mFormat)) {
+        GFXSTREAM_WARNING("Skipping GL-to-VK sync for unsupported GL YUV format on ColorBuffer:%d.",
+                          mHandle);
+        return false;
+    }
+    if (!mColorBufferGl->canReadYuvContents()) {
+        GFXSTREAM_WARNING(
+            "Skipping GL-to-VK sync for YUV ColorBuffer:%d: glGetTexImage is unavailable.",
+            mHandle);
+        return false;
+    }
     std::vector<uint8_t> contents;
     if (!mColorBufferGl->readContents(&contents)) {
         GFXSTREAM_ERROR("Failed to get GL contents size for ColorBuffer:%d", mHandle);
@@ -588,7 +782,22 @@ std::optional<BlobDescriptorInfo> ColorBuffer::Impl::exportBlob() {
         return std::nullopt;
     }
 
-    return mColorBufferVk->exportBlob();
+    std::lock_guard<std::mutex> lock(mSyncMutex);
+#if GFXSTREAM_ENABLE_HOST_GLES
+    if (mColorBufferGl && mHasVkImageBacking && !mGlAndVkAreSharingExternalMemory) {
+        if (mGlTexDirty && !invalidateForVkLocked()) {
+            return std::nullopt;
+        }
+    }
+#endif
+
+    auto blob = mColorBufferVk->exportBlob();
+#if GFXSTREAM_ENABLE_HOST_GLES
+    if (blob && mColorBufferGl && mHasVkImageBacking && !mGlAndVkAreSharingExternalMemory) {
+        mExportedCrossProcess = true;
+    }
+#endif
+    return blob;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////

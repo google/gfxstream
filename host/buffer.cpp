@@ -105,13 +105,12 @@ std::unique_ptr<Buffer::Impl> Buffer::Impl::create(gl::EmulationGl* emulationGl,
 
 /*static*/
 std::unique_ptr<Buffer::Impl> Buffer::Impl::import(
-    gl::EmulationGl* emulationGl, vk::VkEmulation* emulationVk, HandleType handle,
+    gl::EmulationGl* /*emulationGl*/, vk::VkEmulation* emulationVk, HandleType handle,
     const struct stream_renderer_handle* importHandle,
     const struct stream_renderer_import_data* importData) {
-    if (emulationGl) {
-        GFXSTREAM_ERROR("Failed to import Buffer:%u: EmulationGl not supported.", handle);
-        return nullptr;
-    }
+    // Imported buffers are backed by cross-process Vulkan external memory. BufferGl does not
+    // share external memory with BufferVk, so keep mBufferGl null even when EmulationGl is
+    // active so reads/writes target the shared Vulkan backing.
     if (!emulationVk) {
         GFXSTREAM_ERROR("Failed to import Buffer:%u: VkEmulation not available.", handle);
         return nullptr;
