@@ -477,6 +477,17 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     /// the resource has no Vulkan allocation.
     std::optional<uint64_t> getVulkanAllocationSize(HandleType handle, bool isColorBuffer);
 
+    /// Callback invoked when a ColorBuffer or Buffer handle is referenced by Vulkan commands
+    /// before being imported into this process.
+    using MissingResourceCallback = int (*)(void* userData, uint32_t handle);
+
+    /// Registers or clears (when |cb| is nullptr) the missing-resource callback on VkEmulation.
+    void setMissingResourceCallback(MissingResourceCallback cb, void* userData);
+
+    /// Triggers the missing-resource callback on VkEmulation for |handle| (must be called off the
+    /// VMM thread with no FrameBuffer or VkEmulation lock held).
+    bool tryImportMissingResource(HandleType handle);
+
     bool hasEmulationGl() const;
     bool hasEmulationVk() const;
 

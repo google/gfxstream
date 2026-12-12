@@ -115,6 +115,12 @@ int VirtioGpuFrontend::init(RendererPtr renderer, void* cookie,
 }
 
 void VirtioGpuFrontend::teardown() {
+    // Non-blockingly stop new missing-resource callbacks and wake any import
+    // waiters before tearing down contexts and stopping renderer threads, so
+    // teardown never deadlocks with a callback waiting on the VMM thread.
+    if (auto* fb = FrameBuffer::getFB()) {
+        fb->setShuttingDown();
+    }
     destroyVirtioGpuObjects();
 
     if (mRenderer) {
@@ -126,7 +132,12 @@ void VirtioGpuFrontend::teardown() {
         }
 
         mRenderer->stop(/*wait*/ true);
+        // Drain in-flight missing-resource callbacks while FrameBuffer and VkEmulation are still
+        // alive (mRenderer.reset() invokes FrameBuffer::finalize() and destroys VkEmulation).
+        setMissingResourceCallback(nullptr, nullptr);
         mRenderer.reset();
+    } else {
+        setMissingResourceCallback(nullptr, nullptr);
     }
 
     // sFrontend() is a never-deleted singleton, so any member not reset here
@@ -1001,6 +1012,16 @@ int VirtioGpuFrontend::syncResourceLinear(uint32_t resourceId) {
         return -EINVAL;
     }
     return resourceIt->second.ReadToLinear();
+}
+
+void VirtioGpuFrontend::setMissingResourceCallback(stream_renderer_missing_resource_callback cb,
+                                                   void* userData) {
+    if (auto* fb = FrameBuffer::getFB()) {
+        fb->setMissingResourceCallback(cb, userData);
+    } else if (cb != nullptr) {
+        GFXSTREAM_ERROR(
+            "Failed to register missing-resource callback: FrameBuffer is not initialized.");
+    }
 }
 
 int VirtioGpuFrontend::destroyVirtioGpuObjects() {

@@ -113,6 +113,8 @@ class VirtioGpuFrontend {
     int getResourceAllocationSize(uint32_t res_handle, uint64_t* size);
     /// See stream_renderer_resource_sync_linear().
     int syncResourceLinear(uint32_t res_handle);
+    /// See stream_renderer_set_missing_resource_callback().
+    void setMissingResourceCallback(stream_renderer_missing_resource_callback cb, void* userData);
 
     void setupWindow(void* nativeWindowHandle, int32_t windowX, int32_t windowY,
                      int32_t windowWidth, int32_t windowHeight, int32_t framebufferWidth,

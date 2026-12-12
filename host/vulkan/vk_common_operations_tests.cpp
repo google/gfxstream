@@ -16,11 +16,14 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -1697,6 +1700,269 @@ TEST_F(VkEmulationBufferTransferTest, UpdateColorBufferFromBytesChecksPixelsSize
 
     EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kHandle));
 }
+
+TEST_F(VkEmulationBufferTransferTest, MissingResourceCallbackImportsColorBufferAndBufferOnDemand) {
+    constexpr uint32_t kCbHandle = 260;
+    constexpr uint32_t kBufHandle = 261;
+    constexpr uint32_t kUnknownHandle = 262;
+    constexpr uint32_t kWidth = 8;
+    constexpr uint32_t kHeight = 8;
+    constexpr uint64_t kBufSize = 256;
+
+    struct CallbackState {
+        VkEmulation* vkEmu = nullptr;
+        int cbCalls = 0;
+        int bufCalls = 0;
+        int unknownCalls = 0;
+    } state{mVkEmu.get()};
+
+    auto callback = [](void* userData, uint32_t handle) -> int {
+        auto* st = static_cast<CallbackState*>(userData);
+        if (handle == kCbHandle) {
+            ++st->cbCalls;
+            return st->vkEmu->createVkColorBuffer(
+                       kWidth, kHeight, GfxstreamFormat::R8G8B8A8_UNORM, kCbHandle,
+                       /*vulkanOnly=*/true, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1)
+                       ? 0
+                       : -EIO;
+        }
+        if (handle == kBufHandle) {
+            ++st->bufCalls;
+            return st->vkEmu->setupVkBuffer(kBufSize, kBufHandle, /*vulkanOnly=*/true,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                       ? 0
+                       : -EIO;
+        }
+        ++st->unknownCalls;
+        return -ENOENT;
+    };
+
+    mVkEmu->setMissingResourceCallback(callback, &state);
+
+    // Handle 0 must never invoke the callback.
+    EXPECT_FALSE(mVkEmu->tryImportMissingResource(0));
+    EXPECT_EQ(state.unknownCalls, 0);
+
+    // Pure lookup helpers must NOT synchronously trigger the missing-resource callback (preventing
+    // VMM-thread self-deadlocks and VkDecoderGlobalState::mMutex lock-order inversions).
+    EXPECT_FALSE(mVkEmu->getColorBufferInfo(kCbHandle).has_value());
+    EXPECT_FALSE(
+        mVkEmu->getColorBufferAllocationInfo(kUnknownHandle, nullptr, nullptr, nullptr, nullptr));
+    EXPECT_FALSE(mVkEmu->getBufferAllocationInfo(kBufHandle, nullptr, nullptr, nullptr));
+    EXPECT_EQ(state.unknownCalls, 0);
+    EXPECT_EQ(state.cbCalls, 0);
+    EXPECT_EQ(state.bufCalls, 0);
+
+    // tryImportMissingResource() on an unknown handle invokes the callback once and fails.
+    EXPECT_FALSE(mVkEmu->tryImportMissingResource(kUnknownHandle));
+    EXPECT_EQ(state.unknownCalls, 1);
+
+    // First tryImportMissingResource() for kCbHandle triggers callback; subsequent lookups succeed
+    // without re-invoking the callback.
+    ASSERT_TRUE(mVkEmu->tryImportMissingResource(kCbHandle));
+    auto cbInfo = mVkEmu->getColorBufferInfo(kCbHandle);
+    ASSERT_TRUE(cbInfo.has_value());
+    EXPECT_EQ(cbInfo->width, kWidth);
+    EXPECT_EQ(cbInfo->height, kHeight);
+    EXPECT_EQ(state.cbCalls, 1);
+
+    VkDeviceSize cbSize = 0;
+    uint32_t cbMemType = 0;
+    EXPECT_TRUE(
+        mVkEmu->getColorBufferAllocationInfo(kCbHandle, &cbSize, &cbMemType, nullptr, nullptr));
+    EXPECT_GT(cbSize, 0u);
+    EXPECT_TRUE(mVkEmu->tryImportMissingResource(kCbHandle));
+    EXPECT_EQ(state.cbCalls, 1);
+
+    // First tryImportMissingResource() for kBufHandle triggers callback cleanly.
+    ASSERT_TRUE(mVkEmu->tryImportMissingResource(kBufHandle));
+    VkDeviceSize bufSize = 0;
+    uint32_t bufMemType = 0;
+    EXPECT_TRUE(mVkEmu->getBufferAllocationInfo(kBufHandle, &bufSize, &bufMemType, nullptr));
+    EXPECT_GE(bufSize, kBufSize);
+    EXPECT_EQ(state.bufCalls, 1);
+
+    // Clearing the callback stops further invocations.
+    mVkEmu->setMissingResourceCallback(nullptr, nullptr);
+    EXPECT_FALSE(mVkEmu->tryImportMissingResource(kUnknownHandle));
+    EXPECT_EQ(state.unknownCalls, 1);
+
+    EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kCbHandle));
+    EXPECT_TRUE(mVkEmu->teardownVkBuffer(kBufHandle));
+}
+
+TEST_F(VkEmulationBufferTransferTest, MissingResourceCallbackRunsWithoutMutexAndDrainsOnClear) {
+    constexpr uint32_t kHandleA = 270;
+    constexpr uint32_t kHandleB = 271;
+
+    struct ConcurrencyState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool enteredA = false;
+        bool enteredB = false;
+        bool releaseA = false;
+        std::atomic<int> callsA{0};
+        std::atomic<int> callsB{0};
+    } st;
+
+    auto cb = [](void* userData, uint32_t handle) -> int {
+        auto* s = static_cast<ConcurrencyState*>(userData);
+        if (handle == kHandleA) {
+            ++s->callsA;
+            std::unique_lock<std::mutex> lock(s->mu);
+            s->enteredA = true;
+            s->cv.notify_all();
+            s->cv.wait(lock, [s]() { return s->releaseA; });
+            return -ENOENT;
+        }
+        if (handle == kHandleB) {
+            ++s->callsB;
+            std::lock_guard<std::mutex> lock(s->mu);
+            s->enteredB = true;
+            s->cv.notify_all();
+            return -ENOENT;
+        }
+        return -ENOENT;
+    };
+
+    mVkEmu->setMissingResourceCallback(cb, &st);
+
+    // Start a blocking callback for kHandleA.
+    std::atomic<bool> clearFinished{false};
+    std::thread threadA;
+    std::thread threadB;
+    std::thread clearer;
+    struct ThreadCleanup {
+        ConcurrencyState& s;
+        VkEmulation* vkEmu;
+        std::thread& tA;
+        std::thread& tB;
+        std::thread& tClear;
+        ~ThreadCleanup() {
+            {
+                std::lock_guard<std::mutex> lock(s.mu);
+                s.releaseA = true;
+                s.cv.notify_all();
+            }
+            if (tB.joinable()) {
+                tB.join();
+            }
+            if (tA.joinable()) {
+                tA.join();
+            }
+            if (tClear.joinable()) {
+                tClear.join();
+            }
+            vkEmu->setMissingResourceCallback(nullptr, nullptr);
+        }
+    } cleanup{st, mVkEmu.get(), threadA, threadB, clearer};
+
+    threadA = std::thread([&]() { (void)mVkEmu->tryImportMissingResource(kHandleA); });
+    {
+        std::unique_lock<std::mutex> lock(st.mu);
+        ASSERT_TRUE(st.cv.wait_for(lock, std::chrono::seconds(5), [&]() { return st.enteredA; }));
+    }
+
+    // Distinct handle kHandleB must run concurrently without blocking behind kHandleA (proving
+    // mMissingResourceMutex is not held across callback invocations).
+    threadB = std::thread([&]() { (void)mVkEmu->tryImportMissingResource(kHandleB); });
+    {
+        std::unique_lock<std::mutex> lock(st.mu);
+        ASSERT_TRUE(st.cv.wait_for(lock, std::chrono::seconds(5), [&]() { return st.enteredB; }));
+    }
+    threadB.join();
+    EXPECT_EQ(st.callsB.load(), 1);
+
+    // setMissingResourceCallback(nullptr, nullptr) must block until in-flight threadA completes.
+    clearer = std::thread([&]() {
+        mVkEmu->setMissingResourceCallback(nullptr, nullptr);
+        clearFinished.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_FALSE(clearFinished.load());
+
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.releaseA = true;
+        st.cv.notify_all();
+    }
+    threadA.join();
+    clearer.join();
+    EXPECT_TRUE(clearFinished.load());
+    EXPECT_EQ(st.callsA.load(), 1);
+}
+
+TEST_F(VkEmulationBufferTransferTest, SetShuttingDownClearsMissingResourceCallbackWithoutBlocking) {
+    constexpr uint32_t kHandleA = 272;
+    constexpr uint32_t kHandleB = 273;
+
+    struct ShutdownState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool enteredA = false;
+        bool releaseA = false;
+        std::atomic<int> callsA{0};
+        std::atomic<int> callsB{0};
+    } st;
+
+    auto cb = [](void* userData, uint32_t handle) -> int {
+        auto* s = static_cast<ShutdownState*>(userData);
+        if (handle == kHandleA) {
+            ++s->callsA;
+            std::unique_lock<std::mutex> lock(s->mu);
+            s->enteredA = true;
+            s->cv.notify_all();
+            s->cv.wait(lock, [s]() { return s->releaseA; });
+            return -ENOENT;
+        }
+        if (handle == kHandleB) {
+            ++s->callsB;
+            return -ENOENT;
+        }
+        return -ENOENT;
+    };
+
+    mVkEmu->setMissingResourceCallback(cb, &st);
+
+    std::thread threadA([&]() { (void)mVkEmu->tryImportMissingResource(kHandleA); });
+    struct ShutdownThreadCleanup {
+        ShutdownState& s;
+        VkEmulation* vkEmu;
+        std::thread& tA;
+        ~ShutdownThreadCleanup() {
+            {
+                std::lock_guard<std::mutex> lock(s.mu);
+                s.releaseA = true;
+                s.cv.notify_all();
+            }
+            if (tA.joinable()) {
+                tA.join();
+            }
+            vkEmu->setMissingResourceCallback(nullptr, nullptr);
+        }
+    } cleanup{st, mVkEmu.get(), threadA};
+    {
+        std::unique_lock<std::mutex> lock(st.mu);
+        ASSERT_TRUE(st.cv.wait_for(lock, std::chrono::seconds(5), [&]() { return st.enteredA; }));
+    }
+
+    // setShuttingDown() must clear the callback without blocking on the in-flight invocation.
+    mVkEmu->setShuttingDown();
+
+    // New lookups must not invoke the cleared callback.
+    EXPECT_FALSE(mVkEmu->tryImportMissingResource(kHandleB));
+    EXPECT_EQ(st.callsB.load(), 0);
+
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.releaseA = true;
+        st.cv.notify_all();
+    }
+    threadA.join();
+    mVkEmu->setMissingResourceCallback(nullptr, nullptr);
+    EXPECT_EQ(st.callsA.load(), 1);
+}
+
 
 struct BarrierRecordingDispatch {
     static inline PFN_vkGetInstanceProcAddr sRealGetInstanceProcAddr = nullptr;

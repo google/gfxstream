@@ -679,6 +679,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     std::optional<VulkanInfo> getBufferVulkanInfo(HandleType bufferHandle);
     std::optional<bool> isColorBufferLinearTiling(HandleType colorBufferHandle);
     std::optional<uint64_t> getVulkanAllocationSize(HandleType handle, bool isColorBuffer);
+    void setMissingResourceCallback(FrameBuffer::MissingResourceCallback cb, void* userData);
+    bool tryImportMissingResource(HandleType handle);
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     // Retrieves the color buffer handle associated with |p_surface|.
@@ -5396,6 +5398,20 @@ std::optional<uint64_t> FrameBuffer::Impl::getVulkanAllocationSize(HandleType ha
     return static_cast<uint64_t>(size);
 }
 
+void FrameBuffer::Impl::setMissingResourceCallback(FrameBuffer::MissingResourceCallback cb,
+                                                   void* userData) {
+    if (m_emulationVk) {
+        m_emulationVk->setMissingResourceCallback(cb, userData);
+    } else if (cb != nullptr) {
+        GFXSTREAM_ERROR(
+            "Failed to register missing-resource callback: Vulkan emulation is not initialized.");
+    }
+}
+
+bool FrameBuffer::Impl::tryImportMissingResource(HandleType handle) {
+    return m_emulationVk ? m_emulationVk->tryImportMissingResource(handle) : false;
+}
+
 std::optional<VulkanInfo> FrameBuffer::Impl::getBufferVulkanInfo(HandleType bufferHandle) {
     if (!m_emulationVk) {
         return std::nullopt;
@@ -6549,6 +6565,14 @@ std::optional<bool> FrameBuffer::isColorBufferLinearTiling(HandleType colorBuffe
 std::optional<uint64_t> FrameBuffer::getVulkanAllocationSize(HandleType handle,
                                                              bool isColorBuffer) {
     return mImpl->getVulkanAllocationSize(handle, isColorBuffer);
+}
+
+void FrameBuffer::setMissingResourceCallback(MissingResourceCallback cb, void* userData) {
+    mImpl->setMissingResourceCallback(cb, userData);
+}
+
+bool FrameBuffer::tryImportMissingResource(HandleType handle) {
+    return mImpl->tryImportMissingResource(handle);
 }
 
 std::optional<VulkanInfo> FrameBuffer::getBufferVulkanInfo(HandleType bufferHandle) {

@@ -15,6 +15,10 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "frame_buffer.h"
@@ -316,6 +320,120 @@ TEST_F(GfxStreamBackendTest, ResourceSyncLinearForBufferPreservesUncoveredBytesA
 
     stream_renderer_resource_detach_iov(kBufId, nullptr, nullptr);
     stream_renderer_resource_unref(kBufId);
+}
+
+TEST_F(GfxStreamBackendTest, MissingResourceCallbackViaStreamRendererAbi) {
+    if (!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver()) {
+        GTEST_SKIP() << "Vulkan driver not provided in test environment.";
+    }
+    std::vector<stream_renderer_param> vkParams = streamRendererParams;
+    for (auto& param : vkParams) {
+        if (param.key == STREAM_RENDERER_PARAM_RENDERER_FLAGS) {
+            param.value = STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT |
+                          STREAM_RENDERER_FLAGS_USE_VK_BIT |
+                          STREAM_RENDERER_FLAGS_VULKAN_NATIVE_SWAPCHAIN_BIT;
+        }
+    }
+    ASSERT_EQ(stream_renderer_init(vkParams.data(), vkParams.size()), 0);
+
+    constexpr uint32_t kCbId = 41;
+    struct CallbackCtx {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool requested = false;
+        bool done = false;
+        int result = -ENOENT;
+        int calls = 0;
+        uint32_t lastHandle = 0;
+    } ctx;
+
+    // Follow the public threading contract: the callback runs on a renderer thread and marshals
+    // stream_renderer_* work onto the VMM (test main) thread rather than racing with it.
+    auto cb = [](void* userData, uint32_t resHandle) -> int {
+        auto* c = static_cast<CallbackCtx*>(userData);
+        std::unique_lock<std::mutex> lock(c->mu);
+        ++c->calls;
+        c->lastHandle = resHandle;
+        c->requested = true;
+        c->done = false;
+        c->cv.notify_all();
+        c->cv.wait(lock, [c]() { return c->done; });
+        return c->result;
+    };
+
+    stream_renderer_set_missing_resource_callback(cb, &ctx);
+
+    auto* fb = gfxstream::host::FrameBuffer::getFB();
+    ASSERT_NE(fb, nullptr);
+
+    // VMM-thread metadata queries must NOT invoke the missing-resource callback (preventing
+    // self-deadlock when the callback marshals onto the VMM thread).
+    uint64_t allocSizeOut = 0;
+    EXPECT_EQ(stream_renderer_resource_get_allocation_size(kCbId, &allocSizeOut), -EINVAL);
+    EXPECT_FALSE(fb->getVulkanAllocationSize(kCbId, /*isColorBuffer=*/true).has_value());
+    EXPECT_EQ(ctx.calls, 0);
+
+    // Simulate a renderer thread triggering an on-demand import while the VMM thread services it.
+    bool imported = false;
+    std::thread renderThread([&]() { imported = fb->tryImportMissingResource(kCbId); });
+    struct RenderThreadCleanup {
+        CallbackCtx& c;
+        std::thread& t;
+        ~RenderThreadCleanup() {
+            {
+                std::lock_guard<std::mutex> lock(c.mu);
+                c.done = true;
+                c.cv.notify_all();
+            }
+            if (t.joinable()) {
+                t.join();
+            }
+            stream_renderer_set_missing_resource_callback(nullptr, nullptr);
+        }
+    } renderThreadCleanup{ctx, renderThread};
+    {
+        std::unique_lock<std::mutex> lock(ctx.mu);
+        ASSERT_TRUE(
+            ctx.cv.wait_for(lock, std::chrono::seconds(5), [&]() { return ctx.requested; }));
+        EXPECT_EQ(ctx.lastHandle, kCbId);
+    }
+    struct stream_renderer_resource_create_args args = {
+        .handle = kCbId,
+        .target = 2,  // PIPE_TEXTURE_2D
+        .format = VIRGL_FORMAT_R8G8B8A8_UNORM,
+        .bind = VIRGL_BIND_SAMPLER_VIEW,
+        .width = 8,
+        .height = 8,
+        .depth = 1,
+        .array_size = 1,
+    };
+    const int createRes = stream_renderer_resource_create(&args, nullptr, 0);
+    {
+        std::lock_guard<std::mutex> lock(ctx.mu);
+        ctx.result = createRes;
+        ctx.done = true;
+        ctx.cv.notify_all();
+    }
+    renderThread.join();
+    ASSERT_EQ(createRes, 0);
+    EXPECT_TRUE(imported);
+    EXPECT_EQ(ctx.calls, 1);
+
+    EXPECT_EQ(stream_renderer_resource_get_allocation_size(kCbId, &allocSizeOut), 0);
+    EXPECT_GT(allocSizeOut, 0u);
+
+    // Second tryImportMissingResource() hits the registered ColorBuffer without firing again.
+    EXPECT_TRUE(fb->tryImportMissingResource(kCbId));
+    EXPECT_EQ(ctx.calls, 1);
+
+    // Clearing the callback prevents further invocations while still returning true for handles
+    // that are already registered.
+    stream_renderer_set_missing_resource_callback(nullptr, nullptr);
+    EXPECT_TRUE(fb->tryImportMissingResource(kCbId));
+    EXPECT_FALSE(fb->tryImportMissingResource(999));
+    EXPECT_EQ(ctx.calls, 1);
+
+    stream_renderer_resource_unref(kCbId);
 }
 
 TEST_F(GfxStreamBackendTest, ResourceSyncLinearForVulkanOnlyRgb8ColorBuffer) {

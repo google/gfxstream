@@ -4720,6 +4720,24 @@ class VkDecoderGlobalState::Impl {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
 
+        // Trigger on-demand cross-process ColorBuffer import before acquiring mMutex so
+        // external callbacks never run under VkDecoderGlobalState::Impl::mMutex (avoiding
+        // decoder stalls and ABBA lock-order inversion with FrameBuffer::Impl::m_lock).
+        if (m_vkEmulation) {
+            if (const auto* nativeBuffer = vk_find_struct<VkNativeBufferANDROID>(pCreateInfo);
+                nativeBuffer && nativeBuffer->handle) {
+                bool isSnapshotLoading = false;
+                {
+                    std::lock_guard<std::mutex> lock(mMutex);
+                    isSnapshotLoading = (mSnapshotState == SnapshotState::Loading);
+                }
+                if (!isSnapshotLoading) {
+                    const uint32_t cbHandle = *static_cast<const uint32_t*>(nativeBuffer->handle);
+                    m_vkEmulation->tryImportMissingResource(cbHandle);
+                }
+            }
+        }
+
         std::lock_guard<std::mutex> lock(mMutex);
 
         auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
@@ -10778,15 +10796,20 @@ class VkDecoderGlobalState::Impl {
             const bool shouldWait =
                 !allocInputs.isSnapshotLoading &&
                 m_vkEmulation->getFeatures().VulkanAsyncColorBufferImport.enabled();
-            const bool found =
-                shouldWait
-                    ? m_vkEmulation->waitForImportedColorBufferAllocationInfo(
-                          importCbInfoPtr->colorBuffer, &info.allocationSize,
-                          &info.hostMemoryTypeIndex, &info.dedicatedAllocation, &info.mappedPtr,
-                          kAsyncColorBufferImportTimeout)
-                    : m_vkEmulation->getColorBufferAllocationInfo(
-                          importCbInfoPtr->colorBuffer, &info.allocationSize,
-                          &info.hostMemoryTypeIndex, &info.dedicatedAllocation, &info.mappedPtr);
+            bool found = shouldWait ? m_vkEmulation->waitForImportedColorBufferAllocationInfo(
+                                          importCbInfoPtr->colorBuffer, &info.allocationSize,
+                                          &info.hostMemoryTypeIndex, &info.dedicatedAllocation,
+                                          &info.mappedPtr, kAsyncColorBufferImportTimeout)
+                                    : m_vkEmulation->getColorBufferAllocationInfo(
+                                          importCbInfoPtr->colorBuffer, &info.allocationSize,
+                                          &info.hostMemoryTypeIndex, &info.dedicatedAllocation,
+                                          &info.mappedPtr);
+            if (!found && !shouldWait && !allocInputs.isSnapshotLoading &&
+                m_vkEmulation->tryImportMissingResource(importCbInfoPtr->colorBuffer)) {
+                found = m_vkEmulation->getColorBufferAllocationInfo(
+                    importCbInfoPtr->colorBuffer, &info.allocationSize, &info.hostMemoryTypeIndex,
+                    &info.dedicatedAllocation, &info.mappedPtr);
+            }
             if (found) {
                 if (auto cbInfoOpt =
                         m_vkEmulation->getColorBufferInfo(importCbInfoPtr->colorBuffer)) {
@@ -10806,10 +10829,16 @@ class VkDecoderGlobalState::Impl {
         } else if (const auto* importBufInfoPtr =
                        vk_find_struct<VkImportBufferGOOGLE>(pAllocateInfo)) {
             ImportedBufferAllocationInfo info;
-            if (m_vkEmulation->getBufferAllocationInfo(importBufInfoPtr->buffer,
-                                                       &info.allocationSize,
-                                                       &info.hostMemoryTypeIndex,
-                                                       &info.dedicatedAllocation)) {
+            bool found = m_vkEmulation->getBufferAllocationInfo(
+                importBufInfoPtr->buffer, &info.allocationSize, &info.hostMemoryTypeIndex,
+                &info.dedicatedAllocation);
+            if (!found && !allocInputs.isSnapshotLoading &&
+                m_vkEmulation->tryImportMissingResource(importBufInfoPtr->buffer)) {
+                found = m_vkEmulation->getBufferAllocationInfo(
+                    importBufInfoPtr->buffer, &info.allocationSize, &info.hostMemoryTypeIndex,
+                    &info.dedicatedAllocation);
+            }
+            if (found) {
                 allocInputs.importedBufferInfo = info;
             }
         }
@@ -16369,6 +16398,14 @@ class VkDecoderGlobalState::Impl {
             } else if (pNativeBufferANDROID) {
                 // For native buffer binding, we can query the creation parameters from handle.
                 uint32_t cbHandle = *static_cast<const uint32_t*>(pNativeBufferANDROID->handle);
+                bool isSnapshotLoading = false;
+                {
+                    std::lock_guard<std::mutex> lock(mMutex);
+                    isSnapshotLoading = (mSnapshotState == SnapshotState::Loading);
+                }
+                if (!isSnapshotLoading) {
+                    m_vkEmulation->tryImportMissingResource(cbHandle);
+                }
 
                 const auto colorBufferInfoOpt = m_vkEmulation->getColorBufferInfo(cbHandle);
                 if (colorBufferInfoOpt) {
