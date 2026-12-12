@@ -17014,7 +17014,7 @@ class VkDecoderGlobalState::Impl {
             case ExternalMemory::Mode::AndroidAHB: {
                 if (info && info->boundColorBuffer.has_value()) {
                     auto dupHandleOpt =
-                        m_vkEmulation->dupColorBufferExtMemoryHandle(*info->boundColorBuffer);
+                        m_vkEmulation->acquireColorBufferExtMemoryHandle(*info->boundColorBuffer);
                     if (!dupHandleOpt) {
                         return std::nullopt;
                     }
