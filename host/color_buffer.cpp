@@ -17,6 +17,8 @@
 #if GFXSTREAM_ENABLE_HOST_GLES
 #include "host/gl/emulation_gl.h"
 #endif
+#include <optional>
+
 #include "frame_buffer.h"
 #include "gfxstream/common/logging.h"
 #include "gfxstream/host/gfxstream_format.h"
@@ -88,7 +90,8 @@ class ColorBuffer::Impl : public LazySnapshotObj<ColorBuffer::Impl> {
                         uint32_t outPixelsSize);
 
     bool updateFromBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
-                         const void* pixels, void* metadata = nullptr);
+                         const void* pixels, std::optional<size_t> pixelsSize,
+                         void* metadata = nullptr);
     bool updateGlFromBytes(const void* bytes, std::size_t bytesSize);
 
     bool flushFromGl();
@@ -403,8 +406,13 @@ bool ColorBuffer::Impl::readYuvToBytes(int x, int y, int width, int height, void
 
 bool ColorBuffer::Impl::updateFromBytes(int x, int y, int width, int height,
                                         GfxstreamFormat pixelsFormat, const void* pixels,
-                                        void* metadata) {
+                                        std::optional<size_t> pixelsSize, void* metadata) {
     touch();
+
+    if (!pixels) {
+        GFXSTREAM_ERROR("Failed to update ColorBuffer:%u: null pixels pointer.", mHandle);
+        return false;
+    }
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     if (mColorBufferGl) {
@@ -417,7 +425,9 @@ bool ColorBuffer::Impl::updateFromBytes(int x, int y, int width, int height,
 #endif
 
     if (mColorBufferVk) {
-        return mColorBufferVk->updateFromBytes(x, y, width, height, pixels);
+        return pixelsSize.has_value()
+                   ? mColorBufferVk->updateFromBytes(x, y, width, height, pixels, *pixelsSize)
+                   : mColorBufferVk->updateFromBytes(x, y, width, height, pixels);
     }
 
     GFXSTREAM_FATAL("%s: No ColorBuffer impl", __func__);
@@ -669,7 +679,13 @@ bool ColorBuffer::readYuvToBytes(int x, int y, int width, int height, void* outP
 
 bool ColorBuffer::updateFromBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
                                   const void* pixels, void* metadata) {
-    return mImpl->updateFromBytes(x, y, width, height, pixelsFormat, pixels, metadata);
+    return mImpl->updateFromBytes(x, y, width, height, pixelsFormat, pixels, std::nullopt,
+                                  metadata);
+}
+
+bool ColorBuffer::updateFromBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
+                                  const void* pixels, size_t pixelsSize, void* metadata) {
+    return mImpl->updateFromBytes(x, y, width, height, pixelsFormat, pixels, pixelsSize, metadata);
 }
 
 bool ColorBuffer::updateGlFromBytes(const void* bytes, std::size_t bytesSize) {

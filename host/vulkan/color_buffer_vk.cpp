@@ -167,6 +167,11 @@ bool ColorBufferVk::updateFromBytes(uint32_t x, uint32_t y, uint32_t w, uint32_t
     return mVkEmulation.updateColorBufferFromBytes(mHandle, x, y, w, h, bytes);
 }
 
+bool ColorBufferVk::updateFromBytes(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                    const void* bytes, size_t bytesSize) {
+    return mVkEmulation.updateColorBufferFromBytes(mHandle, x, y, w, h, bytes, bytesSize);
+}
+
 std::unique_ptr<ColorBufferVkImageInfo> ColorBufferVk::prepareForComposition(
     bool colorBufferIsTarget) {
     return mVkEmulation.prepareColorBufferForComposition(mHandle, colorBufferIsTarget);

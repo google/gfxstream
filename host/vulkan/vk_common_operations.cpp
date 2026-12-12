@@ -4810,13 +4810,23 @@ bool VkEmulation::updateColorBufferFromBytes(uint32_t colorBufferHandle,
 
     return updateColorBufferFromBytesLocked(
         colorBufferHandle, 0, 0, colorBufferInfo->imageCreateInfoShallow.extent.width,
-        colorBufferInfo->imageCreateInfoShallow.extent.height, bytes.data(), bytes.size());
+        colorBufferInfo->imageCreateInfoShallow.extent.height, bytes.data(), bytes.size(),
+        /*requireExactSize=*/true);
 }
 
 bool VkEmulation::updateColorBufferFromBytes(uint32_t colorBufferHandle, uint32_t x, uint32_t y,
                                              uint32_t w, uint32_t h, const void* pixels) {
     std::lock_guard<std::mutex> lock(mMutex);
-    return updateColorBufferFromBytesLocked(colorBufferHandle, x, y, w, h, pixels, 0);
+    return updateColorBufferFromBytesLocked(colorBufferHandle, x, y, w, h, pixels, std::nullopt,
+                                            /*requireExactSize=*/false);
+}
+
+bool VkEmulation::updateColorBufferFromBytes(uint32_t colorBufferHandle, uint32_t x, uint32_t y,
+                                             uint32_t w, uint32_t h, const void* pixels,
+                                             size_t pixelsSize) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return updateColorBufferFromBytesLocked(colorBufferHandle, x, y, w, h, pixels, pixelsSize,
+                                            /*requireExactSize=*/false);
 }
 
 bool VkEmulation::clearColorBuffer(uint32_t colorBufferHandle) {
@@ -4850,7 +4860,8 @@ bool VkEmulation::clearColorBuffer(uint32_t colorBufferHandle) {
     const std::vector<uint8_t> clearData(dstBufferSize, 0);
     return updateColorBufferFromBytesLocked(
         colorBufferHandle, 0, 0, colorBufferInfo->imageCreateInfoShallow.extent.width,
-        colorBufferInfo->imageCreateInfoShallow.extent.height, clearData.data(), clearData.size());
+        colorBufferInfo->imageCreateInfoShallow.extent.height, clearData.data(), clearData.size(),
+        /*requireExactSize=*/true);
 }
 
 static void convertRgbToRgbaPixels(void* dst, const void* src, uint32_t w, uint32_t h) {
@@ -4881,9 +4892,16 @@ static void convertRgba4ToBGRA4Pixels(void* dst, const void* src, uint32_t w, ui
 
 bool VkEmulation::updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, uint32_t x,
                                                    uint32_t y, uint32_t w, uint32_t h,
-                                                   const void* pixels, size_t inputPixelsSize) {
+                                                   const void* pixels,
+                                                   std::optional<size_t> inputPixelsSize,
+                                                   bool requireExactSize) {
     // TODO(b/546537675): optimize this by using VK_EXT_host_image_copy
     auto vk = mDvk;
+
+    if (!pixels) {
+        GFXSTREAM_ERROR("Failed to update ColorBuffer:%d, null pixels pointer.", colorBufferHandle);
+        return false;
+    }
 
     auto colorBufferInfo = gfxstream::base::find(mColorBuffers, colorBufferHandle);
     if (!colorBufferInfo) {
@@ -4921,28 +4939,36 @@ bool VkEmulation::updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, u
         return false;
     }
 
+    auto isInputSizeInvalid = [&](size_t expectedInputSize) {
+        if (!inputPixelsSize.has_value()) {
+            return false;
+        }
+        return requireExactSize ? (*inputPixelsSize != expectedInputSize)
+                                : (*inputPixelsSize < expectedInputSize);
+    };
+
     // Copy the data into the staging memory first.
     void* stagingBufferPtr = mStaging.mMappedPtr;
     if (colorBufferInfo->format != colorBufferInfo->internalFormat) {
         if (colorBufferInfo->format == GfxstreamFormat::R4G4B4A4_UNORM &&
             colorBufferInfo->internalFormat == GfxstreamFormat::B4G4R4A4_UNORM) {
             const size_t expectedInputSize = dstBufferSize;
-            if (inputPixelsSize != 0 && inputPixelsSize != expectedInputSize) {
+            if (isInputSizeInvalid(expectedInputSize)) {
                 GFXSTREAM_ERROR(
                     "Unexpected contents size when trying to update ColorBuffer:%d, "
                     "provided:%zu expected:%zu",
-                    colorBufferHandle, inputPixelsSize, expectedInputSize);
+                    colorBufferHandle, *inputPixelsSize, expectedInputSize);
                 return false;
             }
             convertRgba4ToBGRA4Pixels(stagingBufferPtr, pixels, w, h);
         } else if (colorBufferInfo->format == GfxstreamFormat::R8G8B8_UNORM &&
                    colorBufferInfo->internalFormat == GfxstreamFormat::R8G8B8A8_UNORM) {
             const size_t expectedInputSize = dstBufferSize / 4 * 3;
-            if (inputPixelsSize != 0 && inputPixelsSize != expectedInputSize) {
+            if (isInputSizeInvalid(expectedInputSize)) {
                 GFXSTREAM_ERROR(
                     "Unexpected contents size when trying to update ColorBuffer:%d, "
                     "provided:%zu expected:%zu",
-                    colorBufferHandle, inputPixelsSize, expectedInputSize);
+                    colorBufferHandle, *inputPixelsSize, expectedInputSize);
                 return false;
             }
             convertRgbToRgbaPixels(stagingBufferPtr, pixels, w, h);
@@ -4957,22 +4983,22 @@ bool VkEmulation::updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, u
         // packFunction reads the natural-format pixels, which never exceed dstBufferSize. pixels is
         // guest-controlled, so reject an input smaller than that to avoid an out-of-bounds read
         // (mirrors the size checks in the sibling branches).
-        if (inputPixelsSize != 0 && inputPixelsSize < dstBufferSize) {
+        if (inputPixelsSize.has_value() && *inputPixelsSize < dstBufferSize) {
             GFXSTREAM_ERROR(
                 "Unexpected contents size when trying to update ColorBuffer:%d, provided:%zu "
                 "expected at least:%" PRIu64,
-                colorBufferHandle, inputPixelsSize, dstBufferSize);
+                colorBufferHandle, *inputPixelsSize, dstBufferSize);
             return false;
         }
         transferInfo.packFunction(colorBufferInfo->imageCreateInfoShallow.extent,
                                   (const uint8_t*)pixels, (uint8_t*)stagingBufferPtr);
     } else {
         const size_t expectedInputSize = dstBufferSize;
-        if (inputPixelsSize != 0 && inputPixelsSize != expectedInputSize) {
+        if (isInputSizeInvalid(expectedInputSize)) {
             GFXSTREAM_ERROR(
                 "Unexpected contents size when trying to update ColorBuffer:%d, "
                 "provided:%zu expected:%zu",
-                colorBufferHandle, inputPixelsSize, expectedInputSize);
+                colorBufferHandle, *inputPixelsSize, expectedInputSize);
             return false;
         }
         std::memcpy(stagingBufferPtr, pixels, dstBufferSize);
