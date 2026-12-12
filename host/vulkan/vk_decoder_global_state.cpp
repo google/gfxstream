@@ -4414,7 +4414,18 @@ class VkDecoderGlobalState::Impl {
             }
 
             cmpInfo.setOutputImage(tempImage);
-            cmpInfo.createCompressedMipmapImages(vk, decompInfo);
+            const VkResult mipmapRes = cmpInfo.createCompressedMipmapImages(vk, decompInfo);
+            if (mipmapRes != VK_SUCCESS) {
+                GFXSTREAM_ERROR(
+                    "%s: Failed to create temporary compressed mipmap images for format %s on "
+                    "device %p: %s (%d)",
+                    __func__, string_VkFormat(decompInfo.format), device,
+                    string_VkResult(mipmapRes), mipmapRes);
+                cmpInfo.destroy(vk);
+                physicalDeviceMemHelper->transformToGuestImageMemoryRequirements(
+                    pInfo->pCreateInfo->tiling, &pMemoryRequirements->memoryRequirements);
+                return;
+            }
         }
 
         pMemoryRequirements->memoryRequirements = cmpInfo.getMemoryRequirements();
@@ -4852,7 +4863,19 @@ class VkDecoderGlobalState::Impl {
 
         if (needDecompression) {
             cmpInfo->setOutputImage(*pImage);
-            cmpInfo->createCompressedMipmapImages(vk, *pCreateInfo);
+            const VkResult mipmapRes = cmpInfo->createCompressedMipmapImages(vk, *pCreateInfo);
+            if (mipmapRes != VK_SUCCESS) {
+                GFXSTREAM_ERROR(
+                    "%s: Failed to create compressed mipmap images for format %s on device %p: "
+                    "%s (%d)",
+                    __func__, string_VkFormat(pCreateInfo->format), device,
+                    string_VkResult(mipmapRes), mipmapRes);
+                if (!anbInfo && *pImage != VK_NULL_HANDLE) {
+                    vk->vkDestroyImage(device, *pImage, nullptr);
+                }
+                *pImage = VK_NULL_HANDLE;
+                return mipmapRes;
+            }
 
             if (deviceInfo->useAstcCpuDecompression && cmpInfo->isAstc()) {
                 VulkanDispatch* instanceDispatch = m_vk;

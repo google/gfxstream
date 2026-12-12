@@ -389,12 +389,8 @@ VkImageCreateInfo CompressedImageInfo::getOutputCreateInfo(
     return result;
 }
 
-void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
-                                                       const VkImageCreateInfo& createInfo) {
-    if (!mCompressedMipmaps.empty()) {
-        return;
-    }
-
+VkImageCreateInfo CompressedImageInfo::getCompressedMipmapCreateInfo(
+    const VkImageCreateInfo& createInfo) const {
     VkImageCreateInfo createInfoCopy = createInfo;
     createInfoCopy.format = mCompressedMipmapsFormat;
     // Note: if you change the flags here, you must also change both versions of
@@ -404,11 +400,37 @@ void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
     createInfoCopy.flags &= ~VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
     createInfoCopy.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     createInfoCopy.mipLevels = 1;
+    return createInfoCopy;
+}
 
-    mCompressedMipmaps.resize(mMipLevels);
+VkResult CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
+                                                           const VkImageCreateInfo& createInfo) {
+    if (!mCompressedMipmaps.empty()) {
+        return VK_SUCCESS;
+    }
+
+    VkImageCreateInfo createInfoCopy = getCompressedMipmapCreateInfo(createInfo);
+
+    mCompressedMipmaps.resize(mMipLevels, VK_NULL_HANDLE);
     for (uint32_t i = 0; i < mMipLevels; ++i) {
         createInfoCopy.extent = compressedMipmapExtent(i);
-        vk->vkCreateImage(mDevice, &createInfoCopy, nullptr, &mCompressedMipmaps[i]);
+        const VkResult res =
+            vk->vkCreateImage(mDevice, &createInfoCopy, nullptr, &mCompressedMipmaps[i]);
+        if (res != VK_SUCCESS) {
+            GFXSTREAM_ERROR(
+                "Failed to create compressed mipmap image %u/%u (format=%s, extent=%ux%ux%u): "
+                "%s (%d)",
+                i, mMipLevels, string_VkFormat(createInfoCopy.format), createInfoCopy.extent.width,
+                createInfoCopy.extent.height, createInfoCopy.extent.depth, string_VkResult(res),
+                res);
+            for (uint32_t j = 0; j < i; ++j) {
+                if (mCompressedMipmaps[j] != VK_NULL_HANDLE) {
+                    vk->vkDestroyImage(mDevice, mCompressedMipmaps[j], nullptr);
+                }
+            }
+            mCompressedMipmaps.clear();
+            return res;
+        }
     }
 
     // Compute the memory requirements for all the images (output image + compressed mipmaps)
@@ -442,6 +464,7 @@ void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
             nextAlignedOffset(mMemoryRequirements.size, mipmapsMemReqs[i].alignment);
         mMemoryRequirements.size = mMipmapOffsets[i] + mipmapsMemReqs[i].size;
     }
+    return VK_SUCCESS;
 }
 
 void CompressedImageInfo::initAstcCpuDecompression(VulkanDispatch* vk,
