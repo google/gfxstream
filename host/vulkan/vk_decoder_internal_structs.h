@@ -503,6 +503,8 @@ struct BufferInfo {
     VkDeviceMemory memory = 0;
     VkDeviceSize memoryOffset = 0;
     VkDeviceSize size;
+    // External handle types passed in VkExternalMemoryBufferCreateInfo to host vkCreateBuffer().
+    VkExternalMemoryHandleTypeFlags hostExternalMemoryHandleTypes = 0;
     std::shared_ptr<bool> alive{new bool(true)};
 };
 
@@ -608,6 +610,8 @@ struct ImageInfo {
     }
     // From VkExternalMemoryImageCreateInfo; imageCreateInfoShallow drops pNext.
     VkExternalMemoryHandleTypeFlags externalHandleTypes = 0;
+    // External handle types passed in VkExternalMemoryImageCreateInfo to host vkCreateImage().
+    VkExternalMemoryHandleTypeFlags hostExternalMemoryHandleTypes = 0;
 #ifdef __ANDROID__
     // Set when a driver defers an AHB-external image's layout to vkBindImageMemory and reports
     // size=0 or memoryTypeBits=0 until then. Populated from VkEmulation's deferred-layout cache
