@@ -457,6 +457,13 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
 
     std::optional<BlobDescriptorInfo> exportColorBuffer(HandleType colorBufferHandle);
     std::optional<BlobDescriptorInfo> exportBuffer(HandleType bufferHandle);
+    /// Queries Vulkan memory type index and device/driver UUIDs for a
+    /// ColorBuffer without duplicating an external memory handle or marking
+    /// the resource as GL-exported.
+    std::optional<VulkanInfo> getColorBufferVulkanInfo(HandleType colorBufferHandle);
+    /// Queries Vulkan memory type index and device/driver UUIDs for a Buffer
+    /// without duplicating an external memory handle.
+    std::optional<VulkanInfo> getBufferVulkanInfo(HandleType bufferHandle);
 
     bool hasEmulationGl() const;
     bool hasEmulationVk() const;

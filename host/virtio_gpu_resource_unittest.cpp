@@ -398,6 +398,28 @@ TEST(VirtioGpuRingBlobTest, CreateWithShmemUsesUniqueNamesForSameId) {
     EXPECT_EQ(static_cast<uint8_t*>(ptrB)[0], 0x55);
 }
 
+#ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+TEST(VirtioGpuResourceExportTest, RejectsGetVulkanInfoAndExportBlobWithoutFrameBuffer) {
+    for (VirtioGpuResourceType type :
+         {VirtioGpuResourceType::COLOR_BUFFER, VirtioGpuResourceType::BUFFER}) {
+        snapshot::VirtioGpuResourceSnapshot snap;
+        snap.set_id(77);
+        snap.set_type(static_cast<snapshot::VirtioGpuResourceType>(type));
+        auto resOpt = VirtioGpuResource::Restore(snap);
+        ASSERT_TRUE(resOpt.has_value());
+
+        EXPECT_EQ(resOpt->GetVulkanInfo(nullptr), -EINVAL);
+        EXPECT_EQ(resOpt->ExportBlob(nullptr), -EINVAL);
+
+        struct stream_renderer_vulkan_info vkInfo = {};
+        EXPECT_EQ(resOpt->GetVulkanInfo(&vkInfo), -EINVAL);
+
+        struct stream_renderer_handle outHandle = {};
+        EXPECT_EQ(resOpt->ExportBlob(&outHandle), -EINVAL);
+    }
+}
+#endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+
 TEST(VirtioGpuResourceImportTest, HandlesVirglFormatFlag) {
     // STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT classifies R8 height=1 as BUFFER
     // and depth/stencil with drm_fourcc=0 as COLOR_BUFFER, populating create args.

@@ -296,6 +296,7 @@ class VkEmulation {
     bool getColorBufferAllocationInfo(uint32_t colorBufferHandle, VkDeviceSize* outSize,
                                       uint32_t* outMemoryTypeIndex, bool* outMemoryIsDedicatedAlloc,
                                       void** outMappedPtr);
+    std::optional<VulkanInfo> getColorBufferVulkanInfo(uint32_t colorBufferHandle);
     // Like getColorBufferAllocationInfo(), but if the ColorBuffer is not registered yet,
     // blocks the calling thread for up to `timeout` until importColorBuffer() adds it.
     // Returns false on timeout, or without waiting further once setShuttingDown() has run.
@@ -506,6 +507,7 @@ class VkEmulation {
     // Data buffer operations
     bool getBufferAllocationInfo(uint32_t bufferHandle, VkDeviceSize* outSize,
                                  uint32_t* outMemoryTypeIndex, bool* outMemoryIsDedicatedAlloc);
+    std::optional<VulkanInfo> getBufferVulkanInfo(uint32_t bufferHandle);
 
     bool setupVkBuffer(uint64_t size, uint32_t bufferHandle, bool vulkanOnly = false,
                        uint32_t memoryProperty = 0);

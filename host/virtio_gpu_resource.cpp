@@ -727,23 +727,49 @@ int VirtioGpuResource::GetInfo(struct stream_renderer_resource_info* outInfo) co
 }
 
 int VirtioGpuResource::GetVulkanInfo(struct stream_renderer_vulkan_info* outInfo) const {
-    if (!mBlobMemory) {
+    if (!outInfo) {
+        GFXSTREAM_ERROR("Failed to get Vulkan info for resource %u: null output.", mId);
         return -EINVAL;
     }
+    auto fillVulkanInfo = [outInfo](const VulkanInfo& memoryVulkanInfo) {
+        outInfo->memory_index = memoryVulkanInfo.memoryIndex;
+        memcpy(outInfo->device_id.device_uuid, memoryVulkanInfo.deviceUUID,
+               sizeof(outInfo->device_id.device_uuid));
+        memcpy(outInfo->device_id.driver_uuid, memoryVulkanInfo.driverUUID,
+               sizeof(outInfo->device_id.driver_uuid));
+    };
+
+    if (!mBlobMemory) {
+        if (mResourceType != VirtioGpuResourceType::COLOR_BUFFER &&
+            mResourceType != VirtioGpuResourceType::BUFFER) {
+            return -EINVAL;
+        }
+        auto* fb = FrameBuffer::getFB();
+        if (!fb) {
+            GFXSTREAM_ERROR(
+                "Failed to get Vulkan info for resource %u: FrameBuffer not initialized.", mId);
+            return -EINVAL;
+        }
+        std::optional<VulkanInfo> vkInfoOpt = (mResourceType == VirtioGpuResourceType::COLOR_BUFFER)
+                                                  ? fb->getColorBufferVulkanInfo(mId)
+                                                  : fb->getBufferVulkanInfo(mId);
+        if (!vkInfoOpt) {
+            GFXSTREAM_ERROR("Failed to get Vulkan info for resource %u: no Vulkan info available.",
+                            mId);
+            return -EINVAL;
+        }
+        fillVulkanInfo(*vkInfoOpt);
+        return 0;
+    }
+
     if (!std::holds_alternative<ExternalMemoryInfo>(*mBlobMemory)) {
         return -EINVAL;
     }
-    auto& memory = std::get<ExternalMemoryInfo>(*mBlobMemory);
+    const auto& memory = std::get<ExternalMemoryInfo>(*mBlobMemory);
     if (!memory->vulkanInfoOpt) {
         return -EINVAL;
     }
-    auto& memoryVulkanInfo = *memory->vulkanInfoOpt;
-
-    outInfo->memory_index = memoryVulkanInfo.memoryIndex;
-    memcpy(outInfo->device_id.device_uuid, memoryVulkanInfo.deviceUUID,
-           sizeof(outInfo->device_id.device_uuid));
-    memcpy(outInfo->device_id.driver_uuid, memoryVulkanInfo.driverUUID,
-           sizeof(outInfo->device_id.driver_uuid));
+    fillVulkanInfo(*memory->vulkanInfoOpt);
     return 0;
 }
 
@@ -1223,10 +1249,23 @@ int VirtioGpuResource::TransferWithIov(uint64_t offset, const stream_renderer_bo
 }
 
 int VirtioGpuResource::ExportBlob(struct stream_renderer_handle* outHandle) {
-    // For non-blob COLOR_BUFFER resources (CREATE_3D path), there is no mBlobMemory
-    // set. Attempt to export the ColorBuffer's external memory.
-    if (!mBlobMemory && mResourceType == VirtioGpuResourceType::COLOR_BUFFER) {
-        auto descriptorInfoOpt = FrameBuffer::getFB()->exportColorBuffer(mId);
+    if (!outHandle) {
+        GFXSTREAM_ERROR("Failed to export blob for resource %u: null output handle.", mId);
+        return -EINVAL;
+    }
+    // For non-blob COLOR_BUFFER and BUFFER resources (CREATE_3D path), there is no mBlobMemory
+    // set. Attempt to export the ColorBuffer or Buffer's external memory.
+    if (!mBlobMemory && (mResourceType == VirtioGpuResourceType::COLOR_BUFFER ||
+                         mResourceType == VirtioGpuResourceType::BUFFER)) {
+        auto* fb = FrameBuffer::getFB();
+        if (!fb) {
+            GFXSTREAM_ERROR("Failed to export blob for resource %u: FrameBuffer not initialized.",
+                            mId);
+            return -EINVAL;
+        }
+        std::optional<BlobDescriptorInfo> descriptorInfoOpt =
+            (mResourceType == VirtioGpuResourceType::COLOR_BUFFER) ? fb->exportColorBuffer(mId)
+                                                                   : fb->exportBuffer(mId);
         if (!descriptorInfoOpt) {
             return -EINVAL;
         }
