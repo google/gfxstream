@@ -5931,6 +5931,66 @@ TEST_F(FrameBufferGuestVulkanOnlyTest, VirtioGpuResourceCreateBlobRollsBackBacke
     }
 }
 
+TEST_F(FrameBufferGuestVulkanOnlyTest, GetVulkanInfoMatchesExportedResources) {
+    ASSERT_TRUE(initFrameBuffer(16, 16, /*vulkanNativeSwapchain=*/false, /*refCountPipe=*/true));
+
+    EXPECT_FALSE(mFb->getColorBufferVulkanInfo(43999).has_value());
+    EXPECT_FALSE(mFb->getBufferVulkanInfo(43999).has_value());
+
+    constexpr uint32_t kCbId = 43003;
+    struct stream_renderer_resource_create_args cbArgs = {};
+    cbArgs.handle = kCbId;
+    cbArgs.target = 2;  // PIPE_TEXTURE_2D
+    cbArgs.format = VIRGL_FORMAT_R8G8B8A8_UNORM;
+    cbArgs.bind = VIRGL_BIND_SAMPLER_VIEW;
+    cbArgs.width = 4;
+    cbArgs.height = 4;
+    cbArgs.depth = 1;
+    cbArgs.array_size = 1;
+    auto cbRes = VirtioGpuResource::Create(&cbArgs, nullptr, 0);
+    ASSERT_TRUE(cbRes.has_value());
+
+    const auto cbExport = mFb->exportColorBuffer(kCbId);
+    struct stream_renderer_vulkan_info vkInfo = {};
+    if (!cbExport.has_value()) {
+        EXPECT_EQ(-EINVAL, cbRes->GetVulkanInfo(&vkInfo));
+    } else if (cbExport->vulkanInfoOpt.has_value()) {
+        ASSERT_EQ(0, cbRes->GetVulkanInfo(&vkInfo));
+        EXPECT_EQ(cbExport->vulkanInfoOpt->memoryIndex, vkInfo.memory_index);
+        EXPECT_EQ(0, std::memcmp(cbExport->vulkanInfoOpt->deviceUUID, vkInfo.device_id.device_uuid,
+                                 sizeof(vkInfo.device_id.device_uuid)));
+        EXPECT_EQ(0, std::memcmp(cbExport->vulkanInfoOpt->driverUUID, vkInfo.device_id.driver_uuid,
+                                 sizeof(vkInfo.device_id.driver_uuid)));
+    }
+    mFb->destroyColorBuffer(kCbId);
+
+    constexpr uint32_t kBufId = 43004;
+    struct stream_renderer_resource_create_args bufArgs = {};
+    bufArgs.handle = kBufId;
+    bufArgs.target = 0;  // PIPE_BUFFER
+    bufArgs.format = VIRGL_FORMAT_R8_UNORM;
+    bufArgs.bind = VIRGL_BIND_LINEAR;
+    bufArgs.width = 64;
+    bufArgs.height = 1;
+    bufArgs.depth = 1;
+    bufArgs.array_size = 1;
+    auto bufRes = VirtioGpuResource::Create(&bufArgs, nullptr, 0);
+    ASSERT_TRUE(bufRes.has_value());
+
+    const auto bufExport = mFb->exportBuffer(kBufId);
+    if (!bufExport.has_value()) {
+        EXPECT_EQ(-EINVAL, bufRes->GetVulkanInfo(&vkInfo));
+    } else if (bufExport->vulkanInfoOpt.has_value()) {
+        ASSERT_EQ(0, bufRes->GetVulkanInfo(&vkInfo));
+        EXPECT_EQ(bufExport->vulkanInfoOpt->memoryIndex, vkInfo.memory_index);
+        EXPECT_EQ(0, std::memcmp(bufExport->vulkanInfoOpt->deviceUUID, vkInfo.device_id.device_uuid,
+                                 sizeof(vkInfo.device_id.device_uuid)));
+        EXPECT_EQ(0, std::memcmp(bufExport->vulkanInfoOpt->driverUUID, vkInfo.device_id.driver_uuid,
+                                 sizeof(vkInfo.device_id.driver_uuid)));
+    }
+    mFb->closeBuffer(kBufId);
+}
+
 class CapturingPoisonedIOStream : public IOStream {
   public:
     CapturingPoisonedIOStream() : IOStream(4096) {}

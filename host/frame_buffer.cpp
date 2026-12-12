@@ -667,6 +667,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     std::optional<BlobDescriptorInfo> exportColorBuffer(HandleType colorBufferHandle);
     std::optional<BlobDescriptorInfo> exportBuffer(HandleType bufferHandle);
+    std::optional<VulkanInfo> getColorBufferVulkanInfo(HandleType colorBufferHandle);
+    std::optional<VulkanInfo> getBufferVulkanInfo(HandleType bufferHandle);
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     // Retrieves the color buffer handle associated with |p_surface|.
@@ -5268,6 +5270,21 @@ std::optional<BlobDescriptorInfo> FrameBuffer::Impl::exportBuffer(HandleType buf
     return buffer->exportBlob();
 }
 
+std::optional<VulkanInfo> FrameBuffer::Impl::getColorBufferVulkanInfo(
+    HandleType colorBufferHandle) {
+    if (!m_emulationVk) {
+        return std::nullopt;
+    }
+    return m_emulationVk->getColorBufferVulkanInfo(colorBufferHandle);
+}
+
+std::optional<VulkanInfo> FrameBuffer::Impl::getBufferVulkanInfo(HandleType bufferHandle) {
+    if (!m_emulationVk) {
+        return std::nullopt;
+    }
+    return m_emulationVk->getBufferVulkanInfo(bufferHandle);
+}
+
 bool FrameBuffer::Impl::setColorBufferVulkanMode(HandleType colorBufferHandle, uint32_t mode) {
     if (!m_emulationVk) {
         GFXSTREAM_FATAL("VK emulation not enabled.");
@@ -6357,6 +6374,14 @@ std::optional<BlobDescriptorInfo> FrameBuffer::exportColorBuffer(HandleType colo
 
 std::optional<BlobDescriptorInfo> FrameBuffer::exportBuffer(HandleType bufferHandle) {
     return mImpl->exportBuffer(bufferHandle);
+}
+
+std::optional<VulkanInfo> FrameBuffer::getColorBufferVulkanInfo(HandleType colorBufferHandle) {
+    return mImpl->getColorBufferVulkanInfo(colorBufferHandle);
+}
+
+std::optional<VulkanInfo> FrameBuffer::getBufferVulkanInfo(HandleType bufferHandle) {
+    return mImpl->getBufferVulkanInfo(bufferHandle);
 }
 
 bool FrameBuffer::hasEmulationGl() const { return mImpl->hasEmulationGl(); }

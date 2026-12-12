@@ -3178,6 +3178,18 @@ bool VkEmulation::getColorBufferAllocationInfo(uint32_t colorBufferHandle, VkDev
                                               outMemoryIsDedicatedAlloc, outMappedPtr);
 }
 
+std::optional<VulkanInfo> VkEmulation::getColorBufferVulkanInfo(uint32_t colorBufferHandle) {
+    if (!supportsPhysicalDeviceIDProperties()) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> lock(mMutex);
+    const auto* info = gfxstream::base::find(mColorBuffers, colorBufferHandle);
+    if (!info || !info->initialized || !info->memory.handleInfo.has_value()) {
+        return std::nullopt;
+    }
+    return getVulkanInfo(info->memory.typeIndex);
+}
+
 void VkEmulation::setShuttingDown() {
     std::lock_guard<std::mutex> lock(mMutex);
     mShuttingDown = true;
@@ -5153,6 +5165,18 @@ bool VkEmulation::getBufferAllocationInfo(uint32_t bufferHandle, VkDeviceSize* o
     }
 
     return true;
+}
+
+std::optional<VulkanInfo> VkEmulation::getBufferVulkanInfo(uint32_t bufferHandle) {
+    if (!supportsPhysicalDeviceIDProperties()) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> lock(mMutex);
+    const auto* info = gfxstream::base::find(mBuffers, bufferHandle);
+    if (!info || !info->memory.handleInfo.has_value()) {
+        return std::nullopt;
+    }
+    return getVulkanInfo(info->memory.typeIndex);
 }
 
 bool VkEmulation::setupVkBuffer(uint64_t size, uint32_t bufferHandle, bool vulkanOnly,
