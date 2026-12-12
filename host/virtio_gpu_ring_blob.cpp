@@ -14,7 +14,16 @@
 
 #include "virtio_gpu_ring_blob.h"
 
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
 #include <string>
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "gfxstream/common/logging.h"
 #include "gfxstream/virtio-gpu-gfxstream-renderer.h"
@@ -51,12 +60,26 @@ void* RingBlob::map() {
 
 /*static*/
 std::unique_ptr<RingBlob> RingBlob::CreateWithShmem(uint32_t id, uint64_t size) {
-    const std::string name = "gfxstream-ringblob-shmem-" + std::to_string(id);
+    static std::atomic<uint32_t> sUniqueRingBlobId{0};
+#if defined(_WIN32)
+    const uint32_t pid = static_cast<uint32_t>(_getpid());
+#else
+    const uint32_t pid = static_cast<uint32_t>(getpid());
+#endif
+    const uint32_t seq = sUniqueRingBlobId.fetch_add(1, std::memory_order_relaxed);
+    // Keep the name within macOS XNU's PSHMNAMLEN (31 bytes including the
+    // leading '/' prepended by SharedMemory_posix). Hex-formatting 32-bit
+    // pid/id/seq ("rb-ffffffff-ffffffff-ffffffff") is at most 29 bytes
+    // (30 bytes with leading '/').
+    char nameBuf[32] = {};
+    std::snprintf(nameBuf, sizeof(nameBuf), "rb-%x-%x-%x", pid, id, seq);
+    const std::string name(nameBuf);
 
     auto shmem = std::make_unique<SharedMemory>(name, size);
     int ret = shmem->create(0600);
     if (ret) {
-        GFXSTREAM_ERROR("Failed to allocate ring blob shared memory.");
+        GFXSTREAM_ERROR("Failed to allocate ring blob shared memory '%s': err=%d.", name.c_str(),
+                        ret);
         return nullptr;
     }
 

@@ -35,6 +35,7 @@
 #include "virtio_gpu_format_utils.h"
 #include "virtio_gpu_frontend.h"
 #include "virtio_gpu_pipe.h"
+#include "virtio_gpu_ring_blob.h"
 
 #ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
 #include <atomic>
@@ -335,6 +336,25 @@ TEST(VirtioGpuFrontendImportResourceTest, ValidatesImportArgumentsAndHandlesExis
     EXPECT_EQ(fcntl(pipeFds[0], F_GETFD), -1);
     EXPECT_EQ(errno, EBADF);
 #endif
+}
+
+TEST(VirtioGpuRingBlobTest, CreateWithShmemUsesUniqueNamesForSameId) {
+    auto blobA = RingBlob::CreateWithShmem(/*id=*/42, /*size=*/4096);
+    ASSERT_NE(blobA, nullptr);
+    auto blobB = RingBlob::CreateWithShmem(/*id=*/42, /*size=*/4096);
+    ASSERT_NE(blobB, nullptr);
+    // Max 32-bit resource ID must still fit macOS shm_open PSHMNAMLEN (31 bytes).
+    auto blobMaxId = RingBlob::CreateWithShmem(/*id=*/0xffffffffu, /*size=*/4096);
+    ASSERT_NE(blobMaxId, nullptr);
+
+    void* ptrA = blobA->map();
+    void* ptrB = blobB->map();
+    ASSERT_NE(ptrA, nullptr);
+    ASSERT_NE(ptrB, nullptr);
+    static_cast<uint8_t*>(ptrA)[0] = 0xAA;
+    static_cast<uint8_t*>(ptrB)[0] = 0x55;
+    EXPECT_EQ(static_cast<uint8_t*>(ptrA)[0], 0xAA);
+    EXPECT_EQ(static_cast<uint8_t*>(ptrB)[0], 0x55);
 }
 
 TEST(VirtioGpuResourceSecurityTest, RejectsPipeTransferReadAndWriteOutOfBoundsAndOverflow) {
