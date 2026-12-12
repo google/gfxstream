@@ -21,7 +21,7 @@
 
 namespace {
 
-constexpr std::array<const char*, 38> kExpectedPublicSymbols = {
+constexpr std::array<const char*, 39> kExpectedPublicSymbols = {
     "gfxstream_backend_set_screen_background",
     "gfxstream_backend_set_screen_mask",
     "gfxstream_backend_setup_window",
@@ -47,6 +47,7 @@ constexpr std::array<const char*, 38> kExpectedPublicSymbols = {
     "stream_renderer_resource_create",
     "stream_renderer_resource_detach_iov",
     "stream_renderer_resource_get_info",
+    "stream_renderer_resource_get_modifier",
     "stream_renderer_resource_map",
     "stream_renderer_resource_map_info",
     "stream_renderer_resource_unmap",

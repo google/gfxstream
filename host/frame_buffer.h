@@ -469,6 +469,9 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     /// Queries Vulkan memory type index and device/driver UUIDs for a Buffer
     /// without duplicating an external memory handle.
     std::optional<VulkanInfo> getBufferVulkanInfo(HandleType bufferHandle);
+    /// Returns whether ColorBuffer |colorBufferHandle|'s Vulkan image uses linear tiling, or
+    /// std::nullopt if Vulkan emulation is disabled or the ColorBuffer has no Vulkan image.
+    std::optional<bool> isColorBufferLinearTiling(HandleType colorBufferHandle);
 
     bool hasEmulationGl() const;
     bool hasEmulationVk() const;

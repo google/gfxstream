@@ -107,6 +107,8 @@ class VirtioGpuFrontend {
 
     int exportFence(uint64_t fenceId, struct stream_renderer_handle* handle);
     int vulkanInfo(uint32_t res_handle, struct stream_renderer_vulkan_info* vulkan_info);
+    /// See stream_renderer_resource_get_modifier().
+    int getResourceModifier(uint32_t res_handle, uint64_t* modifier);
 
     void setupWindow(void* nativeWindowHandle, int32_t windowX, int32_t windowY,
                      int32_t windowWidth, int32_t windowHeight, int32_t framebufferWidth,

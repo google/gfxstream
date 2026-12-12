@@ -104,6 +104,11 @@ struct stream_renderer_3d_info {
 
 #define STREAM_RENDERER_IMPORT_FLAG_3D_INFO (1 << 0)
 #define STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO (1 << 1)
+// When set, info_3d.modifier selects the exact image tiling of an imported ColorBuffer:
+// DRM_FORMAT_MOD_LINEAR for linear tiling or DRM_FORMAT_MOD_INVALID for implementation-defined
+// (optimal) tiling, as reported by stream_renderer_resource_get_modifier() in the exporter.
+// Without it, the importer infers the tiling from the memory type.
+#define STREAM_RENDERER_IMPORT_FLAG_3D_MODIFIER (1 << 2)
 // When set, |virgl_format| specifies the Virgl protocol format of the imported 3D resource
 // (used for formats such as depth/stencil that have no official DRM fourcc).
 #define STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT (1 << 3)
@@ -128,6 +133,13 @@ VG_EXPORT int stream_renderer_import_resource(
 // handle->os_handle. Returns 0 on success, or -EINVAL if |fence_id| has no exportable sync object.
 VG_EXPORT int stream_renderer_export_fence(uint64_t fence_id,
                                            struct stream_renderer_handle* handle);
+
+// Reports the layout of the host image backing ColorBuffer resource |res_handle| as
+// DRM_FORMAT_MOD_LINEAR (linear tiling) or DRM_FORMAT_MOD_INVALID (implementation-defined
+// tiling), for use with STREAM_RENDERER_IMPORT_FLAG_3D_MODIFIER when importing the resource in
+// another process. Returns 0 on success, or -EINVAL if |modifier| is null, the resource is
+// unknown or not a ColorBuffer, or it has no Vulkan image.
+VG_EXPORT int stream_renderer_resource_get_modifier(uint32_t res_handle, uint64_t* modifier);
 
 struct GfxstreamMetrics {
     uint32_t render_thread_count;

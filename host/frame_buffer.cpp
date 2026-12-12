@@ -677,6 +677,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     std::optional<BlobDescriptorInfo> exportBuffer(HandleType bufferHandle);
     std::optional<VulkanInfo> getColorBufferVulkanInfo(HandleType colorBufferHandle);
     std::optional<VulkanInfo> getBufferVulkanInfo(HandleType bufferHandle);
+    std::optional<bool> isColorBufferLinearTiling(HandleType colorBufferHandle);
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     // Retrieves the color buffer handle associated with |p_surface|.
@@ -5393,6 +5394,17 @@ std::optional<VulkanInfo> FrameBuffer::Impl::getColorBufferVulkanInfo(
     return m_emulationVk->getColorBufferVulkanInfo(colorBufferHandle);
 }
 
+std::optional<bool> FrameBuffer::Impl::isColorBufferLinearTiling(HandleType colorBufferHandle) {
+    if (!m_emulationVk) {
+        return std::nullopt;
+    }
+    const auto tiling = m_emulationVk->getColorBufferTiling(colorBufferHandle);
+    if (!tiling) {
+        return std::nullopt;
+    }
+    return *tiling == VK_IMAGE_TILING_LINEAR || *tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+}
+
 std::optional<VulkanInfo> FrameBuffer::Impl::getBufferVulkanInfo(HandleType bufferHandle) {
     if (!m_emulationVk) {
         return std::nullopt;
@@ -6535,6 +6547,10 @@ std::optional<BlobDescriptorInfo> FrameBuffer::exportBuffer(HandleType bufferHan
 
 std::optional<VulkanInfo> FrameBuffer::getColorBufferVulkanInfo(HandleType colorBufferHandle) {
     return mImpl->getColorBufferVulkanInfo(colorBufferHandle);
+}
+
+std::optional<bool> FrameBuffer::isColorBufferLinearTiling(HandleType colorBufferHandle) {
+    return mImpl->isColorBufferLinearTiling(colorBufferHandle);
 }
 
 std::optional<VulkanInfo> FrameBuffer::getBufferVulkanInfo(HandleType bufferHandle) {

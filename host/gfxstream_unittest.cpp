@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cerrno>
 #include <vector>
 
 #include "gfxstream/common/testing/graphics_test_environment.h"
@@ -141,6 +142,29 @@ TEST_F(GfxStreamBackendTest, SimpleFlush) {
     auto fb = std::make_unique<uint32_t[]>(width * height);
     EXPECT_NE(fb, nullptr);
     stream_renderer_flush(res_id);
+}
+
+TEST_F(GfxStreamBackendTest, ResourceSharingQueriesValidateArguments) {
+    ASSERT_EQ(stream_renderer_init(streamRendererParams.data(), streamRendererParams.size()), 0);
+
+    constexpr uint32_t kResId = 9;
+    constexpr uint32_t kUnknownResId = 12345;
+    struct stream_renderer_resource_create_args args = {
+        .handle = kResId,
+        .target = 2,  // PIPE_TEXTURE_2D
+        .format = VIRGL_FORMAT_R8G8B8A8_UNORM,
+        .bind = VIRGL_BIND_SAMPLER_VIEW,
+        .width = 16,
+        .height = 16,
+        .depth = 1,
+        .array_size = 1,
+    };
+    ASSERT_EQ(stream_renderer_resource_create(&args, nullptr, 0), 0);
+
+    uint64_t modifier = 0;
+    EXPECT_EQ(stream_renderer_resource_get_modifier(kResId, nullptr), -EINVAL);
+    EXPECT_EQ(stream_renderer_resource_get_modifier(kUnknownResId, &modifier), -EINVAL);
+    stream_renderer_resource_unref(kResId);
 }
 
 // Tests compile and link only.

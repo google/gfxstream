@@ -98,6 +98,12 @@ class VirtioGpuResource {
 
     int GetVulkanInfo(struct stream_renderer_vulkan_info* outInfo) const;
 
+    /// Reports the DRM format modifier of a COLOR_BUFFER resource's host image:
+    /// DRM_FORMAT_MOD_LINEAR or DRM_FORMAT_MOD_INVALID (optimal tiling).
+    /// @return 0 on success; -EINVAL for a null |outModifier|, a non-ColorBuffer resource, or a
+    ///   ColorBuffer without a Vulkan image.
+    int GetModifier(uint64_t* outModifier) const;
+
     int GetCaching(uint32_t* outHvaCaching) const;
 
     void SetHostPipe(std::shared_ptr<VirtioGpuPipe> pipe) { mHostPipe = pipe; }

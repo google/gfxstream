@@ -867,6 +867,165 @@ TEST_F(VkEmulationBufferTransferTest, ImportExportColorBufferRoundTrip) {
 }
 #endif  // !defined(__ANDROID__)
 
+TEST_F(VkEmulationBufferTransferTest, GetColorBufferTilingHandlesValidUnknownAndUninitialized) {
+    // Unknown handle returns std::nullopt.
+    EXPECT_EQ(mVkEmu->getColorBufferTiling(9999), std::nullopt);
+
+    // Valid ColorBuffer returns its image tiling.
+    constexpr uint32_t kValidHandle = 220;
+    ASSERT_TRUE(mVkEmu->createVkColorBuffer(16, 16, GfxstreamFormat::R8G8B8A8_UNORM, kValidHandle,
+                                            /*vulkanOnly=*/true,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+    const auto tiling = mVkEmu->getColorBufferTiling(kValidHandle);
+    ASSERT_TRUE(tiling.has_value());
+    EXPECT_TRUE(*tiling == VK_IMAGE_TILING_OPTIMAL || *tiling == VK_IMAGE_TILING_LINEAR);
+    mVkEmu->teardownVkColorBuffer(kValidHandle);
+    EXPECT_EQ(mVkEmu->getColorBufferTiling(kValidHandle), std::nullopt);
+
+    // Failed createVkColorBuffer() (depth formats only register VK_IMAGE_TILING_OPTIMAL, so
+    // requesting HOST_VISIBLE fails before registering the ColorBuffer) must not leave a
+    // queryable entry in mColorBuffers.
+    constexpr uint32_t kFailedHandle = 221;
+    EXPECT_FALSE(mVkEmu->createVkColorBuffer(16, 16, GfxstreamFormat::D16_UNORM, kFailedHandle,
+                                             /*vulkanOnly=*/true,
+                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, /*mipLevels=*/1));
+    EXPECT_EQ(mVkEmu->getColorBufferTiling(kFailedHandle), std::nullopt);
+    VkDeviceSize failedSize = 0;
+    EXPECT_FALSE(mVkEmu->getColorBufferAllocationInfo(kFailedHandle, &failedSize, nullptr, nullptr,
+                                                      nullptr));
+    EXPECT_FALSE(mVkEmu->teardownVkColorBuffer(kFailedHandle));
+
+    // Undersized readback buffer must fail cleanly rather than returning truncated data.
+    constexpr uint32_t kReadbackHandle = 222;
+    ASSERT_TRUE(mVkEmu->createVkColorBuffer(
+        16, 16, GfxstreamFormat::R8G8B8A8_UNORM, kReadbackHandle,
+        /*vulkanOnly=*/true, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+    std::vector<uint8_t> smallBuf(4, 0);
+    EXPECT_FALSE(mVkEmu->readColorBufferToBytes(kReadbackHandle, 0, 0, 16, 16, smallBuf.data(),
+                                                smallBuf.size()));
+    EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kReadbackHandle));
+}
+
+#if !defined(__ANDROID__)
+TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWithExplicitModifier) {
+    constexpr uint32_t kWidth = 16;
+    constexpr uint32_t kHeight = 16;
+    constexpr uint32_t kSrcBase = 230;
+    constexpr uint32_t kDstBase = 240;
+
+    // Exercise both DEVICE_LOCAL (typically OPTIMAL) and HOST_VISIBLE (LINEAR, even on unified
+    // memory / Lavapipe where the chosen memory type also has DEVICE_LOCAL_BIT).
+    const VkMemoryPropertyFlags kMemProps[] = {
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+    };
+
+    for (uint32_t idx = 0; idx < 2; ++idx) {
+        const uint32_t srcHandle = kSrcBase + idx;
+        const uint32_t dstHandle = kDstBase + idx;
+        ASSERT_TRUE(mVkEmu->createVkColorBuffer(kWidth, kHeight, GfxstreamFormat::R8G8B8A8_UNORM,
+                                                srcHandle, /*vulkanOnly=*/true, kMemProps[idx],
+                                                /*mipLevels=*/1));
+        const auto srcTiling = mVkEmu->getColorBufferTiling(srcHandle);
+        ASSERT_TRUE(srcTiling.has_value());
+        const uint64_t srcModifier =
+            (*srcTiling == VK_IMAGE_TILING_LINEAR) ? DRM_FORMAT_MOD_LINEAR : DRM_FORMAT_MOD_INVALID;
+
+        auto dupHandleOpt = mVkEmu->dupColorBufferExtMemoryHandle(srcHandle);
+        if (!dupHandleOpt) {
+            mVkEmu->teardownVkColorBuffer(srcHandle);
+            GTEST_SKIP()
+                << "Host Vulkan driver does not export external color buffer memory handles.";
+        }
+
+        VkDeviceSize allocSize = 0;
+        uint32_t memTypeIndex = 0;
+        bool isDedicated = false;
+        void* mappedPtr = nullptr;
+        ASSERT_TRUE(mVkEmu->getColorBufferAllocationInfo(srcHandle, &allocSize, &memTypeIndex,
+                                                         &isDedicated, &mappedPtr));
+        const VulkanInfo vkInfo = mVkEmu->getVulkanInfo(memTypeIndex);
+
+        struct stream_renderer_handle importHandle = {
+            .os_handle = dupHandleOpt->handle,
+            .handle_type = dupHandleOpt->streamHandleType,
+        };
+        struct stream_renderer_import_data importData = {};
+        importData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO |
+                           STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO |
+                           STREAM_RENDERER_IMPORT_FLAG_3D_MODIFIER;
+        importData.size = static_cast<uint32_t>(allocSize);
+        importData.info_3d.width = kWidth;
+        importData.info_3d.height = kHeight;
+        importData.info_3d.drm_fourcc = DRM_FORMAT_ABGR8888;
+        importData.info_vulkan.memory_index = vkInfo.memoryIndex;
+        std::memcpy(importData.info_vulkan.device_id.device_uuid, vkInfo.deviceUUID, VK_UUID_SIZE);
+        std::memcpy(importData.info_vulkan.device_id.driver_uuid, vkInfo.driverUUID, VK_UUID_SIZE);
+
+        // Unsupported explicit modifier must be rejected without taking ownership of the handle.
+        importData.info_3d.modifier = 0x12345678ULL;
+        EXPECT_FALSE(mVkEmu->importColorBuffer(dstHandle, &importHandle, &importData));
+
+        // Exporter's exact modifier must succeed and preserve the exact VkImageTiling.
+        importData.info_3d.modifier = srcModifier;
+        ASSERT_TRUE(mVkEmu->importColorBuffer(dstHandle, &importHandle, &importData));
+        EXPECT_EQ(mVkEmu->getColorBufferTiling(dstHandle), srcTiling);
+
+        std::vector<uint8_t> written(kWidth * kHeight * 4, static_cast<uint8_t>(0x40 + idx));
+        ASSERT_TRUE(mVkEmu->updateColorBufferFromBytes(srcHandle, written));
+        std::vector<uint8_t> readBack;
+        ASSERT_TRUE(mVkEmu->readColorBufferToBytes(dstHandle, &readBack));
+        EXPECT_EQ(written, readBack);
+
+        mVkEmu->teardownVkColorBuffer(dstHandle);
+        mVkEmu->teardownVkColorBuffer(srcHandle);
+    }
+
+    // STREAM_RENDERER_IMPORT_FLAG_3D_MODIFIER must reject unsupported exact tilings without
+    // silently falling back (depth/stencil formats do not support VK_IMAGE_TILING_LINEAR).
+    if (mVkEmu->isFormatSupported(GfxstreamFormat::D16_UNORM)) {
+        constexpr uint32_t kDepthSrc = 248;
+        constexpr uint32_t kDepthDst = 249;
+        ASSERT_TRUE(mVkEmu->createVkColorBuffer(kWidth, kHeight, GfxstreamFormat::D16_UNORM,
+                                                kDepthSrc, /*vulkanOnly=*/true,
+                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                /*mipLevels=*/1));
+        auto depthDup = mVkEmu->dupColorBufferExtMemoryHandle(kDepthSrc);
+        if (depthDup) {
+            VkDeviceSize depthSize = 0;
+            uint32_t depthMemType = 0;
+            ASSERT_TRUE(mVkEmu->getColorBufferAllocationInfo(kDepthSrc, &depthSize, &depthMemType,
+                                                             nullptr, nullptr));
+            const VulkanInfo depthVkInfo = mVkEmu->getVulkanInfo(depthMemType);
+            struct stream_renderer_handle depthImportHandle = {
+                .os_handle = depthDup->handle,
+                .handle_type = depthDup->streamHandleType,
+            };
+            struct stream_renderer_import_data depthImportData = {};
+            depthImportData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO |
+                                    STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO |
+                                    STREAM_RENDERER_IMPORT_FLAG_3D_MODIFIER |
+                                    STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT;
+            depthImportData.size = depthSize;
+            depthImportData.info_3d.width = kWidth;
+            depthImportData.info_3d.height = kHeight;
+            depthImportData.info_3d.drm_fourcc = DRM_FORMAT_INVALID;
+            depthImportData.info_3d.modifier = DRM_FORMAT_MOD_LINEAR;
+            depthImportData.virgl_format = 16u;  // VIRGL_FORMAT_Z16_UNORM
+            depthImportData.info_vulkan.memory_index = depthVkInfo.memoryIndex;
+            std::memcpy(depthImportData.info_vulkan.device_id.device_uuid, depthVkInfo.deviceUUID,
+                        VK_UUID_SIZE);
+            std::memcpy(depthImportData.info_vulkan.device_id.driver_uuid, depthVkInfo.driverUUID,
+                        VK_UUID_SIZE);
+            EXPECT_FALSE(
+                mVkEmu->importColorBuffer(kDepthDst, &depthImportHandle, &depthImportData));
+            (void)depthDup->toManagedDescriptor();
+        }
+        mVkEmu->teardownVkColorBuffer(kDepthSrc);
+    }
+}
+#endif  // !defined(__ANDROID__)
+
 TEST_F(VkEmulationBufferTransferTest, RejectsUndersizedDepthStencilColorBufferTransfers) {
     constexpr uint32_t kWidth = 8;
     constexpr uint32_t kHeight = 8;
