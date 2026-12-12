@@ -67,7 +67,11 @@
 #include "render_thread_info.h"
 #include "sync_thread.h"
 #include "renderer_impl.h"
+#include "gfxstream/virtio-gpu-gfxstream-renderer.h"
+#include "virtgpu_gfxstream_protocol.h"
 #include "virtio_gpu_context.h"
+#include "virtio_gpu_format_utils.h"
+#include "virtio_gpu_resource.h"
 #include "gfxstream/host/address_space_device.h"
 #include "render-utils/address_space_operations.h"
 
@@ -5816,6 +5820,52 @@ TEST_F(FrameBufferGuestVulkanOnlyTest, DestroyColorBufferHandlesRefCountPipeEnab
     EXPECT_NE(nullptr, mFb->findColorBuffer(kPreOHandle));
     mFb->destroyColorBuffer(kPreOHandle);
     EXPECT_EQ(nullptr, mFb->findColorBuffer(kPreOHandle));
+}
+
+TEST_F(FrameBufferGuestVulkanOnlyTest, TransferErrorsPropagateFromBackend) {
+    ASSERT_TRUE(initFrameBuffer(16, 16, /*vulkanNativeSwapchain=*/false, /*refCountPipe=*/true));
+
+    constexpr uint32_t kCbId = 43001;
+    struct stream_renderer_resource_create_args cbArgs = {};
+    cbArgs.handle = kCbId;
+    cbArgs.target = 2;  // PIPE_TEXTURE_2D
+    cbArgs.format = VIRGL_FORMAT_R8G8B8A8_UNORM;
+    cbArgs.bind = VIRGL_BIND_SAMPLER_VIEW;
+    cbArgs.width = 4;
+    cbArgs.height = 4;
+    cbArgs.depth = 1;
+    cbArgs.array_size = 1;
+    auto cbRes = VirtioGpuResource::Create(&cbArgs, nullptr, 0);
+    ASSERT_TRUE(cbRes.has_value());
+
+    std::vector<uint8_t> cbPixels(4 * 4 * 4, 0x5A);
+    struct iovec cbIov = {.iov_base = cbPixels.data(), .iov_len = cbPixels.size()};
+    cbRes->AttachIov(&cbIov, 1);
+    struct stream_renderer_box cbBox = {.x = 0, .y = 0, .z = 0, .w = 4, .h = 4, .d = 1};
+    mFb->destroyColorBuffer(kCbId);
+    EXPECT_EQ(-EINVAL, cbRes->TransferRead(0, &cbBox, std::nullopt));
+    EXPECT_EQ(-EINVAL, cbRes->TransferWrite(0, &cbBox, std::nullopt));
+
+    constexpr uint32_t kBufId = 43002;
+    struct stream_renderer_resource_create_args bufArgs = {};
+    bufArgs.handle = kBufId;
+    bufArgs.target = 0;  // PIPE_BUFFER
+    bufArgs.format = VIRGL_FORMAT_R8_UNORM;
+    bufArgs.bind = VIRGL_BIND_LINEAR;
+    bufArgs.width = 64;
+    bufArgs.height = 1;
+    bufArgs.depth = 1;
+    bufArgs.array_size = 1;
+    auto bufRes = VirtioGpuResource::Create(&bufArgs, nullptr, 0);
+    ASSERT_TRUE(bufRes.has_value());
+
+    std::vector<uint8_t> bufBytes(64, 0xA5);
+    struct iovec bufIov = {.iov_base = bufBytes.data(), .iov_len = bufBytes.size()};
+    bufRes->AttachIov(&bufIov, 1);
+    struct stream_renderer_box bufBox = {.x = 0, .y = 0, .z = 0, .w = 64, .h = 1, .d = 1};
+    mFb->closeBuffer(kBufId);
+    EXPECT_EQ(-EINVAL, bufRes->TransferRead(0, &bufBox, std::nullopt));
+    EXPECT_EQ(-EINVAL, bufRes->TransferWrite(0, &bufBox, std::nullopt));
 }
 
 class CapturingPoisonedIOStream : public IOStream {

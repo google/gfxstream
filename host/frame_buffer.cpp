@@ -454,16 +454,16 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     bool waitForAllPendingCleanups(
         std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
-    void readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes);
+    bool readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes);
 
-    void readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+    bool readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
                          GfxstreamFormat pixelsFormat, void* pixels,
                          uint64_t outPixelsSize = std::numeric_limits<uint64_t>::max());
     void readColorBufferDeprecated(HandleType p_colorbuffer, int x, int y, int width, int height,
                                    GLenum format, GLenum type, void* pixels,
                                    uint64_t outPixelsSize = std::numeric_limits<uint64_t>::max());
 
-    void readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
+    bool readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
                             void* pixels, uint32_t outPixelsSize);
 
     bool updateBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* pixels);
@@ -2881,19 +2881,19 @@ void FrameBuffer::Impl::markOpened(ReferenceCountedColorBuffer* cbRef) {
     cbRef->closedTs = 0;
 }
 
-void FrameBuffer::Impl::readBuffer(HandleType handle, uint64_t offset, uint64_t size, void* bytes) {
+bool FrameBuffer::Impl::readBuffer(HandleType handle, uint64_t offset, uint64_t size, void* bytes) {
     AutoLock mutex(m_lock);
 
     BufferPtr buffer = findBuffer(handle);
     if (!buffer) {
         GFXSTREAM_ERROR("Failed to read buffer: buffer %d not found.", handle);
-        return;
+        return false;
     }
 
-    buffer->readToBytes(offset, size, bytes);
+    return buffer->readToBytes(offset, size, bytes);
 }
 
-void FrameBuffer::Impl::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width,
+bool FrameBuffer::Impl::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width,
                                         int height, GfxstreamFormat pixelsFormat, void* outPixels,
                                         uint64_t outPixelsSize) {
     GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DEFAULT_CATEGORY, "FrameBuffer::Impl::readColorBuffer()",
@@ -2904,10 +2904,10 @@ void FrameBuffer::Impl::readColorBuffer(HandleType p_colorbuffer, int x, int y, 
     IColorBufferRef colorBuffer = findColorBuffer(p_colorbuffer);
     if (!colorBuffer) {
         // bad colorbuffer handle
-        return;
+        return false;
     }
 
-    colorBuffer->readToBytes(x, y, width, height, pixelsFormat, outPixels, outPixelsSize);
+    return colorBuffer->readToBytes(x, y, width, height, pixelsFormat, outPixels, outPixelsSize);
 }
 
 void FrameBuffer::Impl::readColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
@@ -2925,17 +2925,17 @@ void FrameBuffer::Impl::readColorBufferDeprecated(HandleType colorbuffer, int x,
     readColorBuffer(colorbuffer, x, y, width, height, format, pixels, pixelsSize);
 }
 
-void FrameBuffer::Impl::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width,
+bool FrameBuffer::Impl::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width,
                                            int height, void* outPixels, uint32_t outPixelsSize) {
     AutoLock mutex(m_lock);
 
     auto colorBuffer = findColorBuffer(p_colorbuffer);
     if (!colorBuffer) {
         // bad colorbuffer handle
-        return;
+        return false;
     }
 
-    colorBuffer->readYuvToBytes(x, y, width, height, outPixels, outPixelsSize);
+    return colorBuffer->readYuvToBytes(x, y, width, height, outPixels, outPixelsSize);
 }
 
 bool FrameBuffer::Impl::updateBuffer(HandleType p_buffer, uint64_t offset, uint64_t size,
@@ -6065,14 +6065,15 @@ bool FrameBuffer::waitForAllPendingCleanups(
     return mImpl->waitForAllPendingCleanups(timeout);
 }
 
-void FrameBuffer::readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes) {
-    mImpl->readBuffer(p_buffer, offset, size, bytes);
+bool FrameBuffer::readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes) {
+    return mImpl->readBuffer(p_buffer, offset, size, bytes);
 }
 
-void FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+bool FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
                                   GfxstreamFormat pixelsFormat, void* pixels,
                                   uint64_t outPixelsSize) {
-    mImpl->readColorBuffer(p_colorbuffer, x, y, width, height, pixelsFormat, pixels, outPixelsSize);
+    return mImpl->readColorBuffer(p_colorbuffer, x, y, width, height, pixelsFormat, pixels,
+                                  outPixelsSize);
 }
 
 void FrameBuffer::readColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
@@ -6082,9 +6083,9 @@ void FrameBuffer::readColorBufferDeprecated(HandleType colorbuffer, int x, int y
                                      pixels, pixelsSize);
 }
 
-void FrameBuffer::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
+bool FrameBuffer::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
                                      void* pixels, uint32_t outPixelsSize) {
-    mImpl->readColorBufferYUV(p_colorbuffer, x, y, width, height, pixels, outPixelsSize);
+    return mImpl->readColorBufferYUV(p_colorbuffer, x, y, width, height, pixels, outPixelsSize);
 }
 
 bool FrameBuffer::updateBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* pixels) {

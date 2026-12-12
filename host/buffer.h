@@ -62,7 +62,7 @@ class Buffer : public LazySnapshotObj<Buffer> {
     HandleType getHndl() const;
     uint64_t getSize() const;
 
-    void readToBytes(uint64_t offset, uint64_t size, void* outBytes);
+    bool readToBytes(uint64_t offset, uint64_t size, void* outBytes);
     bool updateFromBytes(uint64_t offset, uint64_t size, const void* bytes);
     std::optional<BlobDescriptorInfo> exportBlob();
 

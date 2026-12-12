@@ -53,8 +53,8 @@ BufferVk::~BufferVk() {
     }
 }
 
-void BufferVk::readToBytes(uint64_t offset, uint64_t size, void* outBytes) {
-    mVkEmulation.readBufferToBytes(mHandle, offset, size, outBytes);
+bool BufferVk::readToBytes(uint64_t offset, uint64_t size, void* outBytes) {
+    return mVkEmulation.readBufferToBytes(mHandle, offset, size, outBytes);
 }
 
 bool BufferVk::updateFromBytes(uint64_t offset, uint64_t size, const void* bytes) {

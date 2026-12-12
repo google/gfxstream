@@ -225,7 +225,7 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     // that will be read.
     // |bytes| is the address of a caller-provided buffer that will be filled
     // with the buffer data.
-    void readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes);
+    bool readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes);
 
     // Read the content of a given ColorBuffer into client memory.
     // |p_colorbuffer| is the ColorBuffer's handle value. Similar
@@ -237,7 +237,7 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     // |pixels| is the address of a caller-provided buffer that will be filled
     // with the pixel data.
     // |outPixelsSize| is the size of buffer
-    void readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+    bool readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
                          GfxstreamFormat pixelsFormat, void* pixels, uint64_t outPixelsSize);
     void readColorBufferDeprecated(HandleType p_colorbuffer, int x, int y, int width, int height,
                                    GLenum format, GLenum type, void* pixels,
@@ -251,8 +251,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     // |pixels| is the address of a caller-provided buffer that will be filled
     // with the pixel data.
     // |outPixelsSize| is the size of buffer
-    void readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width,
-                            int height, void* pixels, uint32_t outPixelsSize);
+    bool readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
+                            void* pixels, uint32_t outPixelsSize);
 
     // Update the content of a given Buffer from client data.
     // |p_buffer| is the Buffer's handle value.
