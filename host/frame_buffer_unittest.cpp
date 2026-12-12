@@ -57,6 +57,8 @@
 #include "gfxstream/host/stream_utils.h"
 #include "host/gl/gles2_dec/gles2_opcodes.h"
 #undef OP_last
+#include "OpenGLESDispatch/DispatchTables.h"
+#include "host/gl/color_buffer_gl.h"
 #include "host/gl/emulated_egl_fence_sync.h"
 #include "host/gl/emulation_gl.h"
 #include "host/gl/yuv_converter.h"
@@ -9671,6 +9673,166 @@ TEST_F(FrameBufferTest, SetProcessResourcesRoutesPendingNameThroughVkDecoderGlob
         EXPECT_EQ("com.drawelements.deqp", unsupported[0].packageName);
     }
     vkState->on_vkDestroyInstance(&pool, vk::kInvalidSnapshotApiCallHandle, instLateDeny, nullptr);
+}
+
+class FrameBufferEmulationGlImportTest : public ::testing::Test {
+   protected:
+    static void SetUpTestSuite() {
+        ASSERT_THAT(gfxstream::testing::SetupGraphicsTestEnvironment(), ::testing::IsTrue())
+            << "Failed to configure graphics test environment!";
+    }
+
+    void SetUp() override {
+        if (!gfxstream::testing::IsGraphicsTestEnvironmentProvidingGlesDriver() ||
+            !gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver()) {
+            GTEST_SKIP() << "Skipping GL+Vulkan interop import test without GLES+Vulkan drivers.";
+        }
+        gfxstream::base::setEnvironmentVariable("ANDROID_EMU_HEADLESS", "1");
+    }
+
+    void TearDown() override {
+        if (mFb) {
+            FrameBuffer::finalize();
+            mFb = nullptr;
+        }
+    }
+
+    FrameBuffer* mFb = nullptr;
+};
+
+TEST_F(FrameBufferEmulationGlImportTest, ImportsBufferAndColorBufferWithEmulationGlActive) {
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 16;
+    FeatureSet features = {};
+    features.Vulkan.setEnabled(true);
+    features.GuestVulkanOnly.setEnabled(false);
+    features.HostComposition.setEnabled(true);
+    features.Surfaceless.setEnabled(true);
+    features.EglOnEgl.setEnabled(!shouldUseHostGpu());
+
+    ASSERT_TRUE(FrameBuffer::initialize(kWidth, kHeight, features, /*useSubWindow=*/false));
+    mFb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, mFb);
+    ASSERT_TRUE(mFb->hasEmulationGl());
+    ASSERT_TRUE(mFb->hasEmulationVk());
+
+    // Create a peer VkEmulation representing an isolated Vulkan worker process.
+    vk::VulkanDispatch* vkDispatch = vk::vkDispatch(/*forTesting=*/false);
+    ASSERT_NE(nullptr, vkDispatch);
+    FeatureSet workerFeatures = {};
+    workerFeatures.Vulkan.setEnabled(true);
+    workerFeatures.GuestVulkanOnly.setEnabled(true);
+    auto peerVk = vk::VkEmulation::create(vkDispatch, /*globalState=*/nullptr, workerFeatures);
+    ASSERT_NE(nullptr, peerVk);
+    vk::VkEmulation::Features peerVkFeatures = {};
+    peerVkFeatures.guestVulkanOnly = true;
+    peerVk->initFeatures(std::move(peerVkFeatures));
+
+    // Export a Buffer from the peer VkEmulation and import it into FrameBuffer with EmulationGl.
+    constexpr uint64_t kBufSize = 4096;
+    constexpr HandleType kPeerBuf = 700;
+    constexpr HandleType kImportedBuf = 701;
+    ASSERT_TRUE(peerVk->setupVkBuffer(kBufSize, kPeerBuf, /*vulkanOnly=*/true,
+                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+    auto bufHandleOpt = peerVk->dupBufferExtMemoryHandle(kPeerBuf);
+    if (!bufHandleOpt) {
+        peerVk->teardownVkBuffer(kPeerBuf);
+        GTEST_SKIP() << "Host Vulkan driver does not export external memory handles.";
+    }
+    VkDeviceSize bufAllocSize = 0;
+    uint32_t bufMemType = 0;
+    ASSERT_TRUE(peerVk->getBufferAllocationInfo(kPeerBuf, &bufAllocSize, &bufMemType, nullptr));
+    const VulkanInfo bufVkInfo = peerVk->getVulkanInfo(bufMemType);
+
+    std::vector<uint8_t> bufWritten(kBufSize, 0x5A);
+    ASSERT_TRUE(peerVk->updateBufferFromBytes(kPeerBuf, 0, kBufSize, bufWritten.data()));
+
+    struct stream_renderer_handle bufImportHandle = {
+        .os_handle = bufHandleOpt->handle,
+        .handle_type = bufHandleOpt->streamHandleType,
+    };
+    struct stream_renderer_import_data bufImportData = {};
+    bufImportData.flags = STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    bufImportData.size = static_cast<uint32_t>(bufAllocSize);
+    bufImportData.info_vulkan.memory_index = bufVkInfo.memoryIndex;
+    std::memcpy(bufImportData.info_vulkan.device_id.device_uuid, bufVkInfo.deviceUUID,
+                VK_UUID_SIZE);
+    std::memcpy(bufImportData.info_vulkan.device_id.driver_uuid, bufVkInfo.driverUUID,
+                VK_UUID_SIZE);
+
+    ASSERT_TRUE(mFb->importBuffer(kImportedBuf, &bufImportHandle, &bufImportData));
+    std::vector<uint8_t> bufReadBack(kBufSize, 0x00);
+    EXPECT_TRUE(mFb->readBuffer(kImportedBuf, 0, kBufSize, bufReadBack.data()));
+    EXPECT_EQ(bufWritten, bufReadBack);
+
+    // Parent writes via updateBuffer() must reach the peer's backing.
+    std::vector<uint8_t> bufUpdated(kBufSize, 0xA5);
+    EXPECT_TRUE(mFb->updateBuffer(kImportedBuf, 0, kBufSize, bufUpdated.data()));
+    std::vector<uint8_t> peerBufReadBack(kBufSize, 0x00);
+    EXPECT_TRUE(peerVk->readBufferToBytes(kPeerBuf, 0, kBufSize, peerBufReadBack.data()));
+    EXPECT_EQ(bufUpdated, peerBufReadBack);
+
+    mFb->closeBuffer(kImportedBuf);
+    peerVk->teardownVkBuffer(kPeerBuf);
+
+    // Export a ColorBuffer from the peer VkEmulation and import it into FrameBuffer with
+    // EmulationGl active.
+    constexpr HandleType kPeerCb = 702;
+    constexpr HandleType kImportedCb = 703;
+    ASSERT_TRUE(peerVk->createVkColorBuffer(kWidth, kHeight, GfxstreamFormat::R8G8B8A8_UNORM,
+                                            kPeerCb, /*vulkanOnly=*/true,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+    auto cbHandleOpt = peerVk->dupColorBufferExtMemoryHandle(kPeerCb);
+    ASSERT_TRUE(cbHandleOpt.has_value());
+    VkDeviceSize cbAllocSize = 0;
+    uint32_t cbMemType = 0;
+    ASSERT_TRUE(
+        peerVk->getColorBufferAllocationInfo(kPeerCb, &cbAllocSize, &cbMemType, nullptr, nullptr));
+    const VulkanInfo cbVkInfo = peerVk->getVulkanInfo(cbMemType);
+
+    std::vector<uint8_t> cbWritten(static_cast<size_t>(kWidth) * kHeight * 4);
+    for (size_t i = 0; i < cbWritten.size(); ++i) {
+        cbWritten[i] = static_cast<uint8_t>((i * 29u + 5u) & 0xFFu);
+    }
+    ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerCb, cbWritten));
+
+    struct stream_renderer_handle cbImportHandle = {
+        .os_handle = cbHandleOpt->handle,
+        .handle_type = cbHandleOpt->streamHandleType,
+    };
+    struct stream_renderer_import_data cbImportData = {};
+    cbImportData.flags =
+        STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    cbImportData.size = static_cast<uint32_t>(cbAllocSize);
+    cbImportData.info_3d.width = kWidth;
+    cbImportData.info_3d.height = kHeight;
+    cbImportData.info_3d.drm_fourcc = DRM_FORMAT_ABGR8888;
+    cbImportData.info_vulkan.memory_index = cbVkInfo.memoryIndex;
+    std::memcpy(cbImportData.info_vulkan.device_id.device_uuid, cbVkInfo.deviceUUID, VK_UUID_SIZE);
+    std::memcpy(cbImportData.info_vulkan.device_id.driver_uuid, cbVkInfo.driverUUID, VK_UUID_SIZE);
+
+    ASSERT_TRUE(mFb->importColorBuffer(kImportedCb, &cbImportHandle, &cbImportData));
+    ASSERT_EQ(0, mFb->openColorBuffer(kImportedCb));
+
+    std::vector<uint8_t> cbReadBack(cbWritten.size(), 0x00);
+    ASSERT_TRUE(mFb->readColorBuffer(kImportedCb, 0, 0, kWidth, kHeight,
+                                     GfxstreamFormat::R8G8B8A8_UNORM, cbReadBack.data(),
+                                     cbReadBack.size()));
+    EXPECT_EQ(cbWritten, cbReadBack);
+
+    // Parent updateColorBuffer() must propagate back into the shared Vulkan backing.
+    std::vector<uint8_t> cbUpdated(cbWritten.size());
+    for (size_t i = 0; i < cbUpdated.size(); ++i) {
+        cbUpdated[i] = static_cast<uint8_t>((i * 17u + 3u) & 0xFFu);
+    }
+    ASSERT_TRUE(mFb->updateColorBuffer(kImportedCb, 0, 0, kWidth, kHeight,
+                                       GfxstreamFormat::R8G8B8A8_UNORM, cbUpdated.data()));
+    std::vector<uint8_t> peerCbReadBack;
+    ASSERT_TRUE(peerVk->readColorBufferToBytes(kPeerCb, &peerCbReadBack));
+    EXPECT_EQ(cbUpdated, peerCbReadBack);
+
+    mFb->closeColorBuffer(kImportedCb);
+    peerVk->teardownVkColorBuffer(kPeerCb);
 }
 
 }  // namespace

@@ -5856,6 +5856,7 @@ bool FrameBuffer::Impl::platformDestroySharedEglContext(void* underlyingContext)
 }
 
 bool FrameBuffer::Impl::flushColorBufferFromGl(HandleType colorBufferHandle) {
+    AutoLock mutex(m_lock);
     ColorBufferPtr colorBuffer =
         std::static_pointer_cast<ColorBuffer>(findColorBuffer(colorBufferHandle));
     if (!colorBuffer) {
@@ -5866,6 +5867,7 @@ bool FrameBuffer::Impl::flushColorBufferFromGl(HandleType colorBufferHandle) {
 }
 
 bool FrameBuffer::Impl::invalidateColorBufferForGl(HandleType colorBufferHandle) {
+    AutoLock mutex(m_lock);
     auto colorBuffer = findColorBuffer(colorBufferHandle);
     if (!colorBuffer) {
         GFXSTREAM_ERROR("Failed to find ColorBuffer: %d", colorBufferHandle);
