@@ -6176,6 +6176,11 @@ class VkDecoderGlobalState::Impl {
                 return VK_SUCCESS;
             }
 
+            if (!semaphoreInfo->isTimelineSemaphore) {
+                // Binary semaphore signal values are fixed at 1 and handled via submission order.
+                return VK_SUCCESS;
+            }
+
             if (semaphoreInfo->lastSignalValue >= value) {
                 // Timeline's arrow only marches forward..
                 return VK_SUCCESS;
@@ -10442,13 +10447,13 @@ class VkDecoderGlobalState::Impl {
             const uint32_t waitSemaphoreCount = getWaitSemaphoreCount(submit);
             for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
                 VkSemaphore waitSemaphore = getWaitSemaphore(submit, i);
-                const uint64_t waitSemaphoreValue = getWaitSemaphoreValue(submit, i);
 
                 // TODO(b/379862480): inefficient mutex lock
                 std::lock_guard<std::mutex> lock(mMutex);
                 auto semaphoreInfo = gfxstream::base::find(mSemaphoreInfo, waitSemaphore);
-                if (semaphoreInfo == nullptr) continue;
+                if (semaphoreInfo == nullptr || !semaphoreInfo->isTimelineSemaphore) continue;
 
+                const uint64_t waitSemaphoreValue = getWaitSemaphoreValue(submit, i);
                 if (semaphoreInfo->lastSignalValue < waitSemaphoreValue) {
                     auto iter = inSubmissionSignalValues.find(waitSemaphore);
                     if (iter == inSubmissionSignalValues.end() ||
@@ -10463,8 +10468,12 @@ class VkDecoderGlobalState::Impl {
             const uint32_t signalSemaphoreCount = getSignalSemaphoreCount(submit);
             for (uint32_t i = 0; i < signalSemaphoreCount; i++) {
                 VkSemaphore signalSemaphore = getSignalSemaphore(submit, i);
-                const uint64_t signalSemaphoreValue = getSignalSemaphoreValue(submit, i);
 
+                std::lock_guard<std::mutex> lock(mMutex);
+                auto semaphoreInfo = gfxstream::base::find(mSemaphoreInfo, signalSemaphore);
+                if (semaphoreInfo == nullptr || !semaphoreInfo->isTimelineSemaphore) continue;
+
+                const uint64_t signalSemaphoreValue = getSignalSemaphoreValue(submit, i);
                 inSubmissionSignalValues[signalSemaphore] = signalSemaphoreValue;
             }
         }
@@ -10477,12 +10486,15 @@ class VkDecoderGlobalState::Impl {
         const uint32_t numWaitSemaphores = getWaitSemaphoreCount(submitInfo);
         for (uint32_t i = 0; i < numWaitSemaphores; i++) {
             const VkSemaphore sem = getWaitSemaphore(submitInfo, i);
-            const uint64_t waitValue = getWaitSemaphoreValue(submitInfo, i);
             SemaphoreInfo* semInfo = gfxstream::base::find(mSemaphoreInfo, sem);
             if (!semInfo) {
                 GFXSTREAM_ERROR("%s:%d - semaphore %p not found!", __func__, __LINE__, sem);
                 continue;
             }
+            if (!semInfo->isTimelineSemaphore) {
+                continue;
+            }
+            const uint64_t waitValue = getWaitSemaphoreValue(submitInfo, i);
             if (semInfo->lastSignalValue < waitValue) {
                 return true;
             }
@@ -10597,8 +10609,12 @@ class VkDecoderGlobalState::Impl {
     }
     static uint64_t getWaitSemaphoreValue(const VkSubmitInfo& pSubmit, int i) {
         const VkTimelineSemaphoreSubmitInfo* tsSi =
-                vk_find_struct<VkTimelineSemaphoreSubmitInfo>(&pSubmit);
-        return tsSi ? tsSi->pWaitSemaphoreValues[i] : 1;
+            vk_find_struct<VkTimelineSemaphoreSubmitInfo>(&pSubmit);
+        if (!tsSi || !tsSi->pWaitSemaphoreValues || i < 0 ||
+            static_cast<uint32_t>(i) >= tsSi->waitSemaphoreValueCount) {
+            return 0;
+        }
+        return tsSi->pWaitSemaphoreValues[i];
     }
     uint64_t getWaitSemaphoreValue(const VkSubmitInfo2& pSubmit, int i) {
         return pSubmit.pWaitSemaphoreInfos[i].value;
@@ -10618,8 +10634,12 @@ class VkDecoderGlobalState::Impl {
     }
     static uint64_t getSignalSemaphoreValue(const VkSubmitInfo& pSubmit, int i) {
         const VkTimelineSemaphoreSubmitInfo* tsSi =
-                vk_find_struct<VkTimelineSemaphoreSubmitInfo>(&pSubmit);
-        return tsSi ? tsSi->pSignalSemaphoreValues[i] : 1;
+            vk_find_struct<VkTimelineSemaphoreSubmitInfo>(&pSubmit);
+        if (!tsSi || !tsSi->pSignalSemaphoreValues || i < 0 ||
+            static_cast<uint32_t>(i) >= tsSi->signalSemaphoreValueCount) {
+            return 0;
+        }
+        return tsSi->pSignalSemaphoreValues[i];
     }
     static uint64_t getSignalSemaphoreValue(const VkSubmitInfo2& pSubmit, int i) {
         return pSubmit.pSignalSemaphoreInfos[i].value;
