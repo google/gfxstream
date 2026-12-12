@@ -64,6 +64,7 @@ struct FormatPlaneLayouts {
     std::vector<FormatPlaneLayout> planeLayouts;
     TransferInfo::PackFunction packFunction = nullptr;
     TransferInfo::UnpackFunction unpackFunction = nullptr;
+    uint32_t naturalBytesPerPixel = 0;
 };
 
 void PackD16S8(const VkExtent3D& extent, const uint8_t* src, uint8_t* dst) {
@@ -265,6 +266,7 @@ const std::unordered_map<VkFormat, FormatPlaneLayouts>& getFormatPlaneLayoutsMap
                      },
                  .packFunction = PackD16S8,
                  .unpackFunction = UnpackD16S8,
+                 .naturalBytesPerPixel = 3,
              }},
             {VK_FORMAT_D24_UNORM_S8_UINT,
              {
@@ -286,6 +288,7 @@ const std::unordered_map<VkFormat, FormatPlaneLayouts>& getFormatPlaneLayoutsMap
                      },
                  .packFunction = PackD24S8,
                  .unpackFunction = UnpackD24S8,
+                 .naturalBytesPerPixel = 4,
              }},
             {VK_FORMAT_D32_SFLOAT_S8_UINT,
              {
@@ -307,6 +310,7 @@ const std::unordered_map<VkFormat, FormatPlaneLayouts>& getFormatPlaneLayoutsMap
                      },
                  .packFunction = PackD32S8,
                  .unpackFunction = UnpackD32S8,
+                 .naturalBytesPerPixel = 5,
              }},
         });
 
@@ -569,6 +573,11 @@ bool getFormatTransferInfo(VkFormat format, VkExtent3D extent, TransferInfo* out
         cumulativeOffset = planeOffset + planeSize;
     }
     outTransferInfo->stagingBufferCopySize = cumulativeOffset;
+    outTransferInfo->unpackedBufferSize =
+        (formatInfo->naturalBytesPerPixel != 0)
+            ? static_cast<VkDeviceSize>(extent.width) * extent.height * extent.depth *
+                  formatInfo->naturalBytesPerPixel
+            : cumulativeOffset;
     outTransferInfo->packFunction = formatInfo->packFunction;
     outTransferInfo->unpackFunction = formatInfo->unpackFunction;
 

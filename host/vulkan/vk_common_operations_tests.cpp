@@ -950,6 +950,23 @@ TEST_F(VkEmulationBufferTransferTest, RoundTripsDepthStencilColorBufferContents)
         ASSERT_TRUE(mVkEmu->readColorBufferToBytes(colorBufferHandle, &readback));
         EXPECT_EQ(readback, pattern);
 
+        // Exact natural-format payload sizes (e.g. 4 bpp for D24_UNORM_S8_UINT vs 5 bpp staging)
+        // must be accepted by both update and readback, while smaller buffers must be rejected.
+        const size_t naturalBytes = (format == GfxstreamFormat::D32_FLOAT_S8_UINT)
+                                        ? (kWidth * kHeight * 5)
+                                        : (kWidth * kHeight * 4);
+        std::vector<uint8_t> naturalInput(pattern.begin(), pattern.begin() + naturalBytes);
+        EXPECT_FALSE(mVkEmu->updateColorBufferFromBytes(colorBufferHandle, 0, 0, kWidth, kHeight,
+                                                        naturalInput.data(), naturalBytes - 1));
+        ASSERT_TRUE(mVkEmu->updateColorBufferFromBytes(colorBufferHandle, 0, 0, kWidth, kHeight,
+                                                       naturalInput.data(), naturalBytes));
+        std::vector<uint8_t> naturalReadback(naturalBytes, 0x00);
+        EXPECT_FALSE(mVkEmu->readColorBufferToBytes(colorBufferHandle, 0, 0, kWidth, kHeight,
+                                                    naturalReadback.data(), naturalBytes - 1));
+        ASSERT_TRUE(mVkEmu->readColorBufferToBytes(colorBufferHandle, 0, 0, kWidth, kHeight,
+                                                   naturalReadback.data(), naturalBytes));
+        EXPECT_EQ(naturalReadback, naturalInput);
+
         mVkEmu->teardownVkColorBuffer(colorBufferHandle);
     }
 

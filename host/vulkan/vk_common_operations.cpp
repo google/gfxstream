@@ -4185,14 +4185,15 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
     }
 
     if (transferInfo.unpackFunction) {
-        // The unpacked output never exceeds the staging copy size (the std::vector overload above
-        // sizes its destination to exactly bufferCopySize). outPixelsSize is guest-controlled, so
-        // reject a destination that is too small rather than letting unpackFunction write past it.
-        if (bufferCopySize > outPixelsSize) {
+        // Unpack writes natural-format pixels (unpackedBufferSize), which may be smaller than the
+        // staging copy size (e.g. D24_UNORM_S8_UINT is 4 bpp natural vs 5 bpp staging). Reject an
+        // output buffer smaller than unpackedBufferSize so unpackFunction cannot write out of
+        // bounds.
+        if (transferInfo.unpackedBufferSize > outPixelsSize) {
             GFXSTREAM_ERROR(
                 "Failed to read from ColorBuffer:%d, output buffer too small. Required: %llu, "
                 "Actual: %llu",
-                colorBufferHandle, bufferCopySize, outPixelsSize);
+                colorBufferHandle, transferInfo.unpackedBufferSize, outPixelsSize);
             return false;
         }
         transferInfo.unpackFunction(colorBufferInfo->imageCreateInfoShallow.extent,
@@ -4203,7 +4204,7 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
                 "Invalid buffer size for readColorBufferToBytes operation."
                 "Required: %llu, Actual: %llu",
                 bufferCopySize, outPixelsSize);
-            bufferCopySize = outPixelsSize;
+            return false;
         }
         std::memcpy(outPixels, mStaging.mMappedPtr, bufferCopySize);
     }
@@ -4980,14 +4981,15 @@ bool VkEmulation::updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, u
             return false;
         }
     } else if (transferInfo.packFunction) {
-        // packFunction reads the natural-format pixels, which never exceed dstBufferSize. pixels is
-        // guest-controlled, so reject an input smaller than that to avoid an out-of-bounds read
-        // (mirrors the size checks in the sibling branches).
-        if (inputPixelsSize.has_value() && *inputPixelsSize < dstBufferSize) {
+        // packFunction reads natural-format pixels (unpackedBufferSize), which may be smaller than
+        // dstBufferSize (e.g., 4 bpp natural vs 5 bpp staging for D24_UNORM_S8_UINT, or 3 bpp vs
+        // 4-byte-aligned stencil plane for odd-pixel D16_UNORM_S8_UINT). Reject smaller inputs so
+        // packFunction cannot read past the caller's buffer.
+        if (inputPixelsSize.has_value() && *inputPixelsSize < transferInfo.unpackedBufferSize) {
             GFXSTREAM_ERROR(
                 "Unexpected contents size when trying to update ColorBuffer:%d, provided:%zu "
                 "expected at least:%" PRIu64,
-                colorBufferHandle, *inputPixelsSize, dstBufferSize);
+                colorBufferHandle, *inputPixelsSize, transferInfo.unpackedBufferSize);
             return false;
         }
         transferInfo.packFunction(colorBufferInfo->imageCreateInfoShallow.extent,
