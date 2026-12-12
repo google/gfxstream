@@ -3994,6 +3994,507 @@ class VkDecoderGlobalState::Impl {
                                                                       pPropertyCount, pProperties);
     }
 
+    struct HostVisibleExternalHandleInfo {
+        VkExternalMemoryHandleTypeFlagBits handleType =
+            static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
+        bool isExport = false;
+    };
+
+    HostVisibleExternalHandleInfo getHostVisibleBlobExternalHandleInfo() const {
+        if (!m_vkEmulation) {
+            return {};
+        }
+        const auto& features = m_vkEmulation->getFeatures();
+        if (features.VulkanAllocateHostVisibleAsUdmabuf.enabled()) {
+            return {VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, /*isExport=*/false};
+        }
+        if (features.SystemBlob.enabled() &&
+            m_vkEmulation->supportsExternalMemoryHostProperties()) {
+            return {VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, /*isExport=*/false};
+        }
+        if (features.ExternalBlob.enabled() && m_vkEmulation->supportsExternalMemory()) {
+            const VkExternalMemoryHandleTypeFlagBits defaultType =
+                m_vkEmulation->getDefaultExternalMemoryHandleType();
+            // Never inject AHB (dedicated/deferred layout semantics) or import-only
+            // HOST_ALLOCATION_BIT_EXT onto plain guest buffers/images for ExternalBlob export.
+            if (defaultType != 0 &&
+                defaultType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID &&
+                defaultType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
+                return {defaultType, /*isExport=*/true};
+            }
+            return {};
+        }
+        if (features.VulkanAllocateHostMemory.enabled() &&
+            m_vkEmulation->supportsExternalMemoryHostProperties()) {
+            return {VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, /*isExport=*/false};
+        }
+        return {};
+    }
+
+    VkExternalMemoryHandleTypeFlags getAdditionalGuestExternalHandleTypes(
+        VkExternalMemoryHandleTypeFlags primaryHandleType) const {
+        if (!m_vkEmulation) {
+            return 0;
+        }
+        VkExternalMemoryHandleTypeFlags extra = 0;
+        if (m_vkEmulation->supportsExternalMemory()) {
+            const VkExternalMemoryHandleTypeFlagBits defaultType =
+                m_vkEmulation->getDefaultExternalMemoryHandleType();
+            // Never inject AHB handle type onto plain guest buffers/images (AHB has
+            // dedicated/deferred layout semantics).
+            if (defaultType != 0 &&
+                defaultType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+                extra |= defaultType;
+            }
+        }
+        if (m_vkEmulation->supportsDmaBuf()) {
+            extra |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        }
+        return extra & ~primaryHandleType;
+    }
+
+    VulkanDispatch* getInstanceDispatchForPhysicalDeviceLocked(
+        VkPhysicalDevice physicalDevice) const {
+        if (const auto* physdevInfo = gfxstream::base::find(mPhysdevInfo, physicalDevice)) {
+            if (const auto* instanceInfo =
+                    gfxstream::base::find(mInstanceInfo, physdevInfo->instance)) {
+                if (auto* ivk = dispatch_VkInstance(instanceInfo->boxed)) {
+                    return ivk;
+                }
+            }
+        }
+        return m_vk;
+    }
+
+    VkExternalMemoryHandleTypeFlags getSupportedBufferExternalHandleTypes(
+        VkDevice device, const VkBufferCreateInfo* pCreateInfo,
+        const HostVisibleExternalHandleInfo& extInfo) {
+        if (extInfo.handleType == 0) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> lock(mMutex);
+        const auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+        if (!deviceInfo || deviceInfo->physicalDevice == VK_NULL_HANDLE) {
+            return 0;
+        }
+        const auto* physicalDeviceInfo =
+            gfxstream::base::find(mPhysdevInfo, deviceInfo->physicalDevice);
+        const auto* instanceInfo =
+            physicalDeviceInfo ? gfxstream::base::find(mInstanceInfo, physicalDeviceInfo->instance)
+                               : nullptr;
+        VulkanDispatch* ivk =
+            getInstanceDispatchForPhysicalDeviceLocked(deviceInfo->physicalDevice);
+        if (!physicalDeviceInfo || !instanceInfo || !ivk) {
+            return 0;
+        }
+        auto instanceHasExt = [&](const char* extName) {
+            return std::find(instanceInfo->enabledExtensionNames.begin(),
+                             instanceInfo->enabledExtensionNames.end(),
+                             extName) != instanceInfo->enabledExtensionNames.end();
+        };
+        PFN_vkGetPhysicalDeviceExternalBufferProperties getExtBufProps = nullptr;
+        if (instanceInfo->apiVersion >= VK_MAKE_VERSION(1, 1, 0) &&
+            physicalDeviceInfo->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0)) {
+            getExtBufProps = ivk->vkGetPhysicalDeviceExternalBufferProperties;
+        }
+        if (!getExtBufProps && instanceHasExt(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME)) {
+            getExtBufProps = ivk->vkGetPhysicalDeviceExternalBufferPropertiesKHR;
+        }
+        if (!getExtBufProps) {
+            return 0;
+        }
+        VkBufferUsageFlags2CreateInfo usageFlags2Copy = {};
+        bool seenUsageFlags2 = false;
+        bool seenExternalMemoryCi = false;
+        const void* queryPNext = nullptr;
+        for (const auto* node = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+             node != nullptr; node = node->pNext) {
+            switch (node->sType) {
+                case VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO:
+                    if (seenUsageFlags2) {
+                        return 0;
+                    }
+                    seenUsageFlags2 = true;
+                    usageFlags2Copy = *reinterpret_cast<const VkBufferUsageFlags2CreateInfo*>(node);
+                    usageFlags2Copy.pNext = nullptr;
+                    queryPNext = &usageFlags2Copy;
+                    break;
+                case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: {
+                    const auto* extMemCi =
+                        reinterpret_cast<const VkExternalMemoryBufferCreateInfo*>(node);
+                    if (extMemCi->handleTypes != 0 || seenExternalMemoryCi) {
+                        return 0;
+                    }
+                    seenExternalMemoryCi = true;
+                    break;
+                }
+                default:
+                    // Conservatively skip external handle injection when unrecognized extension
+                    // structs are chained on VkBufferCreateInfo.
+                    return 0;
+            }
+        }
+        auto queryHandleType = [&](VkExternalMemoryHandleTypeFlagBits handleType,
+                                   VkExternalMemoryProperties* outProps) {
+            VkPhysicalDeviceExternalBufferInfo query = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+                .pNext = queryPNext,
+                .flags = pCreateInfo->flags,
+                .usage = pCreateInfo->usage,
+                .handleType = handleType,
+            };
+            VkExternalBufferProperties props = {
+                .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
+                .pNext = nullptr,
+            };
+            getExtBufProps(deviceInfo->physicalDevice, &query, &props);
+            *outProps = props.externalMemoryProperties;
+        };
+        VkExternalMemoryProperties primaryProps = {};
+        queryHandleType(extInfo.handleType, &primaryProps);
+        if ((primaryProps.compatibleHandleTypes & extInfo.handleType) == 0) {
+            return 0;
+        }
+        if ((primaryProps.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) !=
+            0) {
+            return 0;
+        }
+        const VkExternalMemoryFeatureFlags requiredFeature =
+            extInfo.isExport ? VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
+                             : VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+        if ((primaryProps.externalMemoryFeatures & requiredFeature) == 0) {
+            return 0;
+        }
+
+        // Also include mutually compatible, non-dedicated-only external handle types used by
+        // VkImportBufferGOOGLE / ImportGuestBlob so plain guest buffers can bind either
+        // host-visible blob allocations or imported external buffers
+        // (VUID-vkBindBufferMemory-memory-02985).
+        VkExternalMemoryHandleTypeFlags result = extInfo.handleType;
+        VkExternalMemoryHandleTypeFlags compatibleMask = primaryProps.compatibleHandleTypes;
+        VkExternalMemoryHandleTypeFlags candidates =
+            getAdditionalGuestExternalHandleTypes(extInfo.handleType) & compatibleMask;
+        while (candidates != 0) {
+            const VkExternalMemoryHandleTypeFlagBits bit =
+                static_cast<VkExternalMemoryHandleTypeFlagBits>(candidates & (~candidates + 1));
+            candidates &= ~bit;
+            VkExternalMemoryProperties extraProps = {};
+            queryHandleType(bit, &extraProps);
+            if ((extraProps.externalMemoryFeatures &
+                 VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0) {
+                continue;
+            }
+            const VkExternalMemoryFeatureFlags extraRequiredFeatures =
+                requiredFeature | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+            if ((extraProps.externalMemoryFeatures & extraRequiredFeatures) !=
+                extraRequiredFeatures) {
+                continue;
+            }
+            const VkExternalMemoryHandleTypeFlags nextMask = result | bit;
+            if ((compatibleMask & bit) == 0 ||
+                (extraProps.compatibleHandleTypes & nextMask) != nextMask) {
+                continue;
+            }
+            result = nextMask;
+            compatibleMask &= extraProps.compatibleHandleTypes;
+        }
+        return result;
+    }
+
+    const VkBufferCreateInfo* maybeAddHostVisibleExternalBufferCreateInfo(
+        gfxstream::base::BumpPool* pool, VkDevice device, const VkBufferCreateInfo* pCreateInfo,
+        VkBufferCreateInfo* localCreateInfo, VkExternalMemoryBufferCreateInfo* externalCI) {
+        const HostVisibleExternalHandleInfo extInfo = getHostVisibleBlobExternalHandleInfo();
+        if (extInfo.handleType == 0) {
+            return pCreateInfo;
+        }
+        const auto* existingExtCi = vk_find_struct<VkExternalMemoryBufferCreateInfo>(pCreateInfo);
+        if (existingExtCi != nullptr && existingExtCi->handleTypes != 0) {
+            return pCreateInfo;
+        }
+        const VkExternalMemoryHandleTypeFlags handleTypes =
+            getSupportedBufferExternalHandleTypes(device, pCreateInfo, extInfo);
+        if (handleTypes == 0) {
+            return pCreateInfo;
+        }
+        if (existingExtCi != nullptr) {
+            deepcopy_VkBufferCreateInfo(pool, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, pCreateInfo,
+                                        localCreateInfo);
+            if (auto* mutExtCi =
+                    vk_find_struct<VkExternalMemoryBufferCreateInfo>(localCreateInfo)) {
+                mutExtCi->handleTypes = handleTypes;
+            }
+            return localCreateInfo;
+        }
+        *localCreateInfo = *pCreateInfo;
+        externalCI->sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        externalCI->handleTypes = handleTypes;
+        externalCI->pNext = localCreateInfo->pNext;
+        localCreateInfo->pNext = externalCI;
+        return localCreateInfo;
+    }
+
+    VkExternalMemoryHandleTypeFlags getSupportedImageExternalHandleTypesLocked(
+        const DeviceInfo& deviceInfo, const VkImageCreateInfo* pCreateInfo,
+        const HostVisibleExternalHandleInfo& extInfo) const {
+        if (extInfo.handleType == 0) {
+            return 0;
+        }
+        // VUID-VkImageCreateInfo-pNext-01443: initialLayout must be UNDEFINED when
+        // VkExternalMemoryImageCreateInfo::handleTypes is non-zero.
+        if (pCreateInfo->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            return 0;
+        }
+        if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+            return 0;
+        }
+        if (deviceInfo.physicalDevice == VK_NULL_HANDLE) {
+            return 0;
+        }
+        const auto* physicalDeviceInfo =
+            gfxstream::base::find(mPhysdevInfo, deviceInfo.physicalDevice);
+        const auto* instanceInfo =
+            physicalDeviceInfo ? gfxstream::base::find(mInstanceInfo, physicalDeviceInfo->instance)
+                               : nullptr;
+        VulkanDispatch* ivk = getInstanceDispatchForPhysicalDeviceLocked(deviceInfo.physicalDevice);
+        if (!physicalDeviceInfo || !instanceInfo || !ivk) {
+            return 0;
+        }
+        auto instanceHasExt = [&](const char* extName) {
+            return std::find(instanceInfo->enabledExtensionNames.begin(),
+                             instanceInfo->enabledExtensionNames.end(),
+                             extName) != instanceInfo->enabledExtensionNames.end();
+        };
+        PFN_vkGetPhysicalDeviceImageFormatProperties2 getImageFormatProps2 = nullptr;
+        if (instanceInfo->apiVersion >= VK_MAKE_VERSION(1, 1, 0) &&
+            physicalDeviceInfo->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0)) {
+            getImageFormatProps2 = ivk->vkGetPhysicalDeviceImageFormatProperties2;
+        }
+        if (!getImageFormatProps2 &&
+            instanceHasExt(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) &&
+            instanceHasExt(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME)) {
+            getImageFormatProps2 = ivk->vkGetPhysicalDeviceImageFormatProperties2KHR;
+        }
+        if (!getImageFormatProps2) {
+            return 0;
+        }
+        std::vector<std::shared_ptr<void>> clonedStructs;
+        std::vector<VkStructureType> seenStructTypes;
+        bool seenExternalMemoryCi = false;
+        VkBaseOutStructure* forwardedChainHead = nullptr;
+        VkBaseOutStructure* forwardedChainTail = nullptr;
+        auto appendClonedStruct = [&](const auto* typedSrc) -> bool {
+            using StructType = std::decay_t<decltype(*typedSrc)>;
+            if (std::find(seenStructTypes.begin(), seenStructTypes.end(), typedSrc->sType) !=
+                seenStructTypes.end()) {
+                return false;
+            }
+            seenStructTypes.push_back(typedSrc->sType);
+            auto copy = std::make_shared<StructType>(*typedSrc);
+            auto* base = reinterpret_cast<VkBaseOutStructure*>(copy.get());
+            base->pNext = nullptr;
+            if (!forwardedChainHead) {
+                forwardedChainHead = base;
+            } else {
+                forwardedChainTail->pNext = base;
+            }
+            forwardedChainTail = base;
+            clonedStructs.push_back(std::move(copy));
+            return true;
+        };
+        for (const auto* node = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+             node != nullptr; node = node->pNext) {
+            switch (node->sType) {
+                case VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO:
+                    if (!appendClonedStruct(
+                            reinterpret_cast<const VkImageFormatListCreateInfo*>(node))) {
+                        return 0;
+                    }
+                    break;
+                case VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO:
+                    if (!appendClonedStruct(
+                            reinterpret_cast<const VkImageStencilUsageCreateInfo*>(node))) {
+                        return 0;
+                    }
+                    break;
+                case VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT:
+                    if (!appendClonedStruct(
+                            reinterpret_cast<const VkImageCompressionControlEXT*>(node))) {
+                        return 0;
+                    }
+                    break;
+                case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: {
+                    const auto* extMemCi =
+                        reinterpret_cast<const VkExternalMemoryImageCreateInfo*>(node);
+                    if (extMemCi->handleTypes != 0 || seenExternalMemoryCi) {
+                        return 0;
+                    }
+                    seenExternalMemoryCi = true;
+                    break;
+                }
+                default:
+                    // Conservatively skip external handle injection when unrecognized extension
+                    // structs (or structs unsupported by deepcopy_extension_struct()) are chained
+                    // on VkImageCreateInfo.
+                    return 0;
+            }
+        }
+        const void* extraPNextTail = forwardedChainHead;
+        auto queryHandleType = [&](VkExternalMemoryHandleTypeFlagBits handleType,
+                                   VkExternalMemoryProperties* outProps) -> bool {
+            VkPhysicalDeviceExternalImageFormatInfo extFormatInfo = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+                .pNext = extraPNextTail,
+                .handleType = handleType,
+            };
+            VkPhysicalDeviceImageFormatInfo2 formatInfo = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                .pNext = &extFormatInfo,
+                .format = pCreateInfo->format,
+                .type = pCreateInfo->imageType,
+                .tiling = pCreateInfo->tiling,
+                .usage = pCreateInfo->usage,
+                .flags = pCreateInfo->flags,
+            };
+            VkExternalImageFormatProperties extFormatProps = {
+                .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+                .pNext = nullptr,
+            };
+            VkImageFormatProperties2 formatProps = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+                .pNext = &extFormatProps,
+            };
+            if (getImageFormatProps2(deviceInfo.physicalDevice, &formatInfo, &formatProps) !=
+                    VK_SUCCESS ||
+                !satisfiesImageFormatLimits(*pCreateInfo, formatProps.imageFormatProperties)) {
+                return false;
+            }
+            *outProps = extFormatProps.externalMemoryProperties;
+            return true;
+        };
+        VkExternalMemoryProperties primaryProps = {};
+        if (!queryHandleType(extInfo.handleType, &primaryProps)) {
+            return 0;
+        }
+        if ((primaryProps.compatibleHandleTypes & extInfo.handleType) == 0) {
+            return 0;
+        }
+        // Do not force dedicated-only external images onto regular suballocated guest images.
+        if ((primaryProps.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) !=
+            0) {
+            return 0;
+        }
+        const VkExternalMemoryFeatureFlags requiredFeature =
+            extInfo.isExport ? VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
+                             : VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+        if ((primaryProps.externalMemoryFeatures & requiredFeature) == 0) {
+            return 0;
+        }
+
+        // Also include mutually compatible, non-dedicated-only external handle types used by
+        // direct-bound VkImportColorBufferGOOGLE / ImportGuestBlob so plain guest images can bind
+        // either host-visible blob allocations or imported external images
+        // (VUID-vkBindImageMemory-memory-02985).
+        VkExternalMemoryHandleTypeFlags result = extInfo.handleType;
+        VkExternalMemoryHandleTypeFlags compatibleMask = primaryProps.compatibleHandleTypes;
+        VkExternalMemoryHandleTypeFlags candidates =
+            getAdditionalGuestExternalHandleTypes(extInfo.handleType) & compatibleMask;
+        while (candidates != 0) {
+            const VkExternalMemoryHandleTypeFlagBits bit =
+                static_cast<VkExternalMemoryHandleTypeFlagBits>(candidates & (~candidates + 1));
+            candidates &= ~bit;
+            VkExternalMemoryProperties extraProps = {};
+            if (!queryHandleType(bit, &extraProps)) {
+                continue;
+            }
+            if ((extraProps.externalMemoryFeatures &
+                 VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0) {
+                continue;
+            }
+            const VkExternalMemoryFeatureFlags extraRequiredFeatures =
+                requiredFeature | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+            if ((extraProps.externalMemoryFeatures & extraRequiredFeatures) !=
+                extraRequiredFeatures) {
+                continue;
+            }
+            const VkExternalMemoryHandleTypeFlags nextMask = result | bit;
+            if ((compatibleMask & bit) == 0 ||
+                (extraProps.compatibleHandleTypes & nextMask) != nextMask) {
+                continue;
+            }
+            result = nextMask;
+            compatibleMask &= extraProps.compatibleHandleTypes;
+        }
+        return result;
+    }
+
+    const VkImageCreateInfo* applyHostVisibleExternalImageHandleTypesLocked(
+        gfxstream::base::BumpPool* pool, const VkImageCreateInfo* pCreateInfo,
+        VkExternalMemoryHandleTypeFlags handleTypes, VkImageCreateInfo* localCreateInfo,
+        VkExternalMemoryImageCreateInfo* externalCI) const {
+        if (handleTypes == 0) {
+            return pCreateInfo;
+        }
+        const auto* existingExtCi = vk_find_struct<VkExternalMemoryImageCreateInfo>(pCreateInfo);
+        if (existingExtCi != nullptr && existingExtCi->handleTypes != 0) {
+            return pCreateInfo;
+        }
+        if (existingExtCi != nullptr) {
+            deepcopy_VkImageCreateInfo(pool, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, pCreateInfo,
+                                       localCreateInfo);
+            if (auto* mutExtCi = vk_find_struct<VkExternalMemoryImageCreateInfo>(localCreateInfo)) {
+                mutExtCi->handleTypes = handleTypes;
+            }
+            return localCreateInfo;
+        }
+        *localCreateInfo = *pCreateInfo;
+        externalCI->sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        externalCI->handleTypes = handleTypes;
+        externalCI->pNext = localCreateInfo->pNext;
+        localCreateInfo->pNext = externalCI;
+        return localCreateInfo;
+    }
+
+    VkExternalMemoryHandleTypeFlags getSharedCompressedImageExternalHandleTypesLocked(
+        const DeviceInfo& deviceInfo, const VkImageCreateInfo* outputCreateInfo,
+        const VkImageCreateInfo* mipmapCreateInfo) const {
+        const HostVisibleExternalHandleInfo extInfo = getHostVisibleBlobExternalHandleInfo();
+        if (extInfo.handleType == 0) {
+            return 0;
+        }
+        const auto* existingExtCi =
+            vk_find_struct<VkExternalMemoryImageCreateInfo>(outputCreateInfo);
+        if (existingExtCi != nullptr && existingExtCi->handleTypes != 0) {
+            return 0;
+        }
+        const VkExternalMemoryHandleTypeFlags outputHandleTypes =
+            getSupportedImageExternalHandleTypesLocked(deviceInfo, outputCreateInfo, extInfo);
+        if (outputHandleTypes == 0) {
+            return 0;
+        }
+        const VkExternalMemoryHandleTypeFlags mipmapHandleTypes =
+            getSupportedImageExternalHandleTypesLocked(deviceInfo, mipmapCreateInfo, extInfo);
+        return outputHandleTypes & mipmapHandleTypes;
+    }
+
+    const VkImageCreateInfo* maybeAddHostVisibleExternalImageCreateInfoLocked(
+        gfxstream::base::BumpPool* pool, const DeviceInfo& deviceInfo,
+        const VkImageCreateInfo* pCreateInfo, VkImageCreateInfo* localCreateInfo,
+        VkExternalMemoryImageCreateInfo* externalCI) const {
+        const HostVisibleExternalHandleInfo extInfo = getHostVisibleBlobExternalHandleInfo();
+        if (extInfo.handleType == 0) {
+            return pCreateInfo;
+        }
+        const auto* existingExtCi = vk_find_struct<VkExternalMemoryImageCreateInfo>(pCreateInfo);
+        if (existingExtCi != nullptr && existingExtCi->handleTypes != 0) {
+            return pCreateInfo;
+        }
+        const VkExternalMemoryHandleTypeFlags handleTypes =
+            getSupportedImageExternalHandleTypesLocked(deviceInfo, pCreateInfo, extInfo);
+        return applyHostVisibleExternalImageHandleTypesLocked(pool, pCreateInfo, handleTypes,
+                                                              localCreateInfo, externalCI);
+    }
+
     void on_vkGetDeviceBufferMemoryRequirements(gfxstream::base::BumpPool* pool,
                                                 VkSnapshotApiCallHandle apiCallHandle,
                                                 Boxed<VkDevice> boxed_device,
@@ -4016,13 +4517,12 @@ class VkDecoderGlobalState::Impl {
 
         VkExternalMemoryBufferCreateInfo externalCI = {
             VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled()) {
+        VkBufferCreateInfo externalCreateInfo;
+        const VkBufferCreateInfo* effectiveBufCi = maybeAddHostVisibleExternalBufferCreateInfo(
+            pool, device, pInfo->pCreateInfo, &externalCreateInfo, &externalCI);
+        if (effectiveBufCi != pInfo->pCreateInfo) {
             localInfo = *pInfo;
-            localCreateInfo = *pInfo->pCreateInfo;
-            externalCI.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-            externalCI.pNext = localCreateInfo.pNext;
-            localCreateInfo.pNext = &externalCI;
-            localInfo.pCreateInfo = &localCreateInfo;
+            localInfo.pCreateInfo = effectiveBufCi;
             pInfo = &localInfo;
         }
 
@@ -4379,6 +4879,14 @@ class VkDecoderGlobalState::Impl {
             snapshotCreateInfo = withSnapshotTransferUsage(pool, *pInfo->pCreateInfo);
             queryInfo.pCreateInfo = &snapshotCreateInfo;
         }
+        VkImageCreateInfo externalImageCreateInfo;
+        VkExternalMemoryImageCreateInfo externalImageCi = {
+            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+        if (!needDecompression) {
+            queryInfo.pCreateInfo = maybeAddHostVisibleExternalImageCreateInfoLocked(
+                pool, *deviceInfo, queryInfo.pCreateInfo, &externalImageCreateInfo,
+                &externalImageCi);
+        }
 
         if (vk->vkGetDeviceImageMemoryRequirements) {
             vk->vkGetDeviceImageMemoryRequirements(device, &queryInfo, pMemoryRequirements);
@@ -4402,26 +4910,66 @@ class VkDecoderGlobalState::Impl {
             if (canAddSnapshotTransferUsageLocked(*deviceInfo, &decompInfo)) {
                 decompInfo = withSnapshotTransferUsage(pool, decompInfo);
             }
-            VkImage tempImage;
-            VkResult createRes = vk->vkCreateImage(device, &decompInfo, nullptr, &tempImage);
+            // Intersect external handle types supported by both the decompressed output image and
+            // its compressed mipmap images since performBindImageMemory() binds both to the same
+            // guest VkDeviceMemory (VUID-vkBindImageMemory-memory-02728 / 02985).
+            VkImageCreateInfo mipmapBaseCi = cmpInfo.getCompressedMipmapCreateInfo(decompInfo);
+            VkExternalMemoryHandleTypeFlags sharedHandleTypes =
+                getSharedCompressedImageExternalHandleTypesLocked(*deviceInfo, &decompInfo,
+                                                                  &mipmapBaseCi);
+            VkImageCreateInfo decompExtCreateInfo;
+            VkExternalMemoryImageCreateInfo decompExtCi = {
+                VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+            const VkImageCreateInfo* effectiveDecompCi =
+                applyHostVisibleExternalImageHandleTypesLocked(pool, &decompInfo, sharedHandleTypes,
+                                                               &decompExtCreateInfo, &decompExtCi);
+            VkImage tempImage = VK_NULL_HANDLE;
+            VkResult createRes = vk->vkCreateImage(device, effectiveDecompCi, nullptr, &tempImage);
+            if (createRes != VK_SUCCESS && sharedHandleTypes != 0) {
+                sharedHandleTypes = 0;
+                createRes = vk->vkCreateImage(device, &decompInfo, nullptr, &tempImage);
+            }
             if (createRes != VK_SUCCESS) {
                 GFXSTREAM_ERROR(
                     "%s: Failed to create temporary decompressed image with format %s for device "
                     "%p: %s (%d)",
                     __func__, string_VkFormat(decompInfo.format), device,
                     string_VkResult(createRes), createRes);
+                physicalDeviceMemHelper->transformToGuestImageMemoryRequirements(
+                    pInfo->pCreateInfo->tiling, &pMemoryRequirements->memoryRequirements);
                 return;
             }
 
             cmpInfo.setOutputImage(tempImage);
-            const VkResult mipmapRes = cmpInfo.createCompressedMipmapImages(vk, decompInfo);
+            VkImageCreateInfo mipmapExtCreateInfo;
+            VkExternalMemoryImageCreateInfo mipmapExtCi = {
+                VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+            const VkImageCreateInfo* effectiveMipmapCi =
+                applyHostVisibleExternalImageHandleTypesLocked(
+                    pool, &mipmapBaseCi, sharedHandleTypes, &mipmapExtCreateInfo, &mipmapExtCi);
+            VkResult mipmapRes = cmpInfo.createCompressedMipmapImages(vk, *effectiveMipmapCi);
+            if (mipmapRes != VK_SUCCESS && sharedHandleTypes != 0) {
+                vk->vkDestroyImage(device, tempImage, nullptr);
+                tempImage = VK_NULL_HANDLE;
+                cmpInfo.setOutputImage(VK_NULL_HANDLE);
+                sharedHandleTypes = 0;
+                createRes = vk->vkCreateImage(device, &decompInfo, nullptr, &tempImage);
+                if (createRes == VK_SUCCESS) {
+                    cmpInfo.setOutputImage(tempImage);
+                    mipmapRes = cmpInfo.createCompressedMipmapImages(vk, mipmapBaseCi);
+                } else {
+                    mipmapRes = createRes;
+                }
+            }
             if (mipmapRes != VK_SUCCESS) {
                 GFXSTREAM_ERROR(
                     "%s: Failed to create temporary compressed mipmap images for format %s on "
                     "device %p: %s (%d)",
                     __func__, string_VkFormat(decompInfo.format), device,
                     string_VkResult(mipmapRes), mipmapRes);
-                cmpInfo.destroy(vk);
+                if (tempImage != VK_NULL_HANDLE) {
+                    cmpInfo.destroy(vk);
+                }
                 physicalDeviceMemHelper->transformToGuestImageMemoryRequirements(
                     pInfo->pCreateInfo->tiling, &pMemoryRequirements->memoryRequirements);
                 return;
@@ -4568,17 +5116,12 @@ class VkDecoderGlobalState::Impl {
 
         VkExternalMemoryBufferCreateInfo externalCI = {
             VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled()) {
-            localCreateInfo = *pCreateInfo;
-            // Hint that we 'may' use host allocation for this buffer. This will only be used for
-            // host visible memory.
-            externalCI.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-
-            // Insert the new struct to the chain
-            externalCI.pNext = localCreateInfo.pNext;
-            localCreateInfo.pNext = &externalCI;
-
-            pCreateInfo = &localCreateInfo;
+        VkBufferCreateInfo externalCreateInfo;
+        pCreateInfo = maybeAddHostVisibleExternalBufferCreateInfo(pool, device, pCreateInfo,
+                                                                  &externalCreateInfo, &externalCI);
+        VkExternalMemoryHandleTypeFlags hostExternalHandleTypes = 0;
+        if (const auto* hostExtCi = vk_find_struct<VkExternalMemoryBufferCreateInfo>(pCreateInfo)) {
+            hostExternalHandleTypes = hostExtCi->handleTypes;
         }
 
         VkResult result = vk->vkCreateBuffer(device, pCreateInfo, nullptr, pBuffer);
@@ -4590,6 +5133,7 @@ class VkDecoderGlobalState::Impl {
             bufInfo.device = device;
             bufInfo.usage = pCreateInfo->usage;
             bufInfo.size = pCreateInfo->size;
+            bufInfo.hostExternalMemoryHandleTypes = hostExternalHandleTypes;
             bufInfo.boxed = new_boxed_non_dispatchable_VkBuffer(*pBuffer);
             *pBuffer = bufInfo.boxed.value();
         }
@@ -4804,6 +5348,8 @@ class VkDecoderGlobalState::Impl {
             externalHandleTypes = extMemCreateInfo->handleTypes;
         }
         VkResult createRes = VK_SUCCESS;
+        VkExternalMemoryHandleTypeFlags sharedCompressedHandleTypes = 0;
+        VkExternalMemoryHandleTypeFlags hostExternalHandleTypes = externalHandleTypes;
 
         if (nativeBufferANDROID) {
             auto* physicalDeviceInfo =
@@ -4826,7 +5372,36 @@ class VkDecoderGlobalState::Impl {
                 *pImage = anbInfo->getImage();
             }
         } else {
-            createRes = vk->vkCreateImage(device, pCreateInfo, nullptr, pImage);
+            VkImageCreateInfo externalImageCreateInfo;
+            VkExternalMemoryImageCreateInfo externalImageCi = {
+                VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+            const VkImageCreateInfo* hostImageCi = pCreateInfo;
+            if (needDecompression) {
+                // Intersect external handle types supported by both the decompressed output image
+                // and its compressed mipmap images since performBindImageMemory() binds both to the
+                // same guest VkDeviceMemory (VUID-vkBindImageMemory-memory-02728 / 02985).
+                VkImageCreateInfo mipmapBaseCi =
+                    cmpInfo->getCompressedMipmapCreateInfo(*pCreateInfo);
+                sharedCompressedHandleTypes = getSharedCompressedImageExternalHandleTypesLocked(
+                    *deviceInfo, pCreateInfo, &mipmapBaseCi);
+                hostImageCi = applyHostVisibleExternalImageHandleTypesLocked(
+                    pool, pCreateInfo, sharedCompressedHandleTypes, &externalImageCreateInfo,
+                    &externalImageCi);
+            } else {
+                hostImageCi = maybeAddHostVisibleExternalImageCreateInfoLocked(
+                    pool, *deviceInfo, pCreateInfo, &externalImageCreateInfo, &externalImageCi);
+            }
+            hostExternalHandleTypes = 0;
+            if (const auto* hostExtCi =
+                    vk_find_struct<VkExternalMemoryImageCreateInfo>(hostImageCi)) {
+                hostExternalHandleTypes = hostExtCi->handleTypes;
+            }
+            createRes = vk->vkCreateImage(device, hostImageCi, nullptr, pImage);
+            if (createRes != VK_SUCCESS && hostImageCi != pCreateInfo) {
+                sharedCompressedHandleTypes = 0;
+                hostExternalHandleTypes = externalHandleTypes;
+                createRes = vk->vkCreateImage(device, pCreateInfo, nullptr, pImage);
+            }
             if (createRes != VK_SUCCESS && usesPerFormatDmaBufFallback(pCreateInfo->format) &&
                 (externalHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0) {
                 if (pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
@@ -4842,6 +5417,7 @@ class VkDecoderGlobalState::Impl {
                         createRes = VK_SUCCESS;
                         effectiveCreateInfo = linearCreateInfo;
                         pCreateInfo = &effectiveCreateInfo;
+                        hostExternalHandleTypes = externalHandleTypes;
                     }
                 }
                 if (createRes != VK_SUCCESS &&
@@ -4853,6 +5429,7 @@ class VkDecoderGlobalState::Impl {
                     if (fallbackRes == VK_SUCCESS) {
                         createRes = VK_SUCCESS;
                         externalHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                        hostExternalHandleTypes = externalHandleTypes;
                         pCreateInfo = &effectiveCreateInfo;
                     }
                 }
@@ -4863,7 +5440,29 @@ class VkDecoderGlobalState::Impl {
 
         if (needDecompression) {
             cmpInfo->setOutputImage(*pImage);
-            const VkResult mipmapRes = cmpInfo->createCompressedMipmapImages(vk, *pCreateInfo);
+            VkImageCreateInfo mipmapBaseCi = cmpInfo->getCompressedMipmapCreateInfo(*pCreateInfo);
+            VkImageCreateInfo mipmapExtCreateInfo;
+            VkExternalMemoryImageCreateInfo mipmapExtCi = {
+                VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+            const VkImageCreateInfo* effectiveMipmapCi =
+                applyHostVisibleExternalImageHandleTypesLocked(pool, &mipmapBaseCi,
+                                                               sharedCompressedHandleTypes,
+                                                               &mipmapExtCreateInfo, &mipmapExtCi);
+            VkResult mipmapRes = cmpInfo->createCompressedMipmapImages(vk, *effectiveMipmapCi);
+            if (mipmapRes != VK_SUCCESS && sharedCompressedHandleTypes != 0) {
+                vk->vkDestroyImage(device, *pImage, nullptr);
+                *pImage = VK_NULL_HANDLE;
+                cmpInfo->setOutputImage(VK_NULL_HANDLE);
+                sharedCompressedHandleTypes = 0;
+                hostExternalHandleTypes = externalHandleTypes;
+                createRes = vk->vkCreateImage(device, pCreateInfo, nullptr, pImage);
+                if (createRes == VK_SUCCESS) {
+                    cmpInfo->setOutputImage(*pImage);
+                    mipmapRes = cmpInfo->createCompressedMipmapImages(vk, mipmapBaseCi);
+                } else {
+                    mipmapRes = createRes;
+                }
+            }
             if (mipmapRes != VK_SUCCESS) {
                 GFXSTREAM_ERROR(
                     "%s: Failed to create compressed mipmap images for format %s on device %p: "
@@ -4899,6 +5498,7 @@ class VkDecoderGlobalState::Impl {
         imageInfo.layout = pCreateInfo->initialLayout;
         imageInfo.anbInfo = std::move(anbInfo);
         imageInfo.externalHandleTypes = externalHandleTypes;
+        imageInfo.hostExternalMemoryHandleTypes = hostExternalHandleTypes;
 #ifdef __ANDROID__
         // Deferred image layout, see ImageInfo::DeferredLayoutInfo. Only for supported 1-mip,
         // 1-layer AHB-external images we are not already backing another way: the ANB path owns
@@ -10797,6 +11397,10 @@ class VkDecoderGlobalState::Impl {
                     allocInputs.dedicatedImageEligibleForShadowBind =
                         (imageInfo->compressInfo == nullptr && imageInfo->anbInfo == nullptr);
                     allocInputs.dedicatedImageTiling = imageInfo->imageCreateInfoShallow.tiling;
+                    if (!imageInfo->anbInfo) {
+                        allocInputs.dedicatedResourceExternalHandleTypes =
+                            imageInfo->hostExternalMemoryHandleTypes;
+                    }
                     if (importCbInfoPtr && allocInputs.dedicatedImageEligibleForShadowBind &&
                         (vk->vkGetImageMemoryRequirements || vk->vkGetImageMemoryRequirements2 ||
                          vk->vkGetImageMemoryRequirements2KHR)) {
@@ -10806,6 +11410,13 @@ class VkDecoderGlobalState::Impl {
                                                    &dedicatedImgReqs);
                         allocInputs.dedicatedImageMemoryTypeBits = dedicatedImgReqs.memoryTypeBits;
                     }
+                }
+            } else if (dedicatedAllocInfoPtr && dedicatedAllocInfoPtr->buffer != VK_NULL_HANDLE) {
+                if (const auto* bufInfo =
+                        gfxstream::base::find(mBufferInfo, dedicatedAllocInfoPtr->buffer);
+                    bufInfo && bufInfo->device == device) {
+                    allocInputs.dedicatedResourceExternalHandleTypes =
+                        bufInfo->hostExternalMemoryHandleTypes;
                 }
             }
         }

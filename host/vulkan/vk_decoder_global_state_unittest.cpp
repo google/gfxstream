@@ -21653,6 +21653,1235 @@ TEST(VkDecoderGlobalStateSnapshotFilterTest,
     }
 }
 
+TEST(VkDecoderGlobalStateExternalBlobTest, ChainsExternalMemoryCreateInfoWhenExternalBlobEnabled) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+        << "Failed to configure graphics test environment";
+    VulkanDispatch* globalVk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(globalVk, nullptr);
+
+    const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+
+    gfxstream::host::FeatureSet features;
+    features.ExternalBlob.setEnabled(true);
+    features.SystemBlob.setEnabled(false);
+    features.VulkanAllocateHostVisibleAsUdmabuf.setEnabled(false);
+    features.VulkanAllocateHostMemory.setEnabled(false);
+    features.VulkanQueueSubmitWithCommands.setEnabled(false);
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+
+    auto vkEmu = VkEmulation::create(globalVk, {}, features);
+    ASSERT_NE(vkEmu, nullptr);
+    const VkExternalMemoryHandleTypeFlagBits expectedHandleType =
+        vkEmu->getDefaultExternalMemoryHandleType();
+    if (!vkEmu->supportsExternalMemory() ||
+        vkEmu->getExternalMemoryMode() == ExternalMemory::Mode::HostAllocation ||
+        expectedHandleType == 0 ||
+        expectedHandleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
+        GTEST_SKIP() << "Host Vulkan driver does not support external memory export.";
+    }
+
+    VkDecoderGlobalState::initialize(vkEmu.get());
+    struct StateGuard {
+        ~StateGuard() { VkDecoderGlobalState::reset(); }
+    } stateGuard;
+    VkDecoderGlobalState* state = VkDecoderGlobalState::get();
+    ASSERT_NE(state, nullptr);
+
+    RenderThreadInfoVk threadInfo;
+    threadInfo.ctx_id = 1;
+    gfxstream::base::BumpPool pool;
+
+    const VkApplicationInfo appInfo = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "ExternalBlobVvlTest",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .pEngineName = "gfxstream",
+        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion = VK_API_VERSION_1_3,
+    };
+    const VkInstanceCreateInfo instanceCi = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &appInfo,
+    };
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateInstance(&pool, kInvalidSnapshotApiCallHandle,
+                                                     &instanceCi, nullptr, &boxedInstance));
+    uint32_t physCount = 0;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkEnumeratePhysicalDevices(&pool, kInvalidSnapshotApiCallHandle,
+                                                               boxedInstance, &physCount, nullptr));
+    ASSERT_GT(physCount, 0u);
+    std::vector<VkPhysicalDevice> physDevs(physCount, VK_NULL_HANDLE);
+    ASSERT_EQ(VK_SUCCESS,
+              state->on_vkEnumeratePhysicalDevices(&pool, kInvalidSnapshotApiCallHandle,
+                                                   boxedInstance, &physCount, physDevs.data()));
+    VkPhysicalDevice boxedPhysDev = physDevs[0];
+
+    VulkanDispatch* instVk = dispatch_VkInstance(Boxed<VkInstance>(boxedInstance));
+    ASSERT_NE(instVk, nullptr);
+    auto getExtBufProps = instVk->vkGetPhysicalDeviceExternalBufferProperties
+                              ? instVk->vkGetPhysicalDeviceExternalBufferProperties
+                              : instVk->vkGetPhysicalDeviceExternalBufferPropertiesKHR;
+    if (getExtBufProps) {
+        const VkPhysicalDeviceExternalBufferInfo probeInfo = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            .handleType = expectedHandleType,
+        };
+        VkExternalBufferProperties probeProps = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
+            .pNext = nullptr,
+        };
+        getExtBufProps(unbox_VkPhysicalDevice(Boxed<VkPhysicalDevice>(boxedPhysDev)), &probeInfo,
+                       &probeProps);
+        const auto extFeatures = probeProps.externalMemoryProperties.externalMemoryFeatures;
+        if ((extFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0 ||
+            (extFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0) {
+            state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle, boxedInstance,
+                                        nullptr);
+            GTEST_SKIP() << "Host Vulkan driver does not support non-dedicated external buffer "
+                            "export for default handle type.";
+        }
+    }
+
+    const float queuePriority = 1.0f;
+    const VkDeviceQueueCreateInfo queueCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = 0,
+        .queueCount = 1,
+        .pQueuePriorities = &queuePriority,
+    };
+    const VkDeviceCreateInfo deviceCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queueCi,
+    };
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateDevice(&pool, kInvalidSnapshotApiCallHandle,
+                                                   boxedPhysDev, &deviceCi, nullptr, &boxedDevice));
+
+    struct Capture {
+        VulkanDispatch realDispatch = {};
+        int bufferExtStructCount = 0;
+        VkExternalMemoryHandleTypeFlags bufferExtHandleTypes = 0;
+        int imageExtStructCount = 0;
+        VkExternalMemoryHandleTypeFlags imageExtHandleTypes = 0;
+        int bufReqExtStructCount = 0;
+        VkExternalMemoryHandleTypeFlags bufReqExtHandleTypes = 0;
+        int imgReqExtStructCount = 0;
+        VkExternalMemoryHandleTypeFlags imgReqExtHandleTypes = 0;
+        int allocateExportStructCount = 0;
+        VkExternalMemoryHandleTypeFlags allocateExportHandleTypes = 0;
+        int exportHandleCalls = 0;
+        VkExternalMemoryHandleTypeFlagBits lastExportFdHandleType =
+            static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
+    };
+    static Capture* sCap = nullptr;
+    Capture cap;
+    sCap = &cap;
+
+    VulkanDispatch* devVk = dispatch_VkDevice(Boxed<VkDevice>(boxedDevice));
+    ASSERT_NE(devVk, nullptr);
+    cap.realDispatch = *devVk;
+
+    auto countExtBuf = [](const void* pNext, VkExternalMemoryHandleTypeFlags* outTypes) {
+        int n = 0;
+        *outTypes = 0;
+        for (const auto* node = static_cast<const VkBaseInStructure*>(pNext); node != nullptr;
+             node = node->pNext) {
+            if (node->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO) {
+                ++n;
+                *outTypes |=
+                    reinterpret_cast<const VkExternalMemoryBufferCreateInfo*>(node)->handleTypes;
+            }
+        }
+        return n;
+    };
+    auto countExtImg = [](const void* pNext, VkExternalMemoryHandleTypeFlags* outTypes) {
+        int n = 0;
+        *outTypes = 0;
+        for (const auto* node = static_cast<const VkBaseInStructure*>(pNext); node != nullptr;
+             node = node->pNext) {
+            if (node->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
+                ++n;
+                *outTypes |=
+                    reinterpret_cast<const VkExternalMemoryImageCreateInfo*>(node)->handleTypes;
+            }
+        }
+        return n;
+    };
+    static auto* sCountExtBuf = &countExtBuf;
+    static auto* sCountExtImg = &countExtImg;
+
+    devVk->vkCreateBuffer = [](VkDevice dev, const VkBufferCreateInfo* pCi,
+                               const VkAllocationCallbacks* pAlloc, VkBuffer* pBuf) -> VkResult {
+        sCap->bufferExtStructCount = (*sCountExtBuf)(pCi->pNext, &sCap->bufferExtHandleTypes);
+        return sCap->realDispatch.vkCreateBuffer(dev, pCi, pAlloc, pBuf);
+    };
+    devVk->vkCreateImage = [](VkDevice dev, const VkImageCreateInfo* pCi,
+                              const VkAllocationCallbacks* pAlloc, VkImage* pImg) -> VkResult {
+        sCap->imageExtStructCount = (*sCountExtImg)(pCi->pNext, &sCap->imageExtHandleTypes);
+        return sCap->realDispatch.vkCreateImage(dev, pCi, pAlloc, pImg);
+    };
+    devVk->vkAllocateMemory = [](VkDevice dev, const VkMemoryAllocateInfo* pAi,
+                                 const VkAllocationCallbacks* pAlloc,
+                                 VkDeviceMemory* pMem) -> VkResult {
+        int n = 0;
+        VkExternalMemoryHandleTypeFlags exportTypes = 0;
+        for (const auto* node = static_cast<const VkBaseInStructure*>(pAi->pNext); node != nullptr;
+             node = node->pNext) {
+            if (node->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) {
+                ++n;
+                exportTypes |=
+                    reinterpret_cast<const VkExportMemoryAllocateInfo*>(node)->handleTypes;
+            }
+        }
+        sCap->allocateExportStructCount = n;
+        sCap->allocateExportHandleTypes = exportTypes;
+        return sCap->realDispatch.vkAllocateMemory(dev, pAi, pAlloc, pMem);
+    };
+    if (devVk->vkGetMemoryFdKHR) {
+        devVk->vkGetMemoryFdKHR = [](VkDevice dev, const VkMemoryGetFdInfoKHR* pInfo,
+                                     int* pFd) -> VkResult {
+            ++sCap->exportHandleCalls;
+            sCap->lastExportFdHandleType = pInfo->handleType;
+            return sCap->realDispatch.vkGetMemoryFdKHR(dev, pInfo, pFd);
+        };
+    }
+#ifdef _WIN32
+    if (devVk->vkGetMemoryWin32HandleKHR) {
+        devVk->vkGetMemoryWin32HandleKHR =
+            [](VkDevice dev, const VkMemoryGetWin32HandleInfoKHR* pInfo, HANDLE* pH) -> VkResult {
+            ++sCap->exportHandleCalls;
+            return sCap->realDispatch.vkGetMemoryWin32HandleKHR(dev, pInfo, pH);
+        };
+    }
+#endif
+    if (devVk->vkGetDeviceBufferMemoryRequirements) {
+        devVk->vkGetDeviceBufferMemoryRequirements =
+            [](VkDevice dev, const VkDeviceBufferMemoryRequirements* pInfo,
+               VkMemoryRequirements2* pReqs) {
+                sCap->bufReqExtStructCount =
+                    (*sCountExtBuf)(pInfo->pCreateInfo->pNext, &sCap->bufReqExtHandleTypes);
+                sCap->realDispatch.vkGetDeviceBufferMemoryRequirements(dev, pInfo, pReqs);
+            };
+    }
+    if (devVk->vkGetDeviceImageMemoryRequirements) {
+        devVk->vkGetDeviceImageMemoryRequirements = [](VkDevice dev,
+                                                       const VkDeviceImageMemoryRequirements* pInfo,
+                                                       VkMemoryRequirements2* pReqs) {
+            sCap->imgReqExtStructCount =
+                (*sCountExtImg)(pInfo->pCreateInfo->pNext, &sCap->imgReqExtHandleTypes);
+            sCap->realDispatch.vkGetDeviceImageMemoryRequirements(dev, pInfo, pReqs);
+        };
+    }
+
+    // Plain VkBuffer gets defaultExternalMemoryHandleType chained.
+    VkBufferCreateInfo bufCi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 4096,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer boxedBuf = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateBuffer(&pool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &bufCi, nullptr, &boxedBuf));
+    EXPECT_EQ(cap.bufferExtStructCount, 1);
+    EXPECT_EQ(cap.bufferExtHandleTypes & expectedHandleType, expectedHandleType);
+
+    if (devVk->vkGetDeviceBufferMemoryRequirements) {
+        VkDeviceBufferMemoryRequirements devBufReqs = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+            .pCreateInfo = &bufCi,
+        };
+        VkMemoryRequirements2 memReqs2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        state->on_vkGetDeviceBufferMemoryRequirements(&pool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &devBufReqs, &memReqs2);
+        EXPECT_EQ(cap.bufReqExtStructCount, 1);
+        EXPECT_EQ(cap.bufReqExtHandleTypes & expectedHandleType, expectedHandleType);
+    }
+
+    // Caller-supplied VkExternalMemoryBufferCreateInfo with handleTypes == 0 is updated in
+    // place without adding a duplicate struct (VUID-VkBufferCreateInfo-pNext-unique).
+    VkExternalMemoryBufferCreateInfo zeroBufExt = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = 0,
+    };
+    VkBufferCreateInfo bufCiZeroExt = bufCi;
+    bufCiZeroExt.pNext = &zeroBufExt;
+    VkBuffer boxedBufZeroExt = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              state->on_vkCreateBuffer(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                       &bufCiZeroExt, nullptr, &boxedBufZeroExt));
+    EXPECT_EQ(cap.bufferExtStructCount, 1);
+    EXPECT_EQ(cap.bufferExtHandleTypes & expectedHandleType, expectedHandleType);
+
+    // Plain VkImage with UNDEFINED initialLayout gets defaultExternalMemoryHandleType chained.
+    VkImageCreateInfo imgCi = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = {16, 16, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VkImage boxedImg = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                                  &imgCi, nullptr, &boxedImg));
+    EXPECT_EQ(cap.imageExtStructCount, 1);
+    EXPECT_EQ(cap.imageExtHandleTypes & expectedHandleType, expectedHandleType);
+
+    if (devVk->vkGetDeviceImageMemoryRequirements) {
+        VkDeviceImageMemoryRequirements devImgReqs = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+            .pCreateInfo = &imgCi,
+        };
+        VkMemoryRequirements2 memReqs2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        state->on_vkGetDeviceImageMemoryRequirements(&pool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice, &devImgReqs, &memReqs2);
+        EXPECT_EQ(cap.imgReqExtStructCount, 1);
+        EXPECT_EQ(cap.imgReqExtHandleTypes & expectedHandleType, expectedHandleType);
+    }
+
+    // VkImage with a zero-handleTypes VkExternalMemoryImageCreateInfo is updated in-place
+    // rather than rejected or duplicated (VUID-VkImageCreateInfo-pNext-unique).
+    VkExternalMemoryImageCreateInfo zeroExtImgCi = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .pNext = nullptr,
+        .handleTypes = 0,
+    };
+    VkImageCreateInfo imgZeroExtCi = imgCi;
+    imgZeroExtCi.pNext = &zeroExtImgCi;
+    VkImage boxedImgZeroExt = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                                  &imgZeroExtCi, nullptr, &boxedImgZeroExt));
+    EXPECT_EQ(cap.imageExtStructCount, 1);
+    EXPECT_EQ(cap.imageExtHandleTypes & expectedHandleType, expectedHandleType);
+
+    // VkImage with PREINITIALIZED initialLayout must NOT get external handleTypes
+    // (VUID-VkImageCreateInfo-pNext-01443).
+    VkImageCreateInfo preinitImgCi = imgCi;
+    preinitImgCi.tiling = VK_IMAGE_TILING_LINEAR;
+    preinitImgCi.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    VkImage boxedPreinitImg = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                                  &preinitImgCi, nullptr, &boxedPreinitImg));
+    EXPECT_EQ(cap.imageExtStructCount, 0);
+    EXPECT_EQ(cap.imageExtHandleTypes, 0u);
+
+    // Dedicated VkCreateBlobGOOGLE allocation for the non-external PREINITIALIZED image must
+    // fall back to DriverAllocatedStrategy (no VkExportMemoryAllocateInfo) and vkGetBlobGOOGLE()
+    // must not invoke exportMemoryHandle() on non-exportable memory.
+    {
+        VkImage unboxedPreinitImg = unbox_VkImage(Boxed<VkImage>(boxedPreinitImg));
+        VkMemoryRequirements preinitReqs = {};
+        state->on_vkGetImageMemoryRequirements(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                               unboxedPreinitImg, &preinitReqs);
+        VkPhysicalDeviceMemoryProperties memProps = {};
+        state->on_vkGetPhysicalDeviceMemoryProperties(&pool, kInvalidSnapshotApiCallHandle,
+                                                      boxedPhysDev, &memProps);
+        uint32_t hostVisibleType = memProps.memoryTypeCount;
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+            if (((preinitReqs.memoryTypeBits & (1u << i)) != 0) &&
+                ((memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) !=
+                 0)) {
+                hostVisibleType = i;
+                break;
+            }
+        }
+        ASSERT_LT(hostVisibleType, memProps.memoryTypeCount);
+
+        constexpr uint64_t kFallbackBlobId = 777u;
+        VkCreateBlobGOOGLE createBlob = {
+            .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+            .pNext = nullptr,
+            .blobMem = STREAM_BLOB_MEM_HOST3D,
+            .blobFlags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+            .blobId = kFallbackBlobId,
+        };
+        VkMemoryDedicatedAllocateInfo dedicatedPreinit = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .pNext = &createBlob,
+            .image = unboxedPreinitImg,
+            .buffer = VK_NULL_HANDLE,
+        };
+        VkMemoryAllocateInfo allocPreinit = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &dedicatedPreinit,
+            .allocationSize = std::max<VkDeviceSize>(preinitReqs.size, 4096u),
+            .memoryTypeIndex = hostVisibleType,
+        };
+        cap.allocateExportStructCount = -1;
+        cap.exportHandleCalls = 0;
+        VkDeviceMemory boxedPreinitMem = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS,
+                  state->on_vkAllocateMemory(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                             &allocPreinit, nullptr, &boxedPreinitMem));
+        EXPECT_EQ(cap.allocateExportStructCount, 0);
+
+        VkDeviceMemory unboxedPreinitMem =
+            unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedPreinitMem));
+        const VkResult getBlobRes = state->on_vkGetBlobGOOGLE(&pool, kInvalidSnapshotApiCallHandle,
+                                                              boxedDevice, unboxedPreinitMem);
+        EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY, getBlobRes);
+        EXPECT_EQ(cap.exportHandleCalls, 0);
+        EXPECT_FALSE(ExternalObjectManager::get()
+                         ->removeMapping(threadInfo.ctx_id, kFallbackBlobId)
+                         .has_value());
+        state->on_vkFreeMemory(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedPreinitMem,
+                               nullptr);
+        delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedPreinitMem));
+    }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+    // When HostVisibleExternalBlobStrategy exports only OPAQUE_FD_BIT (device created without
+    // VK_EXT_external_memory_dma_buf), vkGetBlobGOOGLE() -> exportMemoryHandle() must request
+    // OPAQUE_FD_BIT matching VkExportMemoryAllocateInfo::handleTypes rather than DMA_BUF_BIT_EXT.
+    if (devVk->vkGetMemoryFdKHR &&
+        (vkEmu->getExternalMemoryMode() == ExternalMemory::Mode::OpaqueFd ||
+         vkEmu->getExternalMemoryMode() == ExternalMemory::Mode::DmaBuf)) {
+        VkPhysicalDeviceMemoryProperties memProps = {};
+        state->on_vkGetPhysicalDeviceMemoryProperties(&pool, kInvalidSnapshotApiCallHandle,
+                                                      boxedPhysDev, &memProps);
+        uint32_t hostVisibleType = memProps.memoryTypeCount;
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+            if ((memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) !=
+                0) {
+                hostVisibleType = i;
+                break;
+            }
+        }
+        ASSERT_LT(hostVisibleType, memProps.memoryTypeCount);
+
+        constexpr uint64_t kOpaqueOnlyBlobId = 778u;
+        VkCreateBlobGOOGLE createBlob = {
+            .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+            .pNext = nullptr,
+            .blobMem = STREAM_BLOB_MEM_HOST3D,
+            .blobFlags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+            .blobId = kOpaqueOnlyBlobId,
+        };
+        VkMemoryAllocateInfo allocOpaque = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &createBlob,
+            .allocationSize = 4096u,
+            .memoryTypeIndex = hostVisibleType,
+        };
+        cap.allocateExportStructCount = 0;
+        cap.allocateExportHandleTypes = 0;
+        cap.exportHandleCalls = 0;
+        cap.lastExportFdHandleType = static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
+        VkDeviceMemory boxedOpaqueMem = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS,
+                  state->on_vkAllocateMemory(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                             &allocOpaque, nullptr, &boxedOpaqueMem));
+        EXPECT_EQ(cap.allocateExportStructCount, 1);
+        EXPECT_NE(cap.allocateExportHandleTypes, 0u);
+
+        VkDeviceMemory unboxedOpaqueMem =
+            unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedOpaqueMem));
+        const VkResult getBlobRes = state->on_vkGetBlobGOOGLE(&pool, kInvalidSnapshotApiCallHandle,
+                                                              boxedDevice, unboxedOpaqueMem);
+        EXPECT_EQ(VK_SUCCESS, getBlobRes);
+        EXPECT_EQ(cap.exportHandleCalls, 1);
+        EXPECT_NE(cap.allocateExportHandleTypes & cap.lastExportFdHandleType, 0u);
+        auto blobOpt = ExternalObjectManager::get()->removeBlobDescriptorInfo(threadInfo.ctx_id,
+                                                                              kOpaqueOnlyBlobId);
+        ASSERT_TRUE(blobOpt.has_value());
+        if ((cap.allocateExportHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) ==
+            0u) {
+            EXPECT_EQ(cap.lastExportFdHandleType, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
+            EXPECT_EQ(blobOpt->descriptorInfo.streamHandleType, STREAM_HANDLE_TYPE_MEM_OPAQUE_FD);
+        }
+
+        state->on_vkFreeMemory(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedOpaqueMem,
+                               nullptr);
+        delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedOpaqueMem));
+    }
+#endif
+
+    // Cleanup all handles and verify zero handle leaks.
+    state->on_vkDestroyImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, boxedImgZeroExt,
+                             nullptr);
+    state->on_vkDestroyImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, boxedPreinitImg,
+                             nullptr);
+    state->on_vkDestroyImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, boxedImg, nullptr);
+    state->on_vkDestroyBuffer(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, boxedBufZeroExt,
+                              nullptr);
+    state->on_vkDestroyBuffer(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, boxedBuf, nullptr);
+    *devVk = cap.realDispatch;
+    sCap = nullptr;
+    state->on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST(VkDecoderGlobalStateExternalBlobTest, DoesNotChainExternalMemoryCreateInfoWhenDisabled) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+        << "Failed to configure graphics test environment";
+    VulkanDispatch* globalVk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(globalVk, nullptr);
+
+    const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+
+    gfxstream::host::FeatureSet features;
+    features.ExternalBlob.setEnabled(false);
+    features.SystemBlob.setEnabled(false);
+    features.VulkanAllocateHostVisibleAsUdmabuf.setEnabled(false);
+    features.VulkanAllocateHostMemory.setEnabled(false);
+    features.VulkanQueueSubmitWithCommands.setEnabled(false);
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+
+    auto vkEmu = VkEmulation::create(globalVk, {}, features);
+    ASSERT_NE(vkEmu, nullptr);
+
+    VkDecoderGlobalState::initialize(vkEmu.get());
+    struct StateGuard {
+        ~StateGuard() { VkDecoderGlobalState::reset(); }
+    } stateGuard;
+    VkDecoderGlobalState* state = VkDecoderGlobalState::get();
+    ASSERT_NE(state, nullptr);
+
+    RenderThreadInfoVk threadInfo;
+    threadInfo.ctx_id = 1;
+    gfxstream::base::BumpPool pool;
+
+    const VkApplicationInfo appInfo = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "ExternalBlobDisabledTest",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .pEngineName = "gfxstream",
+        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion = VK_API_VERSION_1_1,
+    };
+    const VkInstanceCreateInfo instanceCi = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &appInfo,
+    };
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateInstance(&pool, kInvalidSnapshotApiCallHandle,
+                                                     &instanceCi, nullptr, &boxedInstance));
+    uint32_t physCount = 0;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkEnumeratePhysicalDevices(&pool, kInvalidSnapshotApiCallHandle,
+                                                               boxedInstance, &physCount, nullptr));
+    std::vector<VkPhysicalDevice> physDevs(physCount, VK_NULL_HANDLE);
+    ASSERT_EQ(VK_SUCCESS,
+              state->on_vkEnumeratePhysicalDevices(&pool, kInvalidSnapshotApiCallHandle,
+                                                   boxedInstance, &physCount, physDevs.data()));
+    const float queuePriority = 1.0f;
+    const VkDeviceQueueCreateInfo queueCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = 0,
+        .queueCount = 1,
+        .pQueuePriorities = &queuePriority,
+    };
+    const VkDeviceCreateInfo deviceCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queueCi,
+    };
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateDevice(&pool, kInvalidSnapshotApiCallHandle,
+                                                   physDevs[0], &deviceCi, nullptr, &boxedDevice));
+
+    struct Capture {
+        VulkanDispatch realDispatch = {};
+        bool sawBufExt = false;
+        bool sawImgExt = false;
+    };
+    static Capture* sCap = nullptr;
+    Capture cap;
+    sCap = &cap;
+
+    VulkanDispatch* devVk = dispatch_VkDevice(Boxed<VkDevice>(boxedDevice));
+    ASSERT_NE(devVk, nullptr);
+    cap.realDispatch = *devVk;
+    devVk->vkCreateBuffer = [](VkDevice dev, const VkBufferCreateInfo* pCi,
+                               const VkAllocationCallbacks* pAlloc, VkBuffer* pBuf) -> VkResult {
+        sCap->sawBufExt = vk_find_struct<VkExternalMemoryBufferCreateInfo>(pCi) != nullptr;
+        return sCap->realDispatch.vkCreateBuffer(dev, pCi, pAlloc, pBuf);
+    };
+    devVk->vkCreateImage = [](VkDevice dev, const VkImageCreateInfo* pCi,
+                              const VkAllocationCallbacks* pAlloc, VkImage* pImg) -> VkResult {
+        sCap->sawImgExt = vk_find_struct<VkExternalMemoryImageCreateInfo>(pCi) != nullptr;
+        return sCap->realDispatch.vkCreateImage(dev, pCi, pAlloc, pImg);
+    };
+
+    VkBufferCreateInfo bufCi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 4096,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer boxedBuf = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateBuffer(&pool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &bufCi, nullptr, &boxedBuf));
+    EXPECT_FALSE(cap.sawBufExt);
+
+    VkImageCreateInfo imgCi = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = {16, 16, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VkImage boxedImg = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                                  &imgCi, nullptr, &boxedImg));
+    EXPECT_FALSE(cap.sawImgExt);
+
+    state->on_vkDestroyImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, boxedImg, nullptr);
+    state->on_vkDestroyBuffer(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, boxedBuf, nullptr);
+    *devVk = cap.realDispatch;
+    sCap = nullptr;
+    state->on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST(VkDecoderGlobalStateExternalBlobTest,
+     SkipsDuplicatePNextStructsAndChainsCompatibleMultiBitHandleTypes) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+        << "Failed to configure graphics test environment";
+    VulkanDispatch* globalVk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(globalVk, nullptr);
+
+    const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+
+    gfxstream::host::FeatureSet features;
+    features.ExternalBlob.setEnabled(true);
+    features.SystemBlob.setEnabled(false);
+    features.VulkanAllocateHostVisibleAsUdmabuf.setEnabled(false);
+    features.VulkanAllocateHostMemory.setEnabled(false);
+    features.VulkanQueueSubmitWithCommands.setEnabled(false);
+    features.VulkanAstcEmulation.setEnabled(true);
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+
+    auto vkEmu = VkEmulation::create(globalVk, {}, features);
+    ASSERT_NE(vkEmu, nullptr);
+    const VkExternalMemoryHandleTypeFlagBits primaryHandleType =
+        vkEmu->getDefaultExternalMemoryHandleType();
+    if (!vkEmu->supportsExternalMemory() ||
+        vkEmu->getExternalMemoryMode() == ExternalMemory::Mode::HostAllocation ||
+        primaryHandleType == 0 ||
+        primaryHandleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+        primaryHandleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+        GTEST_SKIP() << "Host Vulkan driver does not support external memory export.";
+    }
+
+    VkDecoderGlobalState::initialize(vkEmu.get());
+    struct StateGuard {
+        ~StateGuard() { VkDecoderGlobalState::reset(); }
+    } stateGuard;
+    VkDecoderGlobalState* state = VkDecoderGlobalState::get();
+    ASSERT_NE(state, nullptr);
+
+    RenderThreadInfoVk threadInfo;
+    threadInfo.ctx_id = 1;
+    gfxstream::base::BumpPool pool;
+
+    const VkApplicationInfo appInfo = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "ExternalBlobMultiBitTest",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .pEngineName = "gfxstream",
+        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion = VK_API_VERSION_1_3,
+    };
+    const VkInstanceCreateInfo instanceCi = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &appInfo,
+    };
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateInstance(&pool, kInvalidSnapshotApiCallHandle,
+                                                     &instanceCi, nullptr, &boxedInstance));
+    uint32_t physCount = 0;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkEnumeratePhysicalDevices(&pool, kInvalidSnapshotApiCallHandle,
+                                                               boxedInstance, &physCount, nullptr));
+    ASSERT_GT(physCount, 0u);
+    std::vector<VkPhysicalDevice> physDevs(physCount, VK_NULL_HANDLE);
+    ASSERT_EQ(VK_SUCCESS,
+              state->on_vkEnumeratePhysicalDevices(&pool, kInvalidSnapshotApiCallHandle,
+                                                   boxedInstance, &physCount, physDevs.data()));
+    const float queuePriority = 1.0f;
+    const VkDeviceQueueCreateInfo queueCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = 0,
+        .queueCount = 1,
+        .pQueuePriorities = &queuePriority,
+    };
+    const VkDeviceCreateInfo deviceCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queueCi,
+    };
+    // Force ASTC GPU decompression emulation on even if the host ICD natively supports ASTC LDR,
+    // so the emulated compressed-image intersection subtest below exercises both backing images.
+    VulkanDispatch* instVk = dispatch_VkInstance(Boxed<VkInstance>(boxedInstance));
+    ASSERT_NE(instVk, nullptr);
+    static PFN_vkGetPhysicalDeviceFeatures sRealGetFeatures = nullptr;
+    sRealGetFeatures = instVk->vkGetPhysicalDeviceFeatures;
+    struct FeaturesRestoreGuard {
+        VulkanDispatch* vk;
+        PFN_vkGetPhysicalDeviceFeatures saved;
+        ~FeaturesRestoreGuard() {
+            vk->vkGetPhysicalDeviceFeatures = saved;
+            sRealGetFeatures = nullptr;
+        }
+    };
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    {
+        FeaturesRestoreGuard featuresGuard{instVk, sRealGetFeatures};
+        instVk->vkGetPhysicalDeviceFeatures = [](VkPhysicalDevice pd,
+                                                 VkPhysicalDeviceFeatures* pFeatures) {
+            if (sRealGetFeatures) {
+                sRealGetFeatures(pd, pFeatures);
+            } else {
+                *pFeatures = {};
+            }
+            pFeatures->textureCompressionASTC_LDR = VK_FALSE;
+        };
+        ASSERT_EQ(VK_SUCCESS,
+                  state->on_vkCreateDevice(&pool, kInvalidSnapshotApiCallHandle, physDevs[0],
+                                           &deviceCi, nullptr, &boxedDevice));
+    }
+
+    VulkanDispatch* devVk = dispatch_VkDevice(Boxed<VkDevice>(boxedDevice));
+    ASSERT_NE(devVk, nullptr);
+
+    struct MockState {
+        VulkanDispatch realDevDispatch = {};
+        VulkanDispatch realInstDispatch = {};
+        bool rejectCreateCalls = false;
+        VkExternalMemoryHandleTypeFlags capturedBufTypes = 0;
+        VkExternalMemoryHandleTypeFlags capturedImgTypes = 0;
+        int capturedImgExtCount = 0;
+        std::vector<int> capturedImgExtCountList;
+        std::vector<VkExternalMemoryHandleTypeFlags> capturedImgTypesList;
+        VkExternalMemoryHandleTypeFlags primaryBit = 0;
+        VkExternalMemoryHandleTypeFlags secondaryBit =
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        VkExternalMemoryFeatureFlags secondaryFeatures = 0;
+        VkExternalMemoryHandleTypeFlags primaryCompat = 0;
+        VkExternalMemoryHandleTypeFlags secondaryCompat = 0;
+        bool rejectMipmapExternalSupport = false;
+    };
+    static MockState* sMock = nullptr;
+    MockState mock;
+    mock.realDevDispatch = *devVk;
+    mock.realInstDispatch = *instVk;
+    mock.primaryBit = primaryHandleType;
+    sMock = &mock;
+    struct DispatchRestoreGuard {
+        VulkanDispatch* inst;
+        VulkanDispatch* dev;
+        MockState* saved;
+        bool restored = false;
+        void restore() {
+            if (restored) {
+                return;
+            }
+            restored = true;
+            *inst = saved->realInstDispatch;
+            *dev = saved->realDevDispatch;
+            sMock = nullptr;
+        }
+        ~DispatchRestoreGuard() { restore(); }
+    } dispatchGuard{instVk, devVk, &mock};
+
+    devVk->vkCreateBuffer = [](VkDevice dev, const VkBufferCreateInfo* pCi,
+                               const VkAllocationCallbacks* pAlloc, VkBuffer* pBuf) -> VkResult {
+        sMock->capturedBufTypes = 0;
+        if (const auto* ext = vk_find_struct<VkExternalMemoryBufferCreateInfo>(pCi)) {
+            sMock->capturedBufTypes = ext->handleTypes;
+        }
+        if (sMock->rejectCreateCalls) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        return sMock->realDevDispatch.vkCreateBuffer(dev, pCi, pAlloc, pBuf);
+    };
+    devVk->vkCreateImage = [](VkDevice dev, const VkImageCreateInfo* pCi,
+                              const VkAllocationCallbacks* pAlloc, VkImage* pImg) -> VkResult {
+        sMock->capturedImgTypes = 0;
+        sMock->capturedImgExtCount = 0;
+        for (const auto* node = static_cast<const VkBaseInStructure*>(pCi->pNext); node != nullptr;
+             node = node->pNext) {
+            if (node->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
+                ++sMock->capturedImgExtCount;
+                sMock->capturedImgTypes |=
+                    reinterpret_cast<const VkExternalMemoryImageCreateInfo*>(node)->handleTypes;
+            }
+        }
+        sMock->capturedImgExtCountList.push_back(sMock->capturedImgExtCount);
+        sMock->capturedImgTypesList.push_back(sMock->capturedImgTypes);
+        if (sMock->rejectCreateCalls) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        return sMock->realDevDispatch.vkCreateImage(dev, pCi, pAlloc, pImg);
+    };
+
+    // Duplicate VkImageFormatListCreateInfo and duplicate VkImageStencilUsageCreateInfo in
+    // pCreateInfo->pNext must NOT hang (no self-cycle) and must skip external handle injection.
+    mock.rejectCreateCalls = true;
+    VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkImageFormatListCreateInfo fmtList2 = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+        .pNext = nullptr,
+        .viewFormatCount = 1,
+        .pViewFormats = &fmt,
+    };
+    VkImageFormatListCreateInfo fmtList1 = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+        .pNext = &fmtList2,
+        .viewFormatCount = 1,
+        .pViewFormats = &fmt,
+    };
+    VkImageCreateInfo dupFmtImgCi = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &fmtList1,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = {16, 16, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VkImage boxedImg = VK_NULL_HANDLE;
+    mock.capturedImgExtCountList.clear();
+    mock.capturedImgTypesList.clear();
+    EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+              state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                      &dupFmtImgCi, nullptr, &boxedImg));
+    EXPECT_EQ(mock.capturedImgExtCountList, (std::vector<int>{0}));
+    EXPECT_EQ(mock.capturedImgTypesList, (std::vector<VkExternalMemoryHandleTypeFlags>{0u}));
+
+    VkImageStencilUsageCreateInfo stencil2 = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+        .pNext = nullptr,
+        .stencilUsage = VK_IMAGE_USAGE_SAMPLED_BIT,
+    };
+    VkImageStencilUsageCreateInfo stencil1 = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+        .pNext = &stencil2,
+        .stencilUsage = VK_IMAGE_USAGE_SAMPLED_BIT,
+    };
+    VkImageCreateInfo dupStencilImgCi = dupFmtImgCi;
+    dupStencilImgCi.pNext = &stencil1;
+    mock.capturedImgExtCountList.clear();
+    mock.capturedImgTypesList.clear();
+    EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+              state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                      &dupStencilImgCi, nullptr, &boxedImg));
+    EXPECT_EQ(mock.capturedImgExtCountList, (std::vector<int>{0}));
+    EXPECT_EQ(mock.capturedImgTypesList, (std::vector<VkExternalMemoryHandleTypeFlags>{0u}));
+
+    // Unrecognized VkImageCreateInfo pNext struct must conservatively skip external handle
+    // injection rather than probing without it.
+    VkImageSwapchainCreateInfoKHR unknownPNext = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR,
+        .pNext = nullptr,
+        .swapchain = VK_NULL_HANDLE,
+    };
+    VkImageCreateInfo unknownPNextImgCi = dupFmtImgCi;
+    unknownPNextImgCi.pNext = &unknownPNext;
+    mock.capturedImgExtCountList.clear();
+    mock.capturedImgTypesList.clear();
+    EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+              state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                      &unknownPNextImgCi, nullptr, &boxedImg));
+    EXPECT_EQ(mock.capturedImgExtCountList, (std::vector<int>{0}));
+    EXPECT_EQ(mock.capturedImgTypesList, (std::vector<VkExternalMemoryHandleTypeFlags>{0u}));
+
+    // VkBuffer with VkBufferUsageFlags2CreateInfo forwards usage2 to external buffer queries,
+    // while an unrecognized buffer pNext struct conservatively skips external handle injection.
+    {
+        static bool sSawUsageFlags2InQuery = false;
+        static VkBufferUsageFlags2 sCapturedUsageFlags2 = 0;
+        sSawUsageFlags2InQuery = false;
+        sCapturedUsageFlags2 = 0;
+        auto mockUsage2ExtBufProps = [](VkPhysicalDevice physDev,
+                                        const VkPhysicalDeviceExternalBufferInfo* pInfo,
+                                        VkExternalBufferProperties* pProps) {
+            for (const auto* node = static_cast<const VkBaseInStructure*>(pInfo->pNext);
+                 node != nullptr; node = node->pNext) {
+                if (node->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO) {
+                    sSawUsageFlags2InQuery = true;
+                    sCapturedUsageFlags2 =
+                        reinterpret_cast<const VkBufferUsageFlags2CreateInfo*>(node)->usage;
+                }
+            }
+            auto realFn =
+                sMock->realInstDispatch.vkGetPhysicalDeviceExternalBufferProperties
+                    ? sMock->realInstDispatch.vkGetPhysicalDeviceExternalBufferProperties
+                    : sMock->realInstDispatch.vkGetPhysicalDeviceExternalBufferPropertiesKHR;
+            if (realFn) {
+                VkPhysicalDeviceExternalBufferInfo fallbackQuery = *pInfo;
+                fallbackQuery.pNext = nullptr;
+                if (fallbackQuery.usage == 0 && sCapturedUsageFlags2 != 0) {
+                    fallbackQuery.usage = static_cast<VkBufferUsageFlags>(sCapturedUsageFlags2);
+                }
+                realFn(physDev, &fallbackQuery, pProps);
+            }
+        };
+        auto savedBufProps = instVk->vkGetPhysicalDeviceExternalBufferProperties;
+        auto savedBufPropsKhr = instVk->vkGetPhysicalDeviceExternalBufferPropertiesKHR;
+        instVk->vkGetPhysicalDeviceExternalBufferProperties = mockUsage2ExtBufProps;
+        instVk->vkGetPhysicalDeviceExternalBufferPropertiesKHR = mockUsage2ExtBufProps;
+
+        VkBufferUsageFlags2CreateInfo usage2 = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
+            .pNext = nullptr,
+            .usage = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT,
+        };
+        VkBufferCreateInfo usage2BufCi = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = &usage2,
+            .size = 4096,
+            .usage = 0,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        VkBuffer boxedUsage2Buf = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+                  state->on_vkCreateBuffer(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                           &usage2BufCi, nullptr, &boxedUsage2Buf));
+        EXPECT_TRUE(sSawUsageFlags2InQuery);
+        EXPECT_EQ(sCapturedUsageFlags2,
+                  static_cast<VkBufferUsageFlags2>(VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT));
+
+        VkBufferOpaqueCaptureAddressCreateInfo unknownBufPNext = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO,
+            .pNext = nullptr,
+            .opaqueCaptureAddress = 0,
+        };
+        VkBufferCreateInfo unknownBufCi = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = &unknownBufPNext,
+            .size = 4096,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+                  state->on_vkCreateBuffer(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                           &unknownBufCi, nullptr, &boxedUsage2Buf));
+        EXPECT_EQ(mock.capturedBufTypes, 0u);
+
+        instVk->vkGetPhysicalDeviceExternalBufferProperties = savedBufProps;
+        instVk->vkGetPhysicalDeviceExternalBufferPropertiesKHR = savedBufPropsKhr;
+    }
+
+    // When DMA-BUF is enabled on the host, test multi-bit mutual compatibility and
+    // DEDICATED_ONLY_BIT exclusion deterministically via mocked instance external-memory queries.
+    if (vkEmu->supportsDmaBuf() && primaryHandleType != mock.secondaryBit) {
+        auto mockExtBufProps = [](VkPhysicalDevice, const VkPhysicalDeviceExternalBufferInfo* pInfo,
+                                  VkExternalBufferProperties* pProps) {
+            auto& emp = pProps->externalMemoryProperties;
+            if (pInfo->handleType == sMock->primaryBit) {
+                emp.externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                                             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+                emp.exportFromImportedHandleTypes = sMock->primaryCompat;
+                emp.compatibleHandleTypes = sMock->primaryCompat;
+            } else if (pInfo->handleType == sMock->secondaryBit) {
+                emp.externalMemoryFeatures = sMock->secondaryFeatures;
+                emp.exportFromImportedHandleTypes = sMock->secondaryCompat;
+                emp.compatibleHandleTypes = sMock->secondaryCompat;
+            } else {
+                emp = {};
+            }
+        };
+        instVk->vkGetPhysicalDeviceExternalBufferProperties = mockExtBufProps;
+        instVk->vkGetPhysicalDeviceExternalBufferPropertiesKHR = mockExtBufProps;
+
+        const VkExternalMemoryHandleTypeFlags bothBits = mock.primaryBit | mock.secondaryBit;
+        VkBufferCreateInfo bufCi = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = 4096,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        VkBuffer boxedBuf = VK_NULL_HANDLE;
+
+        // Mutually compatible, exportable+importable, non-dedicated secondary bit is included.
+        mock.primaryCompat = bothBits;
+        mock.secondaryCompat = bothBits;
+        mock.secondaryFeatures =
+            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+        EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+                  state->on_vkCreateBuffer(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                           &bufCi, nullptr, &boxedBuf));
+        EXPECT_EQ(mock.capturedBufTypes, bothBits);
+
+        // Secondary bit with DEDICATED_ONLY_BIT is excluded.
+        mock.secondaryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                                 VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
+                                 VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
+        EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+                  state->on_vkCreateBuffer(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                           &bufCi, nullptr, &boxedBuf));
+        EXPECT_EQ(mock.capturedBufTypes, mock.primaryBit);
+
+        // Secondary bit that does not report mutual compatibility with primary is excluded.
+        mock.secondaryFeatures =
+            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+        mock.secondaryCompat = mock.secondaryBit;
+        EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+                  state->on_vkCreateBuffer(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                           &bufCi, nullptr, &boxedBuf));
+        EXPECT_EQ(mock.capturedBufTypes, mock.primaryBit);
+
+        // Import-only secondary bit (missing EXPORTABLE_BIT) is excluded when exporting.
+        mock.secondaryCompat = bothBits;
+        mock.secondaryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+        EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+                  state->on_vkCreateBuffer(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                           &bufCi, nullptr, &boxedBuf));
+        EXPECT_EQ(mock.capturedBufTypes, mock.primaryBit);
+    }
+
+    // Emulated compressed images must intersect external handleTypes across the decompressed
+    // output image and compressed mipmap images so neither is left with mismatched handleTypes.
+    {
+        auto mockImgFmtProps2 = [](VkPhysicalDevice physDev,
+                                   const VkPhysicalDeviceImageFormatInfo2* pInfo,
+                                   VkImageFormatProperties2* pProps) -> VkResult {
+            auto realFn =
+                sMock->realInstDispatch.vkGetPhysicalDeviceImageFormatProperties2
+                    ? sMock->realInstDispatch.vkGetPhysicalDeviceImageFormatProperties2
+                    : sMock->realInstDispatch.vkGetPhysicalDeviceImageFormatProperties2KHR;
+            VkResult res = realFn(physDev, pInfo, pProps);
+            if (res == VK_SUCCESS && sMock->rejectMipmapExternalSupport &&
+                pInfo->format == VK_FORMAT_R32G32B32A32_UINT) {
+                if (auto* extProps = vk_find_struct<VkExternalImageFormatProperties>(pProps)) {
+                    extProps->externalMemoryProperties.externalMemoryFeatures |=
+                        VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
+                }
+            }
+            return res;
+        };
+        if (instVk->vkGetPhysicalDeviceImageFormatProperties2) {
+            instVk->vkGetPhysicalDeviceImageFormatProperties2 = mockImgFmtProps2;
+        }
+        if (instVk->vkGetPhysicalDeviceImageFormatProperties2KHR) {
+            instVk->vkGetPhysicalDeviceImageFormatProperties2KHR = mockImgFmtProps2;
+        }
+        mock.rejectCreateCalls = false;
+        mock.rejectMipmapExternalSupport = true;
+        mock.capturedImgTypesList.clear();
+
+        VkImageCreateInfo astcCi = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+            .extent = {16, 16, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        VkImage boxedAstc = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS, state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &astcCi, nullptr, &boxedAstc));
+        state->on_vkDestroyImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, boxedAstc,
+                                 nullptr);
+        ASSERT_GE(mock.capturedImgTypesList.size(), 2u);
+        for (VkExternalMemoryHandleTypeFlags handleTypes : mock.capturedImgTypesList) {
+            EXPECT_EQ(handleTypes, 0u);
+        }
+
+        // External image format limits smaller than pCreateInfo->extent must reject external
+        // handle injection (satisfiesImageFormatLimits).
+        auto mockTightLimitsImgFmtProps2 = [](VkPhysicalDevice physDev,
+                                              const VkPhysicalDeviceImageFormatInfo2* pInfo,
+                                              VkImageFormatProperties2* pProps) -> VkResult {
+            auto realFn =
+                sMock->realInstDispatch.vkGetPhysicalDeviceImageFormatProperties2
+                    ? sMock->realInstDispatch.vkGetPhysicalDeviceImageFormatProperties2
+                    : sMock->realInstDispatch.vkGetPhysicalDeviceImageFormatProperties2KHR;
+            VkResult res = realFn(physDev, pInfo, pProps);
+            if (res == VK_SUCCESS) {
+                pProps->imageFormatProperties.maxExtent = {8, 8, 1};
+            }
+            return res;
+        };
+        if (instVk->vkGetPhysicalDeviceImageFormatProperties2) {
+            instVk->vkGetPhysicalDeviceImageFormatProperties2 = mockTightLimitsImgFmtProps2;
+        }
+        if (instVk->vkGetPhysicalDeviceImageFormatProperties2KHR) {
+            instVk->vkGetPhysicalDeviceImageFormatProperties2KHR = mockTightLimitsImgFmtProps2;
+        }
+        mock.rejectCreateCalls = true;
+        VkImageCreateInfo tooBigImgCi = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {16, 16, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        VkImage boxedTooBig = VK_NULL_HANDLE;
+        mock.capturedImgExtCountList.clear();
+        mock.capturedImgTypesList.clear();
+        EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+                  state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                          &tooBigImgCi, nullptr, &boxedTooBig));
+        EXPECT_EQ(mock.capturedImgExtCountList, (std::vector<int>{0}));
+        EXPECT_EQ(mock.capturedImgTypesList, (std::vector<VkExternalMemoryHandleTypeFlags>{0u}));
+    }
+
+    // Vulkan 1.0 instance must not invoke core 1.1 external-memory query entry points and must
+    // fall back to the KHR entry points when the KHR extensions are enabled.
+    {
+        const VkApplicationInfo vk10AppInfo = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "ExternalBlobVk10Test",
+            .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+            .pEngineName = "gfxstream",
+            .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+            .apiVersion = VK_API_VERSION_1_0,
+        };
+        const char* kVk10Exts[] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME};
+        const VkInstanceCreateInfo vk10InstanceCi = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &vk10AppInfo,
+            .enabledExtensionCount = 1,
+            .ppEnabledExtensionNames = kVk10Exts,
+        };
+        VkInstance boxedVk10Instance = VK_NULL_HANDLE;
+        {
+            struct ScopedDisableEnumerateInstanceVersion {
+                VulkanDispatch* dispatch;
+                PFN_vkEnumerateInstanceVersion saved;
+                explicit ScopedDisableEnumerateInstanceVersion(VulkanDispatch* d)
+                    : dispatch(d), saved(d->vkEnumerateInstanceVersion) {
+                    dispatch->vkEnumerateInstanceVersion = nullptr;
+                }
+                ~ScopedDisableEnumerateInstanceVersion() {
+                    dispatch->vkEnumerateInstanceVersion = saved;
+                }
+            } disableEnumVer(globalVk);
+            ASSERT_EQ(VK_SUCCESS,
+                      state->on_vkCreateInstance(&pool, kInvalidSnapshotApiCallHandle,
+                                                 &vk10InstanceCi, nullptr, &boxedVk10Instance));
+        }
+        uint32_t vk10PhysCount = 0;
+        ASSERT_EQ(VK_SUCCESS,
+                  state->on_vkEnumeratePhysicalDevices(&pool, kInvalidSnapshotApiCallHandle,
+                                                       boxedVk10Instance, &vk10PhysCount, nullptr));
+        ASSERT_GT(vk10PhysCount, 0u);
+        std::vector<VkPhysicalDevice> vk10PhysDevs(vk10PhysCount, VK_NULL_HANDLE);
+        ASSERT_EQ(VK_SUCCESS, state->on_vkEnumeratePhysicalDevices(
+                                  &pool, kInvalidSnapshotApiCallHandle, boxedVk10Instance,
+                                  &vk10PhysCount, vk10PhysDevs.data()));
+        VkDevice boxedVk10Device = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS,
+                  state->on_vkCreateDevice(&pool, kInvalidSnapshotApiCallHandle, vk10PhysDevs[0],
+                                           &deviceCi, nullptr, &boxedVk10Device));
+        VulkanDispatch* vk10InstVk = dispatch_VkInstance(Boxed<VkInstance>(boxedVk10Instance));
+        VulkanDispatch* vk10DevVk = dispatch_VkDevice(Boxed<VkDevice>(boxedVk10Device));
+        ASSERT_NE(vk10InstVk, nullptr);
+        ASSERT_NE(vk10DevVk, nullptr);
+        VulkanDispatch savedVk10InstVk = *vk10InstVk;
+        VulkanDispatch savedVk10DevVk = *vk10DevVk;
+        static int sVk10Core11Calls = 0;
+        static int sVk10KhrCalls = 0;
+        sVk10Core11Calls = 0;
+        sVk10KhrCalls = 0;
+        vk10InstVk->vkGetPhysicalDeviceExternalBufferProperties =
+            [](VkPhysicalDevice, const VkPhysicalDeviceExternalBufferInfo*,
+               VkExternalBufferProperties*) { ++sVk10Core11Calls; };
+        vk10InstVk->vkGetPhysicalDeviceExternalBufferPropertiesKHR =
+            [](VkPhysicalDevice, const VkPhysicalDeviceExternalBufferInfo*,
+               VkExternalBufferProperties*) { ++sVk10KhrCalls; };
+        vk10InstVk->vkGetPhysicalDeviceImageFormatProperties2 =
+            [](VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2*,
+               VkImageFormatProperties2*) -> VkResult {
+            ++sVk10Core11Calls;
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        };
+        vk10InstVk->vkGetPhysicalDeviceImageFormatProperties2KHR =
+            [](VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2*,
+               VkImageFormatProperties2*) -> VkResult {
+            ++sVk10KhrCalls;
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        };
+        vk10DevVk->vkCreateBuffer = [](VkDevice, const VkBufferCreateInfo*,
+                                       const VkAllocationCallbacks*, VkBuffer*) -> VkResult {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        vk10DevVk->vkCreateImage = [](VkDevice, const VkImageCreateInfo*,
+                                      const VkAllocationCallbacks*, VkImage*) -> VkResult {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        VkBufferCreateInfo vk10BufCi = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = 4096,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        VkBuffer boxedVk10Buf = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+                  state->on_vkCreateBuffer(&pool, kInvalidSnapshotApiCallHandle, boxedVk10Device,
+                                           &vk10BufCi, nullptr, &boxedVk10Buf));
+
+        VkImageCreateInfo vk10ImgCi = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {16, 16, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        VkImage boxedVk10Img = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+                  state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle, boxedVk10Device,
+                                          &vk10ImgCi, nullptr, &boxedVk10Img));
+        EXPECT_EQ(sVk10Core11Calls, 0);
+        EXPECT_EQ(sVk10KhrCalls, 2);
+
+        *vk10InstVk = savedVk10InstVk;
+        *vk10DevVk = savedVk10DevVk;
+        state->on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedVk10Device, nullptr);
+        state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle, boxedVk10Instance,
+                                    nullptr);
+    }
+
+    dispatchGuard.restore();
+    state->on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
 TEST(VkDecoderGlobalStateExternalBlobTest,
      MissingResourceCallbackImportsColorBufferAndBufferViaDecoderEntryPoints) {
     ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
