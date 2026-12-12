@@ -44,6 +44,16 @@ bool shouldAttemptExternalMemorySharing(GfxstreamFormat format) {
     return !gfxstream::host::IsYuvFormat(format);
 }
 
+// ColorBufferGl::importMemory() only imports GL_HANDLE_TYPE_OPAQUE_WIN32_EXT on
+// Windows and GL_HANDLE_TYPE_OPAQUE_FD_EXT on POSIX (never DMA-BUF handles).
+bool isGlImportableExternalHandleType(uint32_t streamHandleType) {
+#ifdef _WIN32
+    return streamHandleType == STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32;
+#else
+    return streamHandleType == STREAM_HANDLE_TYPE_MEM_OPAQUE_FD;
+#endif
+}
+
 GfxstreamFormat GfxstreamFormatFromUint32(uint32_t value) {
     if (!IsValidGfxstreamFormat(value)) {
         GFXSTREAM_ERROR("Unsupported gfxstream format: %u", value);
@@ -201,10 +211,13 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::create(
         colorBuffer->touch();
         auto memoryExport = emulationVk->exportColorBufferMemory(handle);
         if (memoryExport) {
-            if (colorBuffer->mColorBufferGl->importMemory(
-                    memoryExport->handleInfo.toManagedDescriptor(), memoryExport->size,
-                    memoryExport->dedicatedAllocation, memoryExport->linearTiling)) {
+            if (!isGlImportableExternalHandleType(memoryExport->handleInfo.streamHandleType)) {
+                (void)memoryExport->handleInfo.toBlobDescriptorValue();
+            } else if (colorBuffer->mColorBufferGl->importMemory(
+                           memoryExport->handleInfo.toManagedDescriptor(), memoryExport->size,
+                           memoryExport->dedicatedAllocation, memoryExport->linearTiling)) {
                 colorBuffer->mGlAndVkAreSharingExternalMemory = true;
+                emulationVk->setColorBufferGlExported(handle, true);
             } else {
                 GFXSTREAM_ERROR("Failed to import memory to ColorBufferGl:%d", handle);
             }
