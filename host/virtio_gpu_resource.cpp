@@ -19,6 +19,7 @@
 #endif
 #include <drm/drm_fourcc.h>
 
+#include <algorithm>
 #include <cinttypes>
 #include <limits>
 
@@ -146,16 +147,6 @@ VirtioGpuResourceType GetResourceType(const struct stream_renderer_resource_crea
     return VirtioGpuResourceType::BUFFER;
 }
 
-VirtioGpuResourceType GetResourceType(const struct stream_renderer_import_data& importData) {
-    if (!(importData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_INFO)) {
-        return VirtioGpuResourceType::BUFFER;
-    }
-    if (importData.info_3d.drm_fourcc == DRM_FORMAT_R8 && importData.info_3d.height == 1) {
-        return VirtioGpuResourceType::BUFFER;
-    }
-    return VirtioGpuResourceType::COLOR_BUFFER;
-}
-
 #if defined(__ANDROID__)
 struct AhbDrmFormatInfo {
     uint32_t drmFourcc;
@@ -269,6 +260,71 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
     resource.AttachIov(iov, num_iovs);
 
     return resource;
+}
+
+/*static*/ VirtioGpuResourceType VirtioGpuResource::ClassifyImportResourceType(
+    const struct stream_renderer_import_data& importData) {
+    if (!(importData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_INFO)) {
+        return VirtioGpuResourceType::BUFFER;
+    }
+    const bool isR8Format = (importData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT)
+                                ? (importData.virgl_format == VIRGL_FORMAT_R8_UNORM)
+                                : (importData.info_3d.drm_fourcc == DRM_FORMAT_R8);
+    if (isR8Format && importData.info_3d.height == 1) {
+        return VirtioGpuResourceType::BUFFER;
+    }
+    return VirtioGpuResourceType::COLOR_BUFFER;
+}
+
+/*static*/ std::optional<struct stream_renderer_resource_create_args>
+VirtioGpuResource::BuildImportedCreateArgs(uint32_t resourceId, VirtioGpuResourceType resourceType,
+                                           const struct stream_renderer_import_data& importData) {
+    if (!(importData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_INFO)) {
+        return std::nullopt;
+    }
+    std::optional<uint32_t> virglFormatOpt;
+    if (importData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT) {
+        if (ToGfxstreamFormat(importData.virgl_format).has_value()) {
+            virglFormatOpt = importData.virgl_format;
+        }
+    } else {
+        virglFormatOpt = DrmFourccToVirglFormat(importData.info_3d.drm_fourcc);
+    }
+    if (!virglFormatOpt) {
+        if (importData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT) {
+            GFXSTREAM_WARNING(
+                "Imported resource %u has unmapped 3D virgl_format %u; leaving 3D metadata unset.",
+                resourceId, importData.virgl_format);
+        } else {
+            GFXSTREAM_WARNING(
+                "Imported resource %u has unmapped 3D format (drm_fourcc=0x%x); leaving 3D "
+                "metadata unset.",
+                resourceId, importData.info_3d.drm_fourcc);
+        }
+        return std::nullopt;
+    }
+    struct stream_renderer_resource_create_args createArgs = {};
+    createArgs.handle = resourceId;
+    createArgs.target =
+        (resourceType == VirtioGpuResourceType::BUFFER) ? PIPE_BUFFER : PIPE_TEXTURE_2D;
+    createArgs.format = *virglFormatOpt;
+    createArgs.bind = (resourceType == VirtioGpuResourceType::BUFFER) ? VIRGL_BIND_LINEAR
+                                                                      : VIRGL_BIND_RENDER_TARGET;
+    // Match the backend import, which clamps zero ColorBuffer dimensions to 1 and
+    // sizes Buffers by importData.size.
+    if (resourceType == VirtioGpuResourceType::BUFFER) {
+        createArgs.width = importData.info_3d.width != 0
+                               ? importData.info_3d.width
+                               : static_cast<uint32_t>(std::min<uint64_t>(
+                                     importData.size, std::numeric_limits<uint32_t>::max()));
+        createArgs.height = 1;
+    } else {
+        createArgs.width = std::max<uint32_t>(importData.info_3d.width, 1);
+        createArgs.height = std::max<uint32_t>(importData.info_3d.height, 1);
+    }
+    createArgs.depth = 1;
+    createArgs.array_size = 1;
+    return createArgs;
 }
 
 /*static*/ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
@@ -427,7 +483,17 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
         return std::nullopt;
     }
 
-    struct stream_renderer_import_data resolvedImportData = *importData;
+    // Copy field-by-field so callers compiled against the prior 112-byte
+    // stream_renderer_import_data layout (without virgl_format) never trigger an
+    // out-of-bounds read when STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT is unset.
+    struct stream_renderer_import_data resolvedImportData = {};
+    resolvedImportData.flags = importData->flags;
+    resolvedImportData.info_3d = importData->info_3d;
+    resolvedImportData.info_vulkan = importData->info_vulkan;
+    resolvedImportData.size = importData->size;
+    if (resolvedImportData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT) {
+        resolvedImportData.virgl_format = importData->virgl_format;
+    }
     const bool isPlatformAhb =
 #if defined(__ANDROID__)
         (importHandle->handle_type == STREAM_HANDLE_TYPE_PLATFORM_AHB);
@@ -464,9 +530,10 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
 #endif
 
     // Platform AHB handles are always imported as ColorBuffers (importBuffer does not support
-    // AHB), including 1D R8 AHBs that GetResourceType would otherwise classify as BUFFER.
+    // AHB), including 1D R8 AHBs that ClassifyImportResourceType would otherwise classify as
+    // BUFFER.
     const auto resourceType = isPlatformAhb ? VirtioGpuResourceType::COLOR_BUFFER
-                                            : GetResourceType(resolvedImportData);
+                                            : ClassifyImportResourceType(resolvedImportData);
     if (resourceType == VirtioGpuResourceType::BUFFER) {
         if (!FrameBuffer::getFB()->importBuffer(resourceId, importHandle, &resolvedImportData)) {
             GFXSTREAM_ERROR("Failed to import buffer %u into FrameBuffer.", resourceId);
@@ -489,6 +556,7 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
     VirtioGpuResource resource;
     resource.mId = resourceId;
     resource.mResourceType = resourceType;
+    resource.mCreateArgs = BuildImportedCreateArgs(resourceId, resourceType, resolvedImportData);
     return resource;
 }
 

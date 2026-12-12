@@ -608,6 +608,58 @@ TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWakesWaiterAndRejectsDupl
     EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kImportedHandle));
 }
 
+TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWithVirglFormatFlag) {
+    constexpr uint32_t kWidth = 16;
+    constexpr uint32_t kHeight = 16;
+    constexpr VkDeviceSize kImportedSize = 4096;
+    const VulkanInfo vkInfo = mVkEmu->getVulkanInfo(/*memoryTypeIndex=*/0);
+
+    int pipeFds[2] = {-1, -1};
+    ASSERT_EQ(pipe(pipeFds), 0);
+    close(pipeFds[1]);
+
+    struct stream_renderer_import_data importData = {};
+    importData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO |
+                       STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO |
+                       STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT;
+    importData.info_3d.width = kWidth;
+    importData.info_3d.height = kHeight;
+    importData.info_3d.drm_fourcc = DRM_FORMAT_INVALID;
+    importData.info_vulkan.memory_index = vkInfo.memoryIndex;
+    std::memcpy(importData.info_vulkan.device_id.device_uuid, vkInfo.deviceUUID,
+                sizeof(importData.info_vulkan.device_id.device_uuid));
+    std::memcpy(importData.info_vulkan.device_id.driver_uuid, vkInfo.driverUUID,
+                sizeof(importData.info_vulkan.device_id.driver_uuid));
+    importData.size = kImportedSize;
+
+    struct stream_renderer_handle importHandle = {
+        .os_handle = pipeFds[0],
+        .handle_type = STREAM_HANDLE_TYPE_MEM_DMABUF,
+    };
+
+    // Unsupported virgl_format must be rejected cleanly without closing the handle.
+    importData.virgl_format = 0xdeadbeefu;
+    EXPECT_FALSE(mVkEmu->importColorBuffer(10010, &importHandle, &importData));
+    EXPECT_NE(fcntl(pipeFds[0], F_GETFD), -1);
+
+    // Valid depth/stencil virgl_format (VIRGL_FORMAT_Z32_FLOAT_S8X24_UINT = 126, falling back to
+    // VIRGL_FORMAT_Z16_UNORM = 16) must succeed with VK_IMAGE_TILING_OPTIMAL even on host-visible
+    // memory types (such as Lavapipe).
+    const uint32_t depthVirgl =
+        mVkEmu->isFormatSupported(GfxstreamFormat::D32_FLOAT_S8_UINT) ? 126u : 16u;
+    importData.virgl_format = depthVirgl;
+    const bool imported = mVkEmu->importColorBuffer(10011, &importHandle, &importData);
+    if (!imported) {
+        close(pipeFds[0]);
+    }
+    ASSERT_TRUE(imported);
+    const auto info = mVkEmu->getColorBufferInfo(10011);
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info->imageCreateInfoShallow.tiling, VK_IMAGE_TILING_OPTIMAL);
+    EXPECT_EQ(info->memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0u);
+    EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(10011));
+}
+
 TEST_F(VkEmulationBufferTransferTest, ImportColorBufferPreservesProbedNv12Usage) {
     constexpr uint32_t kSrcHandle = 10020;
     constexpr uint32_t kImportedHandle = 10021;

@@ -240,10 +240,20 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::import(
         return nullptr;
     }
 
-    auto formatOpt = GetGfxstreamFormatFromDrmFormat(importData->info_3d.drm_fourcc);
+    std::optional<GfxstreamFormat> formatOpt;
+    if (importData->flags & STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT) {
+        formatOpt = GetGfxstreamFormatFromVirglFormat(importData->virgl_format);
+    } else {
+        formatOpt = GetGfxstreamFormatFromDrmFormat(importData->info_3d.drm_fourcc);
+    }
     if (!formatOpt) {
-        GFXSTREAM_ERROR("Failed to import ColorBuffer:%u: unsupported drm_fourcc %u.", handle,
-                        importData->info_3d.drm_fourcc);
+        if (importData->flags & STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT) {
+            GFXSTREAM_ERROR("Failed to import ColorBuffer:%u: unsupported virgl_format %u.", handle,
+                            importData->virgl_format);
+        } else {
+            GFXSTREAM_ERROR("Failed to import ColorBuffer:%u: unsupported drm_fourcc 0x%x.", handle,
+                            importData->info_3d.drm_fourcc);
+        }
         return nullptr;
     }
     const GfxstreamFormat format = *formatOpt;

@@ -398,6 +398,77 @@ TEST(VirtioGpuRingBlobTest, CreateWithShmemUsesUniqueNamesForSameId) {
     EXPECT_EQ(static_cast<uint8_t*>(ptrB)[0], 0x55);
 }
 
+TEST(VirtioGpuResourceImportTest, HandlesVirglFormatFlag) {
+    // STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT classifies R8 height=1 as BUFFER
+    // and depth/stencil with drm_fourcc=0 as COLOR_BUFFER, populating create args.
+    struct stream_renderer_import_data depthData = {};
+    depthData.flags =
+        STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT;
+    depthData.info_3d.width = 0;
+    depthData.info_3d.height = 1;
+    depthData.info_3d.drm_fourcc = 0;  // DRM_FORMAT_INVALID
+    depthData.virgl_format = VIRGL_FORMAT_Z24_UNORM_S8_UINT;
+    EXPECT_EQ(VirtioGpuResource::ClassifyImportResourceType(depthData),
+              VirtioGpuResourceType::COLOR_BUFFER);
+    auto depthArgs = VirtioGpuResource::BuildImportedCreateArgs(
+        10, VirtioGpuResourceType::COLOR_BUFFER, depthData);
+    ASSERT_TRUE(depthArgs.has_value());
+    EXPECT_EQ(depthArgs->format, static_cast<uint32_t>(VIRGL_FORMAT_Z24_UNORM_S8_UINT));
+    EXPECT_EQ(depthArgs->width, 1u);
+    EXPECT_EQ(depthArgs->height, 1u);
+
+    struct stream_renderer_import_data r8BufData = {};
+    r8BufData.flags =
+        STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT;
+    r8BufData.info_3d.height = 1;
+    r8BufData.virgl_format = VIRGL_FORMAT_R8_UNORM;
+    r8BufData.size = 4096;
+    EXPECT_EQ(VirtioGpuResource::ClassifyImportResourceType(r8BufData),
+              VirtioGpuResourceType::BUFFER);
+    auto bufArgs =
+        VirtioGpuResource::BuildImportedCreateArgs(11, VirtioGpuResourceType::BUFFER, r8BufData);
+    ASSERT_TRUE(bufArgs.has_value());
+    EXPECT_EQ(bufArgs->format, static_cast<uint32_t>(VIRGL_FORMAT_R8_UNORM));
+    EXPECT_EQ(bufArgs->width, 4096u);
+
+    // Invalid virgl_format with 3D_VIRGL_FORMAT set must not fall back to drm_fourcc.
+    struct stream_renderer_import_data badVirglData = depthData;
+    badVirglData.info_3d.drm_fourcc = 0x34324241u;  // DRM_FORMAT_ABGR8888
+    badVirglData.virgl_format = 999999u;
+    EXPECT_FALSE(VirtioGpuResource::BuildImportedCreateArgs(12, VirtioGpuResourceType::COLOR_BUFFER,
+                                                            badVirglData)
+                     .has_value());
+
+    // Without STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT, classification and create-args
+    // derivation fall back to info_3d.drm_fourcc.
+    struct stream_renderer_import_data fourccCbData = {};
+    fourccCbData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO;
+    fourccCbData.info_3d.width = 32;
+    fourccCbData.info_3d.height = 16;
+    fourccCbData.info_3d.drm_fourcc = 0x34324241u;  // DRM_FORMAT_ABGR8888
+    EXPECT_EQ(VirtioGpuResource::ClassifyImportResourceType(fourccCbData),
+              VirtioGpuResourceType::COLOR_BUFFER);
+    auto fourccCbArgs = VirtioGpuResource::BuildImportedCreateArgs(
+        13, VirtioGpuResourceType::COLOR_BUFFER, fourccCbData);
+    ASSERT_TRUE(fourccCbArgs.has_value());
+    EXPECT_EQ(fourccCbArgs->format, static_cast<uint32_t>(VIRGL_FORMAT_R8G8B8A8_UNORM));
+    EXPECT_EQ(fourccCbArgs->width, 32u);
+    EXPECT_EQ(fourccCbArgs->height, 16u);
+
+    struct stream_renderer_import_data fourccBufData = {};
+    fourccBufData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO;
+    fourccBufData.info_3d.height = 1;
+    fourccBufData.info_3d.drm_fourcc = 0x20203852u;  // DRM_FORMAT_R8
+    fourccBufData.size = 2048;
+    EXPECT_EQ(VirtioGpuResource::ClassifyImportResourceType(fourccBufData),
+              VirtioGpuResourceType::BUFFER);
+    auto fourccBufArgs = VirtioGpuResource::BuildImportedCreateArgs(
+        14, VirtioGpuResourceType::BUFFER, fourccBufData);
+    ASSERT_TRUE(fourccBufArgs.has_value());
+    EXPECT_EQ(fourccBufArgs->format, static_cast<uint32_t>(VIRGL_FORMAT_R8_UNORM));
+    EXPECT_EQ(fourccBufArgs->width, 2048u);
+}
+
 TEST(VirtioGpuResourceSecurityTest, RejectsPipeTransferReadAndWriteOutOfBoundsAndOverflow) {
     struct stream_renderer_resource_create_args args = {
         .handle = 1,
