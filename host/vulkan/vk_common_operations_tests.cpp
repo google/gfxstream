@@ -583,6 +583,13 @@ TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWakesWaiterAndRejectsDupl
     EXPECT_EQ(size, kImportedSize);
     EXPECT_EQ(memType, vkInfo.memoryIndex);
     EXPECT_FALSE(dedicated);
+    const auto importedInfo = mVkEmu->getColorBufferInfo(kImportedHandle);
+    ASSERT_TRUE(importedInfo.has_value());
+    const auto expectedCi = mVkEmu->generateColorBufferVkImageCreateInfo(
+        VK_FORMAT_R8G8B8A8_UNORM, importData.info_3d.width, importData.info_3d.height,
+        importedInfo->imageCreateInfoShallow.tiling, 1);
+    ASSERT_NE(expectedCi, nullptr);
+    EXPECT_EQ(importedInfo->imageCreateInfoShallow.usage, expectedCi->usage);
 
     // Importing an already-existing ColorBuffer handle must be rejected without taking ownership.
     int dupPipeFds[2] = {-1, -1};
@@ -599,6 +606,69 @@ TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWakesWaiterAndRejectsDupl
     }
 
     EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kImportedHandle));
+}
+
+TEST_F(VkEmulationBufferTransferTest, ImportColorBufferPreservesProbedNv12Usage) {
+    constexpr uint32_t kSrcHandle = 10020;
+    constexpr uint32_t kImportedHandle = 10021;
+    constexpr uint32_t kWidth = 16;
+    constexpr uint32_t kHeight = 16;
+
+    if (!mVkEmu->createVkColorBuffer(kWidth, kHeight, GfxstreamFormat::NV12, kSrcHandle,
+                                     /*vulkanOnly=*/true, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                     /*mipLevels=*/1)) {
+        GTEST_SKIP() << "Host Vulkan driver does not support NV12 ColorBuffers.";
+    }
+    auto dupHandleOpt = mVkEmu->dupColorBufferExtMemoryHandle(kSrcHandle);
+    if (!dupHandleOpt) {
+        mVkEmu->teardownVkColorBuffer(kSrcHandle);
+        GTEST_SKIP() << "Host Vulkan driver does not export NV12 ColorBuffer memory handles.";
+    }
+
+    VkDeviceSize allocSize = 0;
+    uint32_t memTypeIndex = 0;
+    bool srcDedicated = false;
+    void* srcMapped = nullptr;
+    ASSERT_TRUE(mVkEmu->getColorBufferAllocationInfo(kSrcHandle, &allocSize, &memTypeIndex,
+                                                     &srcDedicated, &srcMapped));
+    const VulkanInfo vkInfo = mVkEmu->getVulkanInfo(memTypeIndex);
+
+    struct stream_renderer_import_data importData = {};
+    importData.flags =
+        STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    importData.info_3d.width = kWidth;
+    importData.info_3d.height = kHeight;
+    importData.info_3d.drm_fourcc = DRM_FORMAT_NV12;
+    importData.info_3d.strides[0] = kWidth;
+    importData.info_vulkan.memory_index = vkInfo.memoryIndex;
+    std::memcpy(importData.info_vulkan.device_id.device_uuid, vkInfo.deviceUUID,
+                sizeof(importData.info_vulkan.device_id.device_uuid));
+    std::memcpy(importData.info_vulkan.device_id.driver_uuid, vkInfo.driverUUID,
+                sizeof(importData.info_vulkan.device_id.driver_uuid));
+    importData.size = allocSize;
+
+    struct stream_renderer_handle importHandle = {
+        .os_handle = dupHandleOpt->handle,
+        .handle_type = dupHandleOpt->streamHandleType,
+    };
+    const bool imported = mVkEmu->importColorBuffer(kImportedHandle, &importHandle, &importData);
+    if (!imported) {
+        (void)dupHandleOpt->toManagedDescriptor();
+        mVkEmu->teardownVkColorBuffer(kSrcHandle);
+        GTEST_SKIP() << "Host Vulkan driver does not support importing NV12 ColorBuffers.";
+    }
+
+    const auto importedInfo = mVkEmu->getColorBufferInfo(kImportedHandle);
+    ASSERT_TRUE(importedInfo.has_value());
+    const auto expectedCi = mVkEmu->generateColorBufferVkImageCreateInfo(
+        VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, kWidth, kHeight,
+        importedInfo->imageCreateInfoShallow.tiling, 1);
+    ASSERT_NE(expectedCi, nullptr);
+    EXPECT_EQ(importedInfo->imageCreateInfoShallow.usage, expectedCi->usage);
+    EXPECT_EQ(importedInfo->imageCreateInfoShallow.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0u);
+
+    EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kImportedHandle));
+    EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kSrcHandle));
 }
 #endif
 

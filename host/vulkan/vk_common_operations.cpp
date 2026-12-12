@@ -5587,13 +5587,10 @@ bool VkEmulation::importColorBuffer(uint32_t handle,
     cbInfo.memory.dedicatedAllocation = isPlatformAhb;
     cbInfo.memory.handleInfo = handleInfo;
     cbInfo.memoryProperty = memoryProperty;
+    // Preserve the format- and tiling-probed VkImageUsageFlags calculated by
+    // generateColorBufferVkImageCreateInfoLocked() rather than unconditionally ORing
+    // attachment bits (which would be invalid for YUV, depth/stencil, or linear-fallback images).
     cbInfo.imageCreateInfoShallow = *imageCi;
-    cbInfo.imageCreateInfoShallow.usage |=
-        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-        VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (!isHostVisible) {
-        cbInfo.imageCreateInfoShallow.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    }
     cbInfo.imageCreateInfoShallow.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     cbInfo.imageCreateInfoShallow.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     mColorBuffers[handle] = cbInfo;
