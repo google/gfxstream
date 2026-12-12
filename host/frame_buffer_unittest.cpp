@@ -5868,6 +5868,69 @@ TEST_F(FrameBufferGuestVulkanOnlyTest, TransferErrorsPropagateFromBackend) {
     EXPECT_EQ(-EINVAL, bufRes->TransferWrite(0, &bufBox, std::nullopt));
 }
 
+TEST_F(FrameBufferGuestVulkanOnlyTest, VirtioGpuResourceCreateBlobRollsBackBackendResources) {
+    const int savedApiLevel = get_gfxstream_guest_android_api_level();
+    struct ApiLevelGuard {
+        int level;
+        ~ApiLevelGuard() { set_gfxstream_guest_android_api_level(level); }
+    } apiLevelGuard{savedApiLevel};
+
+    for (bool refCountPipe : {true, false}) {
+        if (mFb) {
+            FrameBuffer::finalize();
+            mFb = nullptr;
+        }
+        set_gfxstream_guest_android_api_level(refCountPipe ? 34 : 25);
+        ASSERT_TRUE(initFrameBuffer(16, 16, /*vulkanNativeSwapchain=*/false, refCountPipe));
+
+        FeatureSet features = {};
+        features.ExternalBlob.setEnabled(true);
+
+        // Passing size=0 with blob_id=0 and ExternalBlob enabled forces
+        // RingBlob::CreateWithShmem() to fail after Create() allocates the backend
+        // ColorBuffer/Buffer, exercising BackendResourceGuard.
+        constexpr uint32_t kCbResId = 42001;
+        struct stream_renderer_resource_create_args cbArgs = {};
+        cbArgs.handle = kCbResId;
+        cbArgs.target = 2;  // PIPE_TEXTURE_2D
+        cbArgs.format = VIRGL_FORMAT_R8G8B8A8_UNORM;
+        cbArgs.bind = VIRGL_BIND_SAMPLER_VIEW;
+        cbArgs.width = 4;
+        cbArgs.height = 4;
+        cbArgs.depth = 1;
+        cbArgs.array_size = 1;
+        struct stream_renderer_create_blob failingBlobArgs = {};
+        failingBlobArgs.blob_mem = STREAM_BLOB_MEM_HOST3D;
+        failingBlobArgs.blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE;
+        failingBlobArgs.blob_id = 0;
+        failingBlobArgs.size = 0;
+
+        EXPECT_FALSE(VirtioGpuResource::Create(features, 4096, /*contextId=*/1, kCbResId, &cbArgs,
+                                               &failingBlobArgs, nullptr)
+                         .has_value());
+        EXPECT_EQ(nullptr, mFb->findColorBuffer(kCbResId));
+
+        // Verify the same rollback path for a 3D BUFFER resource.
+        constexpr uint32_t kBufResId = 42002;
+        struct stream_renderer_resource_create_args bufArgs = {};
+        bufArgs.handle = kBufResId;
+        bufArgs.target = 0;  // PIPE_BUFFER
+        bufArgs.format = VIRGL_FORMAT_R8_UNORM;
+        bufArgs.bind = VIRGL_BIND_LINEAR;
+        bufArgs.width = 256;
+        bufArgs.height = 1;
+        bufArgs.depth = 1;
+        bufArgs.array_size = 1;
+
+        EXPECT_FALSE(VirtioGpuResource::Create(features, 4096, /*contextId=*/1, kBufResId, &bufArgs,
+                                               &failingBlobArgs, nullptr)
+                         .has_value());
+        // If rollback failed, re-creating the same handle would fail with duplicate handle.
+        EXPECT_TRUE(mFb->createBufferWithResourceHandle(256, kBufResId));
+        mFb->closeBuffer(kBufResId);
+    }
+}
+
 class CapturingPoisonedIOStream : public IOStream {
   public:
     CapturingPoisonedIOStream() : IOStream(4096) {}
