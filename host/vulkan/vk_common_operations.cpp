@@ -5464,10 +5464,20 @@ bool VkEmulation::importColorBuffer(uint32_t handle,
         return false;
     }
 
-    auto formatOpt = GetGfxstreamFormatFromDrmFormat(importData->info_3d.drm_fourcc);
+    std::optional<GfxstreamFormat> formatOpt;
+    if (importData->flags & STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT) {
+        formatOpt = GetGfxstreamFormatFromVirglFormat(importData->virgl_format);
+    } else {
+        formatOpt = GetGfxstreamFormatFromDrmFormat(importData->info_3d.drm_fourcc);
+    }
     if (!formatOpt) {
-        GFXSTREAM_ERROR("Failed to import ColorBuffer %u: unsupported drm_fourcc %u.", handle,
-                        importData->info_3d.drm_fourcc);
+        if (importData->flags & STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT) {
+            GFXSTREAM_ERROR("Failed to import ColorBuffer %u: unsupported virgl_format %u.", handle,
+                            importData->virgl_format);
+        } else {
+            GFXSTREAM_ERROR("Failed to import ColorBuffer %u: unsupported drm_fourcc 0x%x.", handle,
+                            importData->info_3d.drm_fourcc);
+        }
         return false;
     }
     const GfxstreamFormat format = *formatOpt;
@@ -5549,15 +5559,18 @@ bool VkEmulation::importColorBuffer(uint32_t handle,
     }
     const VkMemoryPropertyFlags resolvedMemoryProperty =
         mDeviceInfo.memProps.memoryTypes[resolvedTypeIndex].propertyFlags;
-    // Platform AHB ColorBuffers use VK_IMAGE_TILING_OPTIMAL in Vulkan. On
-    // unified-memory Android GPUs, DEVICE_LOCAL memory types also advertise
-    // HOST_VISIBLE_BIT; keep AHB ColorBuffers non-host-visible so they are not
-    // misclassified as linear-tiled.
-    const bool isHostVisible =
-        !isPlatformAhb && (resolvedMemoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    // Platform AHB and depth/stencil ColorBuffers use VK_IMAGE_TILING_OPTIMAL in Vulkan.
+    // On unified-memory GPUs and software drivers (e.g. Lavapipe), DEVICE_LOCAL memory types
+    // also advertise HOST_VISIBLE_BIT; keep AHB and depth/stencil ColorBuffers non-host-visible
+    // so they are not misclassified as linear-tiled.
+    const bool isDepthStencil = (getFormatAspects(vkFormat) &
+                                 (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+    const bool isHostVisible = !isPlatformAhb && !isDepthStencil &&
+                               (resolvedMemoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     const VkMemoryPropertyFlags memoryProperty =
-        isPlatformAhb ? (resolvedMemoryProperty & ~VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
-                      : resolvedMemoryProperty;
+        (isPlatformAhb || isDepthStencil)
+            ? (resolvedMemoryProperty & ~VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+            : resolvedMemoryProperty;
 
     auto imageCi = generateColorBufferVkImageCreateInfoLocked(
         vkFormat, width, height,

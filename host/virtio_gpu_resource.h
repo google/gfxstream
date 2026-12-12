@@ -67,6 +67,17 @@ class VirtioGpuResource {
         uint32_t resourceId, const struct stream_renderer_handle* importHandle,
         const struct stream_renderer_import_data* importData);
 
+    /// Classifies an imported resource as BUFFER or COLOR_BUFFER from |importData|
+    /// (honoring STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT when set).
+    static VirtioGpuResourceType ClassifyImportResourceType(
+        const struct stream_renderer_import_data& importData);
+
+    /// Builds frontend 3D create args for an imported resource, or std::nullopt
+    /// if STREAM_RENDERER_IMPORT_FLAG_3D_INFO is unset or the format is unmapped.
+    static std::optional<struct stream_renderer_resource_create_args> BuildImportedCreateArgs(
+        uint32_t resourceId, VirtioGpuResourceType resourceType,
+        const struct stream_renderer_import_data& importData);
+
     int Destroy();
 
     int ImportHandle(const stream_renderer_handle* handle,

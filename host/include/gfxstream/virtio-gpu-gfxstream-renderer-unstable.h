@@ -104,6 +104,9 @@ struct stream_renderer_3d_info {
 
 #define STREAM_RENDERER_IMPORT_FLAG_3D_INFO (1 << 0)
 #define STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO (1 << 1)
+// When set, |virgl_format| specifies the Virgl protocol format of the imported 3D resource
+// (used for formats such as depth/stencil that have no official DRM fourcc).
+#define STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT (1 << 3)
 #define STREAM_RENDERER_IMPORT_FLAG_RESOURCE_EXISTS (1 << 30)
 #define STREAM_RENDERER_IMPORT_FLAG_PRESERVE_CONTENT (1 << 31)
 struct stream_renderer_import_data {
@@ -111,6 +114,8 @@ struct stream_renderer_import_data {
     struct stream_renderer_3d_info info_3d;
     struct stream_renderer_vulkan_info info_vulkan;
     uint64_t size;
+    // Valid only when STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT is set.
+    uint32_t virgl_format;
 };
 
 VG_EXPORT int stream_renderer_import_resource(
