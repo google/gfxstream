@@ -583,6 +583,13 @@ VG_EXPORT int stream_renderer_vulkan_info(uint32_t res_handle,
     return sFrontend()->vulkanInfo(res_handle, vulkan_info);
 }
 
+VG_EXPORT int stream_renderer_resource_get_modifier(uint32_t res_handle, uint64_t* modifier) {
+    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
+                          "stream_renderer_resource_get_modifier()");
+
+    return sFrontend()->getResourceModifier(res_handle, modifier);
+}
+
 VG_EXPORT int stream_renderer_suspend() {
     GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY, "stream_renderer_suspend()");
 

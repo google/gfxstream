@@ -975,6 +975,15 @@ int VirtioGpuFrontend::vulkanInfo(uint32_t resourceId,
     return resource.GetVulkanInfo(vulkanInfo);
 }
 
+int VirtioGpuFrontend::getResourceModifier(uint32_t resourceId, uint64_t* modifier) {
+    auto resourceIt = mResources.find(resourceId);
+    if (resourceIt == mResources.end()) {
+        GFXSTREAM_ERROR("Failed to get modifier: failed to find resource %u.", resourceId);
+        return -EINVAL;
+    }
+    return resourceIt->second.GetModifier(modifier);
+}
+
 int VirtioGpuFrontend::destroyVirtioGpuObjects() {
     {
         std::vector<VirtioGpuResourceId> resourceIds;

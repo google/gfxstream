@@ -3289,6 +3289,15 @@ bool VkEmulation::getColorBufferAllocationInfoLocked(uint32_t colorBufferHandle,
     return true;
 }
 
+std::optional<VkImageTiling> VkEmulation::getColorBufferTiling(uint32_t colorBufferHandle) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    const auto* info = gfxstream::base::find(mColorBuffers, colorBufferHandle);
+    if (!info || !info->initialized || info->image == VK_NULL_HANDLE) {
+        return std::nullopt;
+    }
+    return info->imageCreateInfoShallow.tiling;
+}
+
 bool VkEmulation::getColorBufferAllocationInfo(uint32_t colorBufferHandle, VkDeviceSize* outSize,
                                                uint32_t* outMemoryTypeIndex,
                                                bool* outMemoryIsDedicatedAlloc,
@@ -3372,9 +3381,18 @@ uint32_t VkEmulation::getValidMemoryTypeIndex(uint32_t requiredMemoryTypeBits,
 std::unique_ptr<VkImageCreateInfo> VkEmulation::generateColorBufferVkImageCreateInfoLocked(
         VkFormat format, uint32_t width, uint32_t height, VkImageTiling tiling,
         uint32_t mipLevels) {
+    return generateColorBufferVkImageCreateInfoLocked(format, width, height, tiling, mipLevels,
+                                                      /*allowLinearFallback=*/mipLevels == 1);
+}
+
+std::unique_ptr<VkImageCreateInfo> VkEmulation::generateColorBufferVkImageCreateInfoLocked(
+    VkFormat format, uint32_t width, uint32_t height, VkImageTiling tiling, uint32_t mipLevels,
+    bool allowLinearFallback) {
     const VkFormat resolvedFormat = resolveAhbFormat(format);
     const ImageSupportInfo* maybeImageSupportInfo =
-        mImageSupportInfo.GetPreferredSupportedInfo(resolvedFormat, tiling, mipLevels == 1);
+        allowLinearFallback
+            ? mImageSupportInfo.GetPreferredSupportedInfo(resolvedFormat, tiling, true)
+            : mImageSupportInfo.GetSupportedInfo(resolvedFormat, tiling);
     if (!maybeImageSupportInfo) {
         GFXSTREAM_ERROR("Format %s [%d] is not supported.", string_VkFormat(format), format);
         return nullptr;
@@ -6134,18 +6152,54 @@ bool VkEmulation::importColorBuffer(uint32_t handle,
     // createVkColorBufferLocked() on unified-memory GPUs and Lavapipe where DEVICE_LOCAL types are
     // also HOST_VISIBLE). Fall back to the opposite tiling if the driver does not support the
     // preferred one.
-    const bool preferLinearTiling =
-        !isPlatformAhb && !isDepthStencil && hasHostVisible && !hasDeviceLocal;
-    auto imageCi = generateColorBufferVkImageCreateInfoLocked(
-        vkFormat, width, height,
-        preferLinearTiling ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL, 1);
-    if (!imageCi) {
+    std::unique_ptr<VkImageCreateInfo> imageCi;
+    if (!isPlatformAhb && (importData->flags & STREAM_RENDERER_IMPORT_FLAG_3D_MODIFIER)) {
+        // The exporter reported its exact tiling; the imported image must match the memory
+        // layout (VUID-VkMemoryDedicatedAllocateInfo-image-01878), so never fall back.
+        const uint64_t modifier = importData->info_3d.modifier;
+        if (modifier != DRM_FORMAT_MOD_LINEAR && modifier != DRM_FORMAT_MOD_INVALID) {
+            GFXSTREAM_ERROR(
+                "Failed to import ColorBuffer %u: unsupported modifier 0x%llx (expected "
+                "DRM_FORMAT_MOD_LINEAR or DRM_FORMAT_MOD_INVALID).",
+                handle, static_cast<unsigned long long>(modifier));
+            return false;
+        }
+        const VkImageTiling requestedTiling =
+            modifier == DRM_FORMAT_MOD_LINEAR ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+        imageCi = generateColorBufferVkImageCreateInfoLocked(
+            vkFormat, width, height, requestedTiling, 1, /*allowLinearFallback=*/false);
+        if (imageCi && imageCi->tiling != requestedTiling) {
+            imageCi.reset();
+        }
+        if (!imageCi && modifier == DRM_FORMAT_MOD_LINEAR) {
+            imageCi = generateColorBufferVkImageCreateInfoLocked(
+                vkFormat, width, height, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, 1,
+                /*allowLinearFallback=*/false);
+            if (imageCi && imageCi->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+                imageCi.reset();
+            }
+        }
+    } else {
+        const bool preferLinearTiling =
+            !isPlatformAhb && !isDepthStencil && hasHostVisible && !hasDeviceLocal;
         imageCi = generateColorBufferVkImageCreateInfoLocked(
             vkFormat, width, height,
-            preferLinearTiling ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR, 1);
+            preferLinearTiling ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL, 1);
+        if (!imageCi) {
+            imageCi = generateColorBufferVkImageCreateInfoLocked(
+                vkFormat, width, height,
+                preferLinearTiling ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR, 1);
+        }
     }
     if (!imageCi) {
-        GFXSTREAM_ERROR("Failed to generate VkImageCreateInfo for ColorBuffer %u.", handle);
+        const unsigned long long loggedModifier =
+            (importData->flags & STREAM_RENDERER_IMPORT_FLAG_3D_MODIFIER)
+                ? static_cast<unsigned long long>(importData->info_3d.modifier)
+                : 0ULL;
+        GFXSTREAM_ERROR(
+            "Failed to generate VkImageCreateInfo for ColorBuffer %u "
+            "(vkFormat=%s, flags=0x%x, modifier=0x%llx).",
+            handle, string_VkFormat(vkFormat), importData->flags, loggedModifier);
         return false;
     }
 
@@ -6186,13 +6240,22 @@ bool VkEmulation::importColorBuffer(uint32_t handle,
     cbInfo.imageCreateInfoShallow.pQueueFamilyIndices = nullptr;
     cbInfo.imageCreateInfoShallow.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
+    // When STREAM_RENDERER_IMPORT_FLAG_3D_MODIFIER requests OPTIMAL tiling
+    // (DRM_FORMAT_MOD_INVALID), forbid falling back to linear DRM modifier tiling
+    // (VUID-VkMemoryDedicatedAllocateInfo-image-01878). Keep the fallback only when no modifier
+    // was specified or when DRM_FORMAT_MOD_LINEAR was explicitly requested (matching
+    // createVkColorBufferLocked()'s runtime fallback).
+    const bool allowDrmModifierFallback =
+        !(importData->flags & STREAM_RENDERER_IMPORT_FLAG_3D_MODIFIER) ||
+        importData->info_3d.modifier == DRM_FORMAT_MOD_LINEAR;
+
     // Eagerly create, import, and bind the VkImage/VkImageView for non-AHB external handles when
     // the host device is live so immediate compositor, blit, and guest VkImage import paths see a
     // ready ColorBuffer.
     if (!isPlatformAhb && mDvk && mDevice != VK_NULL_HANDLE &&
         !createAndBindImportedColorBufferImageLocked(handle, importHandle->handle_type, memorySize,
                                                      isLinearTiling && hasHostVisible,
-                                                     /*allowDrmModifierFallback=*/true, &cbInfo)) {
+                                                     allowDrmModifierFallback, &cbInfo)) {
         return false;
     }
 

@@ -309,6 +309,10 @@ class VkEmulation {
     // waitForImportedColorBufferAllocationInfo().
     void setShuttingDown();
 
+    // Returns the VkImageTiling of ColorBuffer |colorBufferHandle|'s image, or std::nullopt if
+    // the ColorBuffer is unknown. Thread-safe.
+    std::optional<VkImageTiling> getColorBufferTiling(uint32_t colorBufferHandle);
+
     std::unique_ptr<VkImageCreateInfo> generateColorBufferVkImageCreateInfo(VkFormat format,
                                                                             uint32_t width,
                                                                             uint32_t height,
@@ -641,6 +645,10 @@ class VkEmulation {
     std::unique_ptr<VkImageCreateInfo> generateColorBufferVkImageCreateInfoLocked(
         VkFormat format, uint32_t width, uint32_t height, VkImageTiling tiling, uint32_t mipLevels)
         REQUIRES(mMutex);
+
+    std::unique_ptr<VkImageCreateInfo> generateColorBufferVkImageCreateInfoLocked(
+        VkFormat format, uint32_t width, uint32_t height, VkImageTiling tiling, uint32_t mipLevels,
+        bool allowLinearFallback) REQUIRES(mMutex);
 
     std::optional<GfxstreamFormat> GetInternalFormatLocked(GfxstreamFormat format)
         REQUIRES(mMutex);
