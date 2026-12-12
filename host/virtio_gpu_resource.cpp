@@ -276,7 +276,60 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
     uint32_t resourceId, const struct stream_renderer_resource_create_args* createArgs,
     const struct stream_renderer_create_blob* createBlobArgs,
     const struct stream_renderer_handle* handle) {
+    const bool isGuestHandleBlob =
+        createBlobArgs->blob_id != 0 && features.ExternalBlob.enabled() &&
+        createBlobArgs->blob_mem == STREAM_BLOB_MEM_GUEST &&
+        (createBlobArgs->blob_flags & STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE);
+    if (isGuestHandleBlob) {
+        if (createArgs != nullptr) {
+            GFXSTREAM_ERROR("Failed to create blob %u (ctx=%u, blob_id=%" PRIu64
+                            "): external guest handle cannot be combined with 3D resource args.",
+                            resourceId, contextId, createBlobArgs->blob_id);
+            return std::nullopt;
+        }
+        if (!handle) {
+            GFXSTREAM_ERROR("Failed to create blob %u (ctx=%u, blob_id=%" PRIu64
+                            "): missing external guest handle.",
+                            resourceId, contextId, createBlobArgs->blob_id);
+            return std::nullopt;
+        }
+#if defined(__linux__) || defined(__QNX__)
+        if (handle->os_handle < 0 || handle->os_handle > std::numeric_limits<int>::max()) {
+            GFXSTREAM_ERROR("Failed to create blob %u (ctx=%u, blob_id=%" PRIu64
+                            "): invalid guest handle fd %" PRId64 ".",
+                            resourceId, contextId, createBlobArgs->blob_id, handle->os_handle);
+            return std::nullopt;
+        }
+#elif defined(_WIN32)
+        if (handle->os_handle == 0 || handle->os_handle == -1) {
+            GFXSTREAM_ERROR("Failed to create blob %u (ctx=%u, blob_id=%" PRIu64
+                            "): invalid Win32 guest handle %" PRId64 ".",
+                            resourceId, contextId, createBlobArgs->blob_id, handle->os_handle);
+            return std::nullopt;
+        }
+#else
+        GFXSTREAM_ERROR("Failed to create blob: unimplemented external blob.");
+        return std::nullopt;
+#endif
+    }
+
     VirtioGpuResource resource;
+    bool ownsBackendResource = false;
+    struct BackendResourceGuard {
+        VirtioGpuResource* resource = nullptr;
+        bool* active = nullptr;
+        ~BackendResourceGuard() {
+            if (*active) {
+                if (auto* fb = FrameBuffer::getFB()) {
+                    if (resource->mResourceType == VirtioGpuResourceType::BUFFER) {
+                        fb->closeBuffer(resource->mId);
+                    } else if (resource->mResourceType == VirtioGpuResourceType::COLOR_BUFFER) {
+                        fb->destroyColorBuffer(resource->mId);
+                    }
+                }
+            }
+        }
+    } backendGuard{&resource, &ownsBackendResource};
 
     std::optional<BlobDescriptorInfo> descriptorInfoOpt;
 
@@ -292,17 +345,14 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
         if (!resourceOpt) {
             return std::nullopt;
         }
+        resource = std::move(*resourceOpt);
+        ownsBackendResource = true;
 
         if (resourceType == VirtioGpuResourceType::BUFFER) {
             descriptorInfoOpt = FrameBuffer::getFB()->exportBuffer(resourceId);
-        } else if (resourceType == VirtioGpuResourceType::COLOR_BUFFER) {
-            descriptorInfoOpt = FrameBuffer::getFB()->exportColorBuffer(resourceId);
         } else {
-            GFXSTREAM_ERROR("failed to create blob resource: unhandled type.");
-            return std::nullopt;
+            descriptorInfoOpt = FrameBuffer::getFB()->exportColorBuffer(resourceId);
         }
-
-        resource = std::move(*resourceOpt);
     } else {
         resource.mResourceType = VirtioGpuResourceType::BLOB;
     }
@@ -325,27 +375,18 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
             return std::nullopt;
         }
         resource.mBlobMemory.emplace(std::move(memory));
-    } else if (features.ExternalBlob.enabled() &&
-               createBlobArgs->blob_mem == STREAM_BLOB_MEM_GUEST &&
-               (createBlobArgs->blob_flags & STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE)) {
+    } else if (isGuestHandleBlob) {
 #if defined(__linux__) || defined(__QNX__)
-        if (!handle || handle->os_handle < 0 ||
-            handle->os_handle > std::numeric_limits<int>::max()) {
-            GFXSTREAM_ERROR(
-                "Failed to create blob: invalid guest handle (context=%u, resource=%u, "
-                "blob=%" PRIu64 ", os_handle=%" PRId64 ", expected [0, %d]).",
-                contextId, resourceId, static_cast<uint64_t>(createBlobArgs->blob_id),
-                handle ? static_cast<int64_t>(handle->os_handle) : int64_t{-1},
-                std::numeric_limits<int>::max());
-            return std::nullopt;
-        }
         ManagedDescriptor managedHandle(static_cast<DescriptorType>(handle->os_handle));
         ExternalObjectManager::get()->addBlobDescriptorInfo(
             contextId, createBlobArgs->blob_id, std::move(managedHandle), handle->handle_type, 0,
             std::nullopt);
-#else
-        GFXSTREAM_ERROR("Failed to create blob: unimplemented external blob.");
-        return std::nullopt;
+#elif defined(_WIN32)
+        ManagedDescriptor managedHandle(
+            reinterpret_cast<DescriptorType>(static_cast<intptr_t>(handle->os_handle)));
+        ExternalObjectManager::get()->addBlobDescriptorInfo(contextId, createBlobArgs->blob_id,
+                                                            std::move(managedHandle),
+                                                            handle->handle_type, 0, std::nullopt);
 #endif
     } else {
         // ExternalBlob picks the map_blob transport (descriptor vs. host-visible mapping); it
@@ -369,6 +410,7 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
         }
     }
 
+    ownsBackendResource = false;
     return resource;
 }
 

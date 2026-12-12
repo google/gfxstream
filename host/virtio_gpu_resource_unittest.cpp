@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <variant>
 #include <vector>
 
 #if defined(_WIN32)
@@ -850,6 +851,79 @@ TEST(VirtioGpuResourceBlobOwnershipTest, UnifiedBlobDescriptorHandlesOwnedFdsAnd
     EXPECT_EQ(fcntl(leakFds[0], F_GETFD), -1);
     EXPECT_EQ(errno, EBADF);
 #endif
+}
+
+TEST(VirtioGpuResourceCreateTest, RejectsInvalidGuestHandleBlob) {
+    FeatureSet features;
+    features.ExternalBlob.setEnabled(true);
+    struct stream_renderer_create_blob blobArgs = {};
+    blobArgs.blob_mem = STREAM_BLOB_MEM_GUEST;
+    blobArgs.blob_flags = STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE;
+    blobArgs.blob_id = 1;
+    blobArgs.size = 4096;
+    EXPECT_FALSE(
+        VirtioGpuResource::Create(features, 4096, 1, 13, nullptr, &blobArgs, nullptr).has_value());
+    struct stream_renderer_handle badHandle = {.os_handle = -1, .handle_type = 0};
+    EXPECT_FALSE(VirtioGpuResource::Create(features, 4096, 1, 13, nullptr, &blobArgs, &badHandle)
+                     .has_value());
+}
+
+#if defined(_WIN32)
+TEST(VirtioGpuResourceCreateTest, AcceptsValidWin32GuestHandleBlob) {
+    FeatureSet features;
+    features.ExternalBlob.setEnabled(true);
+    HANDLE event = CreateEventW(nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr);
+    ASSERT_NE(event, nullptr);
+    constexpr uint32_t kCtxId = 91;
+    constexpr uint64_t kBlobId = 9001;
+    struct stream_renderer_create_blob blobArgs = {};
+    blobArgs.blob_mem = STREAM_BLOB_MEM_GUEST;
+    blobArgs.blob_flags = STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE;
+    blobArgs.blob_id = kBlobId;
+    blobArgs.size = 4096;
+    struct stream_renderer_handle handle = {
+        .os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(event)),
+        .handle_type = STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32,
+    };
+    auto resOpt =
+        VirtioGpuResource::Create(features, 4096, kCtxId, 9002u, nullptr, &blobArgs, &handle);
+    if (!resOpt.has_value()) {
+        CloseHandle(event);
+    }
+    ASSERT_TRUE(resOpt.has_value());
+    auto descOpt = ExternalObjectManager::get()->removeBlobDescriptorInfo(kCtxId, kBlobId);
+    ASSERT_TRUE(descOpt.has_value());
+    EXPECT_TRUE(std::holds_alternative<ManagedDescriptor>(descOpt->descriptorInfo.descriptor));
+}
+#endif
+
+TEST(VirtioGpuResourceCreateTest, RejectsGuestHandleBlobCombinedWith3DCreateArgs) {
+    gfxstream::host::FeatureSet features;
+    features.ExternalBlob.setEnabled(true);
+
+    struct stream_renderer_resource_create_args createArgs = {
+        .handle = 3001,
+        .target = 2,
+        .format = VIRGL_FORMAT_R8G8B8A8_UNORM,
+        .bind = VIRGL_BIND_SAMPLER_VIEW,
+        .width = 16,
+        .height = 16,
+        .depth = 1,
+        .array_size = 1,
+    };
+    struct stream_renderer_create_blob createBlobArgs = {
+        .blob_mem = STREAM_BLOB_MEM_GUEST,
+        .blob_flags = STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE,
+        .blob_id = 500,
+        .size = 4096,
+    };
+    struct stream_renderer_handle handle = {
+        .os_handle = 1,
+        .handle_type = STREAM_HANDLE_TYPE_MEM_DMABUF,
+    };
+    EXPECT_FALSE(
+        VirtioGpuResource::Create(features, 4096, 1, 3001, &createArgs, &createBlobArgs, &handle)
+            .has_value());
 }
 
 }  // namespace
