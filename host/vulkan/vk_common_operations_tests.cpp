@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -166,6 +167,510 @@ TEST_F(VkEmulationBufferTransferTest, TreatsZeroSizeTransfersAsNoOp) {
 }
 
 #if !defined(__ANDROID__)
+TEST_F(VkEmulationBufferTransferTest, ImportBufferAndColorBufferValidation) {
+    struct stream_renderer_handle dummyHandle = {
+        .os_handle = -1,
+        .handle_type = STREAM_HANDLE_TYPE_MEM_OPAQUE_FD,
+    };
+    struct stream_renderer_import_data dummyData = {
+        .flags = 0,
+        .size = 4096,
+    };
+
+    // Reject null arguments.
+    EXPECT_FALSE(mVkEmu->importBuffer(100, nullptr, &dummyData));
+    EXPECT_FALSE(mVkEmu->importBuffer(100, &dummyHandle, nullptr));
+    EXPECT_FALSE(mVkEmu->importColorBuffer(101, nullptr, &dummyData));
+    EXPECT_FALSE(mVkEmu->importColorBuffer(101, &dummyHandle, nullptr));
+
+    // Reject missing required metadata flags.
+    EXPECT_FALSE(mVkEmu->importBuffer(100, &dummyHandle, &dummyData));
+    EXPECT_FALSE(mVkEmu->importColorBuffer(101, &dummyHandle, &dummyData));
+
+    dummyData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO;
+    EXPECT_FALSE(mVkEmu->importColorBuffer(101, &dummyHandle, &dummyData));
+
+    // Reject unsupported handle_type / sentinel os_handle.
+    dummyData.flags = STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    dummyHandle.handle_type = 0xdeadbeef;
+    EXPECT_FALSE(mVkEmu->importBuffer(100, &dummyHandle, &dummyData));
+
+    // A sentinel os_handle is rejected for every external handle type, whichever one the host's
+    // external memory mode accepts.
+    dummyHandle.os_handle = -1;
+    for (const uint32_t handleType :
+         {STREAM_HANDLE_TYPE_MEM_OPAQUE_FD, STREAM_HANDLE_TYPE_MEM_DMABUF,
+          STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32}) {
+        dummyHandle.handle_type = handleType;
+        EXPECT_FALSE(mVkEmu->importBuffer(100, &dummyHandle, &dummyData));
+        EXPECT_FALSE(mVkEmu->importColorBuffer(101, &dummyHandle, &dummyData));
+    }
+
+    // Exercise STREAM_HANDLE_TYPE_MEM_DMABUF validation with a non-negative fd as well:
+    // on Windows or hosts without VK_EXT_external_memory_dma_buf, validateImportHandle()
+    // rejects it immediately; on DMA_BUF-capable POSIX hosts, it passes handle validation
+    // and is rejected on the mismatched device/driver UUIDs below.
+    dummyHandle.handle_type = STREAM_HANDLE_TYPE_MEM_DMABUF;
+    dummyHandle.os_handle = 12345;
+    dummyData.size = 4096;
+    std::memset(dummyData.info_vulkan.device_id.device_uuid, 0xA5, VK_UUID_SIZE);
+    std::memset(dummyData.info_vulkan.device_id.driver_uuid, 0x5A, VK_UUID_SIZE);
+    EXPECT_FALSE(mVkEmu->importBuffer(100, &dummyHandle, &dummyData));
+    dummyData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    EXPECT_FALSE(mVkEmu->importColorBuffer(101, &dummyHandle, &dummyData));
+    dummyData.flags = STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+
+    // Probe the host's supported external buffer handle type without platform #ifdefs so the
+    // metadata checks below pass validateImportHandle() and exercise
+    // validateImportedVulkanMetadataLocked().
+    constexpr uint32_t kProbeBuffer = 102;
+    ASSERT_TRUE(mVkEmu->setupVkBuffer(4096, kProbeBuffer, /*vulkanOnly=*/true));
+    auto probeHandleOpt = mVkEmu->dupBufferExtMemoryHandle(kProbeBuffer);
+    mVkEmu->teardownVkBuffer(kProbeBuffer);
+    if (!probeHandleOpt) {
+        GTEST_SKIP() << "Host Vulkan driver does not export external buffer memory handles.";
+    }
+    const uint32_t supportedHandleType = probeHandleOpt->streamHandleType;
+    (void)probeHandleOpt->toManagedDescriptor();
+
+    // Reject zero size and mismatched Vulkan device/driver UUIDs.
+    dummyHandle.handle_type = supportedHandleType;
+    dummyHandle.os_handle = 12345;
+    dummyData.size = 0;
+    EXPECT_FALSE(mVkEmu->importBuffer(100, &dummyHandle, &dummyData));
+
+    dummyData.size = 4096;
+    std::memset(dummyData.info_vulkan.device_id.device_uuid, 0xA5, VK_UUID_SIZE);
+    std::memset(dummyData.info_vulkan.device_id.driver_uuid, 0x5A, VK_UUID_SIZE);
+    EXPECT_FALSE(mVkEmu->importBuffer(100, &dummyHandle, &dummyData));
+
+    dummyData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    EXPECT_FALSE(mVkEmu->importColorBuffer(101, &dummyHandle, &dummyData));
+
+    // Exercise out-of-range memory_index and undersized backing validation with valid device/driver
+    // UUIDs so validateImportedVulkanMetadataLocked() passes the UUID check and reaches the
+    // memory_index / memoryTypeBits / memReqs.size guards.
+    constexpr uint32_t kValidSrcBuf = 103;
+    constexpr uint32_t kValidSrcCb = 104;
+    ASSERT_TRUE(mVkEmu->setupVkBuffer(4096, kValidSrcBuf, /*vulkanOnly=*/true));
+    ASSERT_TRUE(mVkEmu->createVkColorBuffer(16, 16, GfxstreamFormat::R8G8B8A8_UNORM, kValidSrcCb,
+                                            /*vulkanOnly=*/true,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+    auto bufHandleOpt = mVkEmu->dupBufferExtMemoryHandle(kValidSrcBuf);
+    auto cbHandleOpt = mVkEmu->dupColorBufferExtMemoryHandle(kValidSrcCb);
+    ASSERT_TRUE(bufHandleOpt.has_value());
+    ASSERT_TRUE(cbHandleOpt.has_value());
+
+    VkDeviceSize bufAllocSize = 0;
+    uint32_t bufMemTypeIndex = 0;
+    ASSERT_TRUE(
+        mVkEmu->getBufferAllocationInfo(kValidSrcBuf, &bufAllocSize, &bufMemTypeIndex, nullptr));
+    const VulkanInfo bufVkInfo = mVkEmu->getVulkanInfo(bufMemTypeIndex);
+
+    VkDeviceSize cbAllocSize = 0;
+    uint32_t cbMemTypeIndex = 0;
+    ASSERT_TRUE(mVkEmu->getColorBufferAllocationInfo(kValidSrcCb, &cbAllocSize, &cbMemTypeIndex,
+                                                     nullptr, nullptr));
+    const VulkanInfo cbVkInfo = mVkEmu->getVulkanInfo(cbMemTypeIndex);
+
+    struct stream_renderer_handle validBufHandle = {
+        .os_handle = bufHandleOpt->handle,
+        .handle_type = bufHandleOpt->streamHandleType,
+    };
+    struct stream_renderer_import_data validBufData = {};
+    validBufData.flags = STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    validBufData.size = static_cast<uint32_t>(bufAllocSize);
+    std::memcpy(validBufData.info_vulkan.device_id.device_uuid, bufVkInfo.deviceUUID, VK_UUID_SIZE);
+    std::memcpy(validBufData.info_vulkan.device_id.driver_uuid, bufVkInfo.driverUUID, VK_UUID_SIZE);
+
+    // Out-of-range memory_index must be rejected for both Buffer and ColorBuffer.
+    validBufData.info_vulkan.memory_index = VK_MAX_MEMORY_TYPES;
+    EXPECT_FALSE(mVkEmu->importBuffer(105, &validBufHandle, &validBufData));
+
+    struct stream_renderer_handle validCbHandle = {
+        .os_handle = cbHandleOpt->handle,
+        .handle_type = cbHandleOpt->streamHandleType,
+    };
+    struct stream_renderer_import_data validCbData = {};
+    validCbData.flags =
+        STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    validCbData.size = static_cast<uint32_t>(cbAllocSize);
+    validCbData.info_3d.width = 16;
+    validCbData.info_3d.height = 16;
+    validCbData.info_3d.drm_fourcc = DRM_FORMAT_ABGR8888;
+    std::memcpy(validCbData.info_vulkan.device_id.device_uuid, cbVkInfo.deviceUUID, VK_UUID_SIZE);
+    std::memcpy(validCbData.info_vulkan.device_id.driver_uuid, cbVkInfo.driverUUID, VK_UUID_SIZE);
+    validCbData.info_vulkan.memory_index = VK_MAX_MEMORY_TYPES;
+    EXPECT_FALSE(mVkEmu->importColorBuffer(106, &validCbHandle, &validCbData));
+
+    // Undersized ColorBuffer backing (importData.size < imageMemReqs.size) must be rejected.
+    validCbData.info_vulkan.memory_index = cbVkInfo.memoryIndex;
+    validCbData.size = 1;
+    EXPECT_FALSE(mVkEmu->importColorBuffer(108, &validCbHandle, &validCbData));
+
+    // Oversized ColorBuffer dimensions exceeding driver limits must be rejected before
+    // vkCreateImage().
+    validCbData.size = static_cast<uint32_t>(cbAllocSize);
+    validCbData.info_3d.width = std::numeric_limits<uint32_t>::max();
+    validCbData.info_3d.height = 16;
+    EXPECT_FALSE(mVkEmu->importColorBuffer(109, &validCbHandle, &validCbData));
+    validCbData.info_3d.width = 16;
+    validCbData.info_3d.height = std::numeric_limits<uint32_t>::max();
+    EXPECT_FALSE(mVkEmu->importColorBuffer(110, &validCbHandle, &validCbData));
+
+    // Release duplicated handles that were never adopted by a successful import.
+    (void)bufHandleOpt->toManagedDescriptor();
+    (void)cbHandleOpt->toManagedDescriptor();
+    mVkEmu->teardownVkColorBuffer(kValidSrcCb);
+    mVkEmu->teardownVkBuffer(kValidSrcBuf);
+}
+
+TEST_F(VkEmulationBufferTransferTest, ImportRejectsUndersizedAndIncompatibleMemoryTypeBits) {
+    // Intercept device memory-requirement queries on a real VkEmulation so both
+    // memReqs.size > importSize and incompatible memoryTypeBits are deterministically
+    // exercised for Buffer and ColorBuffer even on single-memory-type drivers (Lavapipe).
+    enum class MemReqFault {
+        kNone,
+        kInflateSize,
+        kClearMemoryTypeBits,
+        kForceDedicatedOnly,
+        kRequireDedicatedSmallerSize,
+        kPreferDedicatedSmallerSize,
+    };
+    struct InterceptState {
+        PFN_vkGetInstanceProcAddr realGetInstanceProcAddr = nullptr;
+        PFN_vkGetDeviceProcAddr realGetDeviceProcAddr = nullptr;
+        PFN_vkGetBufferMemoryRequirements realGetBufReqs = nullptr;
+        PFN_vkGetBufferMemoryRequirements2 realGetBufReqs2Core = nullptr;
+        PFN_vkGetBufferMemoryRequirements2KHR realGetBufReqs2 = nullptr;
+        PFN_vkGetImageMemoryRequirements realGetImgReqs = nullptr;
+        PFN_vkGetImageMemoryRequirements2 realGetImgReqs2Core = nullptr;
+        PFN_vkGetImageMemoryRequirements2KHR realGetImgReqs2 = nullptr;
+        PFN_vkCreateBuffer realCreateBuffer = nullptr;
+        PFN_vkAllocateMemory realAllocateMemory = nullptr;
+        MemReqFault fault = MemReqFault::kNone;
+        bool sawDedicatedAllocateInfo = false;
+        VkBufferUsageFlags lastBufferUsage = 0;
+    };
+    static InterceptState sState;
+    sState = {};
+
+    VulkanDispatch* fullVk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(fullVk, nullptr);
+    sState.realGetInstanceProcAddr = fullVk->vkGetInstanceProcAddr;
+
+    auto applyFault = [](VkMemoryRequirements* reqs, void* pNext) {
+        if (sState.fault == MemReqFault::kInflateSize) {
+            reqs->size += 4096;
+        } else if (sState.fault == MemReqFault::kClearMemoryTypeBits) {
+            reqs->memoryTypeBits = 0;
+        } else if (sState.fault == MemReqFault::kForceDedicatedOnly) {
+            for (auto* next = static_cast<VkBaseOutStructure*>(pNext); next != nullptr;
+                 next = next->pNext) {
+                if (next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+                    auto* ded = reinterpret_cast<VkMemoryDedicatedRequirements*>(next);
+                    ded->requiresDedicatedAllocation = VK_TRUE;
+                    ded->prefersDedicatedAllocation = VK_TRUE;
+                }
+            }
+        } else if (sState.fault == MemReqFault::kRequireDedicatedSmallerSize ||
+                   sState.fault == MemReqFault::kPreferDedicatedSmallerSize) {
+            if (reqs->size > 64) {
+                reqs->size -= 64;
+            }
+            for (auto* next = static_cast<VkBaseOutStructure*>(pNext); next != nullptr;
+                 next = next->pNext) {
+                if (next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+                    auto* ded = reinterpret_cast<VkMemoryDedicatedRequirements*>(next);
+                    if (sState.fault == MemReqFault::kRequireDedicatedSmallerSize) {
+                        ded->requiresDedicatedAllocation = VK_TRUE;
+                        ded->prefersDedicatedAllocation = VK_TRUE;
+                    } else {
+                        ded->requiresDedicatedAllocation = VK_FALSE;
+                        ded->prefersDedicatedAllocation = VK_TRUE;
+                    }
+                }
+            }
+        }
+    };
+    static void (*sApplyFault)(VkMemoryRequirements*, void*) = applyFault;
+
+    static PFN_vkGetBufferMemoryRequirements sFakeGetBufReqs = [](VkDevice dev, VkBuffer buf,
+                                                                  VkMemoryRequirements* reqs) {
+        sState.realGetBufReqs(dev, buf, reqs);
+        sApplyFault(reqs, nullptr);
+    };
+    static PFN_vkGetBufferMemoryRequirements2 sFakeGetBufReqs2Core =
+        [](VkDevice dev, const VkBufferMemoryRequirementsInfo2* info, VkMemoryRequirements2* reqs) {
+            sState.realGetBufReqs2Core(dev, info, reqs);
+            sApplyFault(&reqs->memoryRequirements, reqs->pNext);
+        };
+    static PFN_vkGetBufferMemoryRequirements2KHR sFakeGetBufReqs2 =
+        [](VkDevice dev, const VkBufferMemoryRequirementsInfo2* info, VkMemoryRequirements2* reqs) {
+            sState.realGetBufReqs2(dev, info, reqs);
+            sApplyFault(&reqs->memoryRequirements, reqs->pNext);
+        };
+    static PFN_vkGetImageMemoryRequirements sFakeGetImgReqs = [](VkDevice dev, VkImage img,
+                                                                 VkMemoryRequirements* reqs) {
+        sState.realGetImgReqs(dev, img, reqs);
+        sApplyFault(reqs, nullptr);
+    };
+    static PFN_vkGetImageMemoryRequirements2 sFakeGetImgReqs2Core =
+        [](VkDevice dev, const VkImageMemoryRequirementsInfo2* info, VkMemoryRequirements2* reqs) {
+            sState.realGetImgReqs2Core(dev, info, reqs);
+            sApplyFault(&reqs->memoryRequirements, reqs->pNext);
+        };
+    static PFN_vkGetImageMemoryRequirements2KHR sFakeGetImgReqs2 =
+        [](VkDevice dev, const VkImageMemoryRequirementsInfo2* info, VkMemoryRequirements2* reqs) {
+            sState.realGetImgReqs2(dev, info, reqs);
+            sApplyFault(&reqs->memoryRequirements, reqs->pNext);
+        };
+    static PFN_vkCreateBuffer sFakeCreateBuffer = [](VkDevice dev, const VkBufferCreateInfo* info,
+                                                     const VkAllocationCallbacks* alloc,
+                                                     VkBuffer* buffer) -> VkResult {
+        if (info) {
+            sState.lastBufferUsage = info->usage;
+        }
+        return sState.realCreateBuffer(dev, info, alloc, buffer);
+    };
+    static PFN_vkAllocateMemory sFakeAllocateMemory =
+        [](VkDevice dev, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* alloc,
+           VkDeviceMemory* mem) -> VkResult {
+        for (auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next != nullptr;
+             next = next->pNext) {
+            if (next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+                sState.sawDedicatedAllocateInfo = true;
+            }
+        }
+        return sState.realAllocateMemory(dev, info, alloc, mem);
+    };
+    static PFN_vkGetDeviceProcAddr sFakeGetDeviceProcAddr =
+        [](VkDevice dev, const char* name) -> PFN_vkVoidFunction {
+        PFN_vkVoidFunction fn = sState.realGetDeviceProcAddr(dev, name);
+        if (!fn || !name) return fn;
+        if (std::strcmp(name, "vkGetBufferMemoryRequirements") == 0) {
+            sState.realGetBufReqs = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(fn);
+            return reinterpret_cast<PFN_vkVoidFunction>(sFakeGetBufReqs);
+        }
+        if (std::strcmp(name, "vkGetBufferMemoryRequirements2") == 0) {
+            sState.realGetBufReqs2Core = reinterpret_cast<PFN_vkGetBufferMemoryRequirements2>(fn);
+            return reinterpret_cast<PFN_vkVoidFunction>(sFakeGetBufReqs2Core);
+        }
+        if (std::strcmp(name, "vkGetBufferMemoryRequirements2KHR") == 0) {
+            sState.realGetBufReqs2 = reinterpret_cast<PFN_vkGetBufferMemoryRequirements2KHR>(fn);
+            return reinterpret_cast<PFN_vkVoidFunction>(sFakeGetBufReqs2);
+        }
+        if (std::strcmp(name, "vkGetImageMemoryRequirements") == 0) {
+            sState.realGetImgReqs = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(fn);
+            return reinterpret_cast<PFN_vkVoidFunction>(sFakeGetImgReqs);
+        }
+        if (std::strcmp(name, "vkGetImageMemoryRequirements2") == 0) {
+            sState.realGetImgReqs2Core = reinterpret_cast<PFN_vkGetImageMemoryRequirements2>(fn);
+            return reinterpret_cast<PFN_vkVoidFunction>(sFakeGetImgReqs2Core);
+        }
+        if (std::strcmp(name, "vkGetImageMemoryRequirements2KHR") == 0) {
+            sState.realGetImgReqs2 = reinterpret_cast<PFN_vkGetImageMemoryRequirements2KHR>(fn);
+            return reinterpret_cast<PFN_vkVoidFunction>(sFakeGetImgReqs2);
+        }
+        if (std::strcmp(name, "vkCreateBuffer") == 0) {
+            sState.realCreateBuffer = reinterpret_cast<PFN_vkCreateBuffer>(fn);
+            return reinterpret_cast<PFN_vkVoidFunction>(sFakeCreateBuffer);
+        }
+        if (std::strcmp(name, "vkAllocateMemory") == 0) {
+            sState.realAllocateMemory = reinterpret_cast<PFN_vkAllocateMemory>(fn);
+            return reinterpret_cast<PFN_vkVoidFunction>(sFakeAllocateMemory);
+        }
+        return fn;
+    };
+
+    VulkanDispatch wrappedVk = *fullVk;
+    wrappedVk.vkGetInstanceProcAddr = [](VkInstance inst, const char* name) -> PFN_vkVoidFunction {
+        PFN_vkVoidFunction fn = sState.realGetInstanceProcAddr(inst, name);
+        if (inst != VK_NULL_HANDLE && fn && name && std::strcmp(name, "vkGetDeviceProcAddr") == 0) {
+            sState.realGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(fn);
+            return reinterpret_cast<PFN_vkVoidFunction>(sFakeGetDeviceProcAddr);
+        }
+        return fn;
+    };
+
+    gfxstream::host::FeatureSet features;
+    features.GlDirectMem.setEnabled(true);
+    std::unique_ptr<VkEmulation> vkEmu = VkEmulation::create(&wrappedVk, {}, features);
+    ASSERT_NE(vkEmu, nullptr);
+
+    constexpr uint32_t kSrcBuf = 300;
+    constexpr uint32_t kSrcCb = 301;
+    ASSERT_TRUE(vkEmu->setupVkBuffer(4096, kSrcBuf, /*vulkanOnly=*/true));
+    ASSERT_TRUE(vkEmu->createVkColorBuffer(16, 16, GfxstreamFormat::R8G8B8A8_UNORM, kSrcCb,
+                                           /*vulkanOnly=*/true, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                           /*mipLevels=*/1));
+    auto bufHandleOpt = vkEmu->dupBufferExtMemoryHandle(kSrcBuf);
+    auto cbHandleOpt = vkEmu->dupColorBufferExtMemoryHandle(kSrcCb);
+    if (!bufHandleOpt || !cbHandleOpt) {
+        if (bufHandleOpt) (void)bufHandleOpt->toManagedDescriptor();
+        if (cbHandleOpt) (void)cbHandleOpt->toManagedDescriptor();
+        vkEmu->teardownVkColorBuffer(kSrcCb);
+        vkEmu->teardownVkBuffer(kSrcBuf);
+        GTEST_SKIP() << "Host Vulkan driver does not export external memory handles.";
+    }
+
+    VkDeviceSize bufAllocSize = 0;
+    uint32_t bufMemType = 0;
+    ASSERT_TRUE(vkEmu->getBufferAllocationInfo(kSrcBuf, &bufAllocSize, &bufMemType, nullptr));
+    const VulkanInfo bufVkInfo = vkEmu->getVulkanInfo(bufMemType);
+
+    VkDeviceSize cbAllocSize = 0;
+    uint32_t cbMemType = 0;
+    ASSERT_TRUE(
+        vkEmu->getColorBufferAllocationInfo(kSrcCb, &cbAllocSize, &cbMemType, nullptr, nullptr));
+    const VulkanInfo cbVkInfo = vkEmu->getVulkanInfo(cbMemType);
+
+    struct stream_renderer_handle bufHandle = {
+        .os_handle = bufHandleOpt->handle,
+        .handle_type = bufHandleOpt->streamHandleType,
+    };
+    struct stream_renderer_import_data bufData = {};
+    bufData.flags = STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    bufData.size = static_cast<uint32_t>(bufAllocSize);
+    bufData.info_vulkan.memory_index = bufVkInfo.memoryIndex;
+    std::memcpy(bufData.info_vulkan.device_id.device_uuid, bufVkInfo.deviceUUID, VK_UUID_SIZE);
+    std::memcpy(bufData.info_vulkan.device_id.driver_uuid, bufVkInfo.driverUUID, VK_UUID_SIZE);
+
+    struct stream_renderer_handle cbHandle = {
+        .os_handle = cbHandleOpt->handle,
+        .handle_type = cbHandleOpt->streamHandleType,
+    };
+    struct stream_renderer_import_data cbData = {};
+    cbData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    cbData.size = static_cast<uint32_t>(cbAllocSize);
+    cbData.info_3d.width = 16;
+    cbData.info_3d.height = 16;
+    cbData.info_3d.drm_fourcc = DRM_FORMAT_ABGR8888;
+    cbData.info_vulkan.memory_index = cbVkInfo.memoryIndex;
+    std::memcpy(cbData.info_vulkan.device_id.device_uuid, cbVkInfo.deviceUUID, VK_UUID_SIZE);
+    std::memcpy(cbData.info_vulkan.device_id.driver_uuid, cbVkInfo.driverUUID, VK_UUID_SIZE);
+
+    // memReqs.size > importSize must be rejected for both Buffer and ColorBuffer.
+    sState.fault = MemReqFault::kInflateSize;
+    EXPECT_FALSE(vkEmu->importBuffer(302, &bufHandle, &bufData));
+    EXPECT_FALSE(vkEmu->importColorBuffer(303, &cbHandle, &cbData));
+
+    // Incompatible memoryTypeBits must be rejected for both Buffer and ColorBuffer.
+    sState.fault = MemReqFault::kClearMemoryTypeBits;
+    EXPECT_FALSE(vkEmu->importBuffer(304, &bufHandle, &bufData));
+    EXPECT_FALSE(vkEmu->importColorBuffer(305, &cbHandle, &cbData));
+
+    // Dedicated allocation VUIDs (02965 / 02964 / 01879 / 01878): for non-AHB/QNX allocations,
+    // allocationSize >= memReqs.size is valid when chaining VkMemoryDedicatedAllocateInfo, so
+    // padded/page-rounded dedicated external imports with importSize > memReqs.size must succeed
+    // and chain VkMemoryDedicatedAllocateInfo for both requiresDedicated and prefersDedicated.
+    // Create dedicated source resources specifically for this subcase so importing with
+    // VkMemoryDedicatedAllocateInfo matches the exported dedicated memory (01879 / 01878).
+    if (sState.realGetBufReqs2 != nullptr && sState.realGetImgReqs2 != nullptr) {
+        constexpr uint32_t kDedicatedSrcBuf = 309;
+        constexpr uint32_t kDedicatedSrcCb = 310;
+        sState.fault = MemReqFault::kForceDedicatedOnly;
+        sState.lastBufferUsage = 0;
+        ASSERT_TRUE(vkEmu->setupVkBuffer(4096, kDedicatedSrcBuf, /*vulkanOnly=*/true));
+        const VkBufferUsageFlags exportedBufUsage = sState.lastBufferUsage;
+        EXPECT_NE(exportedBufUsage, 0u);
+        ASSERT_TRUE(vkEmu->createVkColorBuffer(16, 16, GfxstreamFormat::R8G8B8A8_UNORM,
+                                               kDedicatedSrcCb, /*vulkanOnly=*/true,
+                                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                               /*mipLevels=*/1));
+        sState.fault = MemReqFault::kNone;
+
+        VkDeviceSize dedBufAllocSize = 0;
+        uint32_t dedBufMemType = 0;
+        bool dedBufDedicated = false;
+        ASSERT_TRUE(vkEmu->getBufferAllocationInfo(kDedicatedSrcBuf, &dedBufAllocSize,
+                                                   &dedBufMemType, &dedBufDedicated));
+        EXPECT_TRUE(dedBufDedicated);
+        const VulkanInfo dedBufVkInfo = vkEmu->getVulkanInfo(dedBufMemType);
+        struct stream_renderer_import_data dedBufData = bufData;
+        dedBufData.size = static_cast<uint32_t>(dedBufAllocSize);
+        dedBufData.info_vulkan.memory_index = dedBufVkInfo.memoryIndex;
+
+        VkDeviceSize dedCbAllocSize = 0;
+        uint32_t dedCbMemType = 0;
+        bool dedCbDedicated = false;
+        ASSERT_TRUE(vkEmu->getColorBufferAllocationInfo(kDedicatedSrcCb, &dedCbAllocSize,
+                                                        &dedCbMemType, &dedCbDedicated, nullptr));
+        EXPECT_TRUE(dedCbDedicated);
+        const VulkanInfo dedCbVkInfo = vkEmu->getVulkanInfo(dedCbMemType);
+        struct stream_renderer_import_data dedCbData = cbData;
+        dedCbData.size = static_cast<uint32_t>(dedCbAllocSize);
+        dedCbData.info_vulkan.memory_index = dedCbVkInfo.memoryIndex;
+
+        auto bufReqHandleOpt = vkEmu->dupBufferExtMemoryHandle(kDedicatedSrcBuf);
+        ASSERT_TRUE(bufReqHandleOpt.has_value());
+        struct stream_renderer_handle bufReqHandle = {
+            .os_handle = bufReqHandleOpt->handle,
+            .handle_type = bufReqHandleOpt->streamHandleType,
+        };
+        sState.sawDedicatedAllocateInfo = false;
+        sState.lastBufferUsage = 0;
+        sState.fault = MemReqFault::kRequireDedicatedSmallerSize;
+        const bool bufImported = vkEmu->importBuffer(306, &bufReqHandle, &dedBufData);
+        if (!bufImported) {
+            (void)bufReqHandleOpt->toManagedDescriptor();
+        }
+        EXPECT_TRUE(bufImported);
+        EXPECT_TRUE(sState.sawDedicatedAllocateInfo);
+        EXPECT_EQ(sState.lastBufferUsage, exportedBufUsage);
+        if (bufImported) {
+            vkEmu->teardownVkBuffer(306);
+        }
+
+        auto cbReqHandleOpt = vkEmu->dupColorBufferExtMemoryHandle(kDedicatedSrcCb);
+        ASSERT_TRUE(cbReqHandleOpt.has_value());
+        struct stream_renderer_handle cbReqHandle = {
+            .os_handle = cbReqHandleOpt->handle,
+            .handle_type = cbReqHandleOpt->streamHandleType,
+        };
+        sState.sawDedicatedAllocateInfo = false;
+        sState.fault = MemReqFault::kRequireDedicatedSmallerSize;
+        const bool cbReqImported = vkEmu->importColorBuffer(307, &cbReqHandle, &dedCbData);
+        if (!cbReqImported) {
+            (void)cbReqHandleOpt->toManagedDescriptor();
+        }
+        EXPECT_TRUE(cbReqImported);
+        EXPECT_TRUE(sState.sawDedicatedAllocateInfo);
+        if (cbReqImported) {
+            vkEmu->teardownVkColorBuffer(307);
+        }
+
+        auto cbHandleForPrefers = vkEmu->dupColorBufferExtMemoryHandle(kDedicatedSrcCb);
+        ASSERT_TRUE(cbHandleForPrefers.has_value());
+        struct stream_renderer_handle cbPrefersHandle = {
+            .os_handle = cbHandleForPrefers->handle,
+            .handle_type = cbHandleForPrefers->streamHandleType,
+        };
+        sState.sawDedicatedAllocateInfo = false;
+        sState.fault = MemReqFault::kPreferDedicatedSmallerSize;
+        const bool imported = vkEmu->importColorBuffer(308, &cbPrefersHandle, &dedCbData);
+        if (!imported) {
+            (void)cbHandleForPrefers->toManagedDescriptor();
+        }
+        EXPECT_TRUE(imported);
+        EXPECT_TRUE(sState.sawDedicatedAllocateInfo);
+        if (imported) {
+            vkEmu->teardownVkColorBuffer(308);
+        }
+
+        sState.fault = MemReqFault::kNone;
+        vkEmu->teardownVkColorBuffer(kDedicatedSrcCb);
+        vkEmu->teardownVkBuffer(kDedicatedSrcBuf);
+    }
+
+    sState.fault = MemReqFault::kNone;
+    (void)bufHandleOpt->toManagedDescriptor();
+    (void)cbHandleOpt->toManagedDescriptor();
+    vkEmu->teardownVkColorBuffer(kSrcCb);
+    vkEmu->teardownVkBuffer(kSrcBuf);
+}
+
 TEST_F(VkEmulationBufferTransferTest, ImportExportBufferRoundTrip) {
     constexpr uint64_t kBufferSize = 4096;
     constexpr uint32_t kSrcHandle = 200;
@@ -219,6 +724,146 @@ TEST_F(VkEmulationBufferTransferTest, ImportExportBufferRoundTrip) {
 
     mVkEmu->teardownVkBuffer(kDstHandle);
     mVkEmu->teardownVkBuffer(kSrcHandle);
+}
+
+TEST_F(VkEmulationBufferTransferTest, ImportExportColorBufferRoundTrip) {
+    struct FormatCase {
+        GfxstreamFormat format;
+        uint32_t drmFourcc;
+        uint32_t virglFormat;
+        uint32_t srcHandle;
+        uint32_t dstHandle;
+    };
+    const FormatCase kCases[] = {
+        {GfxstreamFormat::R8G8B8A8_UNORM, DRM_FORMAT_ABGR8888, 0, 210, 211},
+        // Depth/stencil formats have no official DRM fourcc and import via virgl_format.
+        {GfxstreamFormat::D32_FLOAT_S8_UINT, DRM_FORMAT_INVALID, 126, 212, 213},
+    };
+    constexpr uint32_t kWidth = 16;
+    constexpr uint32_t kHeight = 16;
+
+    for (const auto& c : kCases) {
+        // Drivers must support only one of D24_UNORM_S8_UINT / D32_FLOAT_S8_UINT.
+        if (!mVkEmu->isFormatSupported(c.format)) {
+            continue;
+        }
+        ASSERT_TRUE(mVkEmu->createVkColorBuffer(kWidth, kHeight, c.format, c.srcHandle,
+                                                /*vulkanOnly=*/true,
+                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                /*mipLevels=*/1));
+        auto dupHandleOpt = mVkEmu->dupColorBufferExtMemoryHandle(c.srcHandle);
+        if (!dupHandleOpt) {
+            mVkEmu->teardownVkColorBuffer(c.srcHandle);
+            GTEST_SKIP()
+                << "Host Vulkan driver does not export external color buffer memory handles.";
+        }
+
+        VkDeviceSize allocSize = 0;
+        uint32_t memTypeIndex = 0;
+        bool isDedicated = false;
+        void* mappedPtr = nullptr;
+        ASSERT_TRUE(mVkEmu->getColorBufferAllocationInfo(c.srcHandle, &allocSize, &memTypeIndex,
+                                                         &isDedicated, &mappedPtr));
+        const VulkanInfo vkInfo = mVkEmu->getVulkanInfo(memTypeIndex);
+
+        struct stream_renderer_handle importHandle = {
+            .os_handle = dupHandleOpt->handle,
+            .handle_type = dupHandleOpt->streamHandleType,
+        };
+        struct stream_renderer_import_data importData = {};
+        importData.flags =
+            STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+        importData.size = static_cast<uint32_t>(allocSize);
+        importData.info_3d.width = kWidth;
+        importData.info_3d.height = kHeight;
+        importData.info_3d.drm_fourcc = c.drmFourcc;
+        if (c.virglFormat != 0) {
+            importData.flags |= STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT;
+            importData.virgl_format = c.virglFormat;
+        }
+        importData.info_vulkan.memory_index = vkInfo.memoryIndex;
+        std::memcpy(importData.info_vulkan.device_id.device_uuid, vkInfo.deviceUUID, VK_UUID_SIZE);
+        std::memcpy(importData.info_vulkan.device_id.driver_uuid, vkInfo.driverUUID, VK_UUID_SIZE);
+
+        ASSERT_TRUE(mVkEmu->importColorBuffer(c.dstHandle, &importHandle, &importData))
+            << "Failed importing drm_fourcc=" << c.drmFourcc << " virgl_format=" << c.virglFormat;
+
+        // Re-importing an existing handle must fail cleanly without leaking the live resource.
+        EXPECT_FALSE(mVkEmu->importColorBuffer(c.dstHandle, &importHandle, &importData));
+
+        if (c.format == GfxstreamFormat::R8G8B8A8_UNORM) {
+            // Freshly imported ColorBuffers start on VK_QUEUE_FAMILY_EXTERNAL.
+            auto dstInfo = mVkEmu->getColorBufferInfo(c.dstHandle);
+            ASSERT_TRUE(dstInfo.has_value());
+            EXPECT_EQ(dstInfo->currentQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
+
+            // Exercise the VK_QUEUE_FAMILY_EXTERNAL -> mQueueFamilyIndex acquire barrier in
+            // updateColorBufferFromBytesLocked() directly on the freshly imported ColorBuffer.
+            std::vector<uint8_t> writtenOnDst(kWidth * kHeight * 4);
+            for (size_t i = 0; i < writtenOnDst.size(); ++i) {
+                writtenOnDst[i] = static_cast<uint8_t>((i * 29u + 5u) & 0xFFu);
+            }
+            ASSERT_TRUE(mVkEmu->updateColorBufferFromBytes(c.dstHandle, writtenOnDst));
+            dstInfo = mVkEmu->getColorBufferInfo(c.dstHandle);
+            ASSERT_TRUE(dstInfo.has_value());
+            EXPECT_NE(dstInfo->currentQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
+            std::vector<uint8_t> readBackFromDst;
+            ASSERT_TRUE(mVkEmu->readColorBufferToBytes(c.dstHandle, &readBackFromDst));
+            EXPECT_EQ(writtenOnDst, readBackFromDst);
+
+            // Release back to VK_QUEUE_FAMILY_EXTERNAL, write via srcHandle, and verify readback
+            // through dstHandle re-acquires from VK_QUEUE_FAMILY_EXTERNAL cleanly.
+            mVkEmu->releaseColorBufferForGuestUse(c.dstHandle);
+            dstInfo = mVkEmu->getColorBufferInfo(c.dstHandle);
+            ASSERT_TRUE(dstInfo.has_value());
+            EXPECT_EQ(dstInfo->currentQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
+
+            std::vector<uint8_t> written(kWidth * kHeight * 4);
+            for (size_t i = 0; i < written.size(); ++i) {
+                written[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+            }
+            ASSERT_TRUE(mVkEmu->updateColorBufferFromBytes(c.srcHandle, written));
+            std::vector<uint8_t> readBack;
+            ASSERT_TRUE(mVkEmu->readColorBufferToBytes(c.dstHandle, &readBack));
+            EXPECT_EQ(written, readBack);
+        } else if (c.format == GfxstreamFormat::D32_FLOAT_S8_UINT) {
+            // D32_FLOAT_S8_UINT packs 4-byte float depth + 1-byte stencil per pixel (5 bytes).
+            constexpr size_t kNumPixels = static_cast<size_t>(kWidth) * kHeight;
+            std::vector<uint8_t> written(kNumPixels * 5);
+            for (size_t i = 0; i < kNumPixels; ++i) {
+                const float depth = static_cast<float>(i % 64) / 64.0f;
+                std::memcpy(&written[i * 5], &depth, sizeof(float));
+                written[i * 5 + 4] = static_cast<uint8_t>((i * 13u + 7u) & 0xFFu);
+            }
+            ASSERT_TRUE(mVkEmu->updateColorBufferFromBytes(c.srcHandle, written));
+            std::vector<uint8_t> readBack;
+            ASSERT_TRUE(mVkEmu->readColorBufferToBytes(c.dstHandle, &readBack));
+            EXPECT_EQ(written, readBack);
+
+            // readColorBufferToBytes() acquires the imported depth/stencil ColorBuffer onto the
+            // host graphics queue in VK_IMAGE_LAYOUT_GENERAL; releaseColorBufferForGuestUse() must
+            // keep it in VK_IMAGE_LAYOUT_GENERAL and release ownership back to
+            // VK_QUEUE_FAMILY_EXTERNAL without corrupting contents.
+            mVkEmu->releaseColorBufferForGuestUse(c.dstHandle);
+            const auto dstInfo = mVkEmu->getColorBufferInfo(c.dstHandle);
+            ASSERT_TRUE(dstInfo.has_value());
+            EXPECT_EQ(dstInfo->currentLayout, VK_IMAGE_LAYOUT_GENERAL);
+            EXPECT_EQ(dstInfo->currentQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
+
+            std::vector<uint8_t> readBackAfterRelease;
+            ASSERT_TRUE(mVkEmu->readColorBufferToBytes(c.dstHandle, &readBackAfterRelease));
+            EXPECT_EQ(written, readBackAfterRelease);
+
+            // prepareColorBufferForDisplay() on a depth/stencil ColorBuffer must never assign
+            // VK_IMAGE_LAYOUT_PRESENT_SRC_KHR (keep VK_IMAGE_LAYOUT_GENERAL).
+            auto displayInfo = mVkEmu->prepareColorBufferForDisplay(c.dstHandle);
+            ASSERT_NE(displayInfo, nullptr);
+            EXPECT_EQ(displayInfo->postBorrowLayout, VK_IMAGE_LAYOUT_GENERAL);
+        }
+
+        mVkEmu->teardownVkColorBuffer(c.dstHandle);
+        mVkEmu->teardownVkColorBuffer(c.srcHandle);
+    }
 }
 #endif  // !defined(__ANDROID__)
 
@@ -591,31 +1236,45 @@ TEST_F(VkEmulationBufferTransferTest, WaitForImportedColorBufferTimesOutAndWakes
 
 #if !defined(_WIN32) && !defined(__ANDROID__)
 TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWakesWaiterAndRejectsDuplicateHandle) {
+    constexpr uint32_t kSrcHandle = 10000;
     constexpr uint32_t kImportedHandle = 10001;
-    constexpr uint64_t kImportedSize = 4096;
+    constexpr uint32_t kWidth = 16;
+    constexpr uint32_t kHeight = 16;
 
-    int pipeFds[2] = {-1, -1};
-    ASSERT_EQ(pipe(pipeFds), 0);
-    close(pipeFds[1]);
+    ASSERT_TRUE(mVkEmu->createVkColorBuffer(kWidth, kHeight, GfxstreamFormat::R8G8B8A8_UNORM,
+                                            kSrcHandle, /*vulkanOnly=*/true,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+    auto dupHandleOpt = mVkEmu->dupColorBufferExtMemoryHandle(kSrcHandle);
+    if (!dupHandleOpt) {
+        mVkEmu->teardownVkColorBuffer(kSrcHandle);
+        GTEST_SKIP() << "Host Vulkan driver does not export external color buffer memory handles.";
+    }
 
-    const VulkanInfo vkInfo = mVkEmu->getVulkanInfo(/*memoryTypeIndex=*/0);
+    VkDeviceSize allocSize = 0;
+    uint32_t memTypeIndex = 0;
+    bool srcDedicated = false;
+    void* srcMapped = nullptr;
+    ASSERT_TRUE(mVkEmu->getColorBufferAllocationInfo(kSrcHandle, &allocSize, &memTypeIndex,
+                                                     &srcDedicated, &srcMapped));
+    const VulkanInfo vkInfo = mVkEmu->getVulkanInfo(memTypeIndex);
+
     struct stream_renderer_import_data importData = {};
     importData.flags =
         STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
-    importData.info_3d.width = 16;
-    importData.info_3d.height = 16;
+    importData.info_3d.width = kWidth;
+    importData.info_3d.height = kHeight;
     importData.info_3d.drm_fourcc = DRM_FORMAT_ABGR8888;
-    importData.info_3d.strides[0] = 16 * 4;
+    importData.info_3d.strides[0] = kWidth * 4;
     importData.info_vulkan.memory_index = vkInfo.memoryIndex;
     std::memcpy(importData.info_vulkan.device_id.device_uuid, vkInfo.deviceUUID,
                 sizeof(importData.info_vulkan.device_id.device_uuid));
     std::memcpy(importData.info_vulkan.device_id.driver_uuid, vkInfo.driverUUID,
                 sizeof(importData.info_vulkan.device_id.driver_uuid));
-    importData.size = kImportedSize;
+    importData.size = allocSize;
 
     struct stream_renderer_handle importHandle = {
-        .os_handle = pipeFds[0],
-        .handle_type = STREAM_HANDLE_TYPE_MEM_DMABUF,
+        .os_handle = dupHandleOpt->handle,
+        .handle_type = dupHandleOpt->streamHandleType,
     };
 
     bool importSucceeded = false;
@@ -635,19 +1294,17 @@ TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWakesWaiterAndRejectsDupl
     const auto elapsed = std::chrono::steady_clock::now() - start;
 
     if (!importSucceeded) {
-        close(pipeFds[0]);
+        (void)dupHandleOpt->toManagedDescriptor();
     }
     ASSERT_TRUE(importSucceeded);
     EXPECT_TRUE(found);
     EXPECT_LT(elapsed, std::chrono::milliseconds(1000));
-    EXPECT_EQ(size, kImportedSize);
+    EXPECT_EQ(size, allocSize);
     EXPECT_EQ(memType, vkInfo.memoryIndex);
-    EXPECT_FALSE(dedicated);
     const auto importedInfo = mVkEmu->getColorBufferInfo(kImportedHandle);
     ASSERT_TRUE(importedInfo.has_value());
     const auto expectedCi = mVkEmu->generateColorBufferVkImageCreateInfo(
-        VK_FORMAT_R8G8B8A8_UNORM, importData.info_3d.width, importData.info_3d.height,
-        importedInfo->imageCreateInfoShallow.tiling, 1);
+        VK_FORMAT_R8G8B8A8_UNORM, kWidth, kHeight, importedInfo->imageCreateInfoShallow.tiling, 1);
     ASSERT_NE(expectedCi, nullptr);
     EXPECT_EQ(importedInfo->imageCreateInfoShallow.usage, expectedCi->usage);
 
@@ -658,7 +1315,7 @@ TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWakesWaiterAndRejectsDupl
         close(dupPipeFds[1]);
         struct stream_renderer_handle dupHandle = {
             .os_handle = dupPipeFds[0],
-            .handle_type = STREAM_HANDLE_TYPE_MEM_DMABUF,
+            .handle_type = dupHandleOpt->streamHandleType,
         };
         EXPECT_FALSE(mVkEmu->importColorBuffer(kImportedHandle, &dupHandle, &importData));
         EXPECT_NE(fcntl(dupPipeFds[0], F_GETFD), -1);
@@ -666,17 +1323,32 @@ TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWakesWaiterAndRejectsDupl
     }
 
     EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kImportedHandle));
+    EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kSrcHandle));
 }
 
 TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWithVirglFormatFlag) {
     constexpr uint32_t kWidth = 16;
     constexpr uint32_t kHeight = 16;
-    constexpr VkDeviceSize kImportedSize = 4096;
-    const VulkanInfo vkInfo = mVkEmu->getVulkanInfo(/*memoryTypeIndex=*/0);
+    constexpr uint32_t kSrcHandle = 10009;
+    const GfxstreamFormat depthFormat =
+        mVkEmu->isFormatSupported(GfxstreamFormat::D32_FLOAT_S8_UINT)
+            ? GfxstreamFormat::D32_FLOAT_S8_UINT
+            : GfxstreamFormat::D16_UNORM;
+    const uint32_t depthVirgl = depthFormat == GfxstreamFormat::D32_FLOAT_S8_UINT ? 126u : 16u;
 
-    int pipeFds[2] = {-1, -1};
-    ASSERT_EQ(pipe(pipeFds), 0);
-    close(pipeFds[1]);
+    ASSERT_TRUE(mVkEmu->createVkColorBuffer(kWidth, kHeight, depthFormat, kSrcHandle,
+                                            /*vulkanOnly=*/true,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+    auto dupHandleOpt = mVkEmu->dupColorBufferExtMemoryHandle(kSrcHandle);
+    if (!dupHandleOpt) {
+        mVkEmu->teardownVkColorBuffer(kSrcHandle);
+        GTEST_SKIP() << "Host Vulkan driver does not export external color buffer memory handles.";
+    }
+    VkDeviceSize allocSize = 0;
+    uint32_t memTypeIndex = 0;
+    ASSERT_TRUE(mVkEmu->getColorBufferAllocationInfo(kSrcHandle, &allocSize, &memTypeIndex, nullptr,
+                                                     nullptr));
+    const VulkanInfo vkInfo = mVkEmu->getVulkanInfo(memTypeIndex);
 
     struct stream_renderer_import_data importData = {};
     importData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO |
@@ -690,27 +1362,24 @@ TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWithVirglFormatFlag) {
                 sizeof(importData.info_vulkan.device_id.device_uuid));
     std::memcpy(importData.info_vulkan.device_id.driver_uuid, vkInfo.driverUUID,
                 sizeof(importData.info_vulkan.device_id.driver_uuid));
-    importData.size = kImportedSize;
+    importData.size = allocSize;
 
     struct stream_renderer_handle importHandle = {
-        .os_handle = pipeFds[0],
-        .handle_type = STREAM_HANDLE_TYPE_MEM_DMABUF,
+        .os_handle = dupHandleOpt->handle,
+        .handle_type = dupHandleOpt->streamHandleType,
     };
 
     // Unsupported virgl_format must be rejected cleanly without closing the handle.
     importData.virgl_format = 0xdeadbeefu;
     EXPECT_FALSE(mVkEmu->importColorBuffer(10010, &importHandle, &importData));
-    EXPECT_NE(fcntl(pipeFds[0], F_GETFD), -1);
+    EXPECT_NE(fcntl(static_cast<int>(dupHandleOpt->handle), F_GETFD), -1);
 
-    // Valid depth/stencil virgl_format (VIRGL_FORMAT_Z32_FLOAT_S8X24_UINT = 126, falling back to
-    // VIRGL_FORMAT_Z16_UNORM = 16) must succeed with VK_IMAGE_TILING_OPTIMAL even on host-visible
-    // memory types (such as Lavapipe).
-    const uint32_t depthVirgl =
-        mVkEmu->isFormatSupported(GfxstreamFormat::D32_FLOAT_S8_UINT) ? 126u : 16u;
+    // Valid depth/stencil virgl_format must succeed with VK_IMAGE_TILING_OPTIMAL even on
+    // host-visible memory types (such as Lavapipe).
     importData.virgl_format = depthVirgl;
     const bool imported = mVkEmu->importColorBuffer(10011, &importHandle, &importData);
     if (!imported) {
-        close(pipeFds[0]);
+        (void)dupHandleOpt->toManagedDescriptor();
     }
     ASSERT_TRUE(imported);
     const auto info = mVkEmu->getColorBufferInfo(10011);
@@ -718,6 +1387,7 @@ TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWithVirglFormatFlag) {
     EXPECT_EQ(info->imageCreateInfoShallow.tiling, VK_IMAGE_TILING_OPTIMAL);
     EXPECT_EQ(info->memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0u);
     EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(10011));
+    EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kSrcHandle));
 }
 
 TEST_F(VkEmulationBufferTransferTest, ImportColorBufferPreservesProbedNv12Usage) {
