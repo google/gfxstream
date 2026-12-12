@@ -4311,6 +4311,7 @@ TEST(VkDecoderGlobalStateShadowImageBarrierTest,
         .pApplicationInfo = &appInfo,
     };
     VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkDevice boxedDevice = VK_NULL_HANDLE;
     ASSERT_EQ(VK_SUCCESS, state->on_vkCreateInstance(&pool, kInvalidSnapshotApiCallHandle,
                                                      &instanceCi, nullptr, &boxedInstance));
     struct InstanceCleanup {
@@ -4328,7 +4329,7 @@ TEST(VkDecoderGlobalStateShadowImageBarrierTest,
                                             nullptr);
             }
         }
-    } cleanup{state, &pool, &boxedInstance, nullptr};
+    } cleanup{state, &pool, &boxedInstance, &boxedDevice};
 
     uint32_t physDevCount = 0;
     ASSERT_EQ(VK_SUCCESS,
@@ -4353,8 +4354,6 @@ TEST(VkDecoderGlobalStateShadowImageBarrierTest,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &queueCi,
     };
-    VkDevice boxedDevice = VK_NULL_HANDLE;
-    cleanup.boxedDevice = &boxedDevice;
     ASSERT_EQ(VK_SUCCESS, state->on_vkCreateDevice(&pool, kInvalidSnapshotApiCallHandle,
                                                    boxedPhysDev, &deviceCi, nullptr, &boxedDevice));
 
