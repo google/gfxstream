@@ -145,6 +145,17 @@ class ColorBufferGl {
     // If the framework format is YUV, it will read back as raw YUV data.
     bool readContents(std::vector<uint8_t>* outContents);
 
+    // Returns true if reading back this ColorBuffer's YUV textures is supported by the GLES
+    // backend (or if this ColorBuffer is not YUV).
+    bool canReadYuvContents() const;
+
+    // Returns the required byte size for full-frame contents (YUV or RGBA).
+    size_t getRequiredDataSize() const;
+
+    // Prevents subUpdate() from reformatting the GL texture to a different pixel format when a
+    // ColorBufferVk backing owns the canonical format (e.g. R8G8B8_UNORM).
+    void disableFormatCheck();
+
     // Draw a ColorBufferGl instance, i.e. blit it to the current guest
     // framebuffer object / window surface. This doesn't display anything.
     bool draw();
@@ -210,6 +221,8 @@ class ColorBufferGl {
     // via GL_EXT_memory_objects
     bool importMemory(gfxstream::base::ManagedDescriptor externalDescriptor, uint64_t size,
                       bool dedicated, bool linearTiling);
+    bool importMemory(gfxstream::base::ManagedDescriptor externalDescriptor, uint64_t size,
+                      bool dedicated, bool linearTiling, bool preserveContents);
     // Change to EGL native pixmap
     bool importEglNativePixmap(void* pixmap, bool preserveContent);
 
