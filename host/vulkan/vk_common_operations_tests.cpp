@@ -24,6 +24,7 @@
 #include <vector>
 
 #if !defined(_WIN32) && !defined(__ANDROID__)
+#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -721,6 +722,46 @@ TEST_F(VkEmulationBufferTransferTest, ImportColorBufferPreservesProbedNv12Usage)
 
     EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kImportedHandle));
     EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kSrcHandle));
+}
+
+TEST_F(VkEmulationBufferTransferTest, ImportExternalMemoryClosesDupedFdOnAllocateFailure) {
+    int pipeFds[2] = {-1, -1};
+    ASSERT_EQ(pipe(pipeFds), 0);
+    close(pipeFds[1]);
+
+    static int sCapturedFd = -1;
+    sCapturedFd = -1;
+    VulkanDispatch mockVk = {};
+    mockVk.vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo* pAllocInfo,
+                                 const VkAllocationCallbacks*, VkDeviceMemory*) -> VkResult {
+        for (const auto* node = static_cast<const VkBaseInStructure*>(pAllocInfo->pNext);
+             node != nullptr; node = node->pNext) {
+            if (node->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) {
+                sCapturedFd = reinterpret_cast<const VkImportMemoryFdInfoKHR*>(node)->fd;
+            }
+        }
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    };
+
+    VkEmulation::ExternalMemoryInfo info = {};
+    info.size = 4096;
+    info.typeIndex = 0;
+    info.handleInfo = ExternalHandleInfo{
+        .handle = pipeFds[0],
+        .streamHandleType = STREAM_HANDLE_TYPE_MEM_OPAQUE_FD,
+    };
+    VkDeviceMemory outMem = VK_NULL_HANDLE;
+    const bool ok = mVkEmu->importExternalMemory(&mockVk, VK_NULL_HANDLE, &info, nullptr, &outMem);
+    EXPECT_FALSE(ok);
+    if (sCapturedFd < 0) {
+        close(pipeFds[0]);
+        GTEST_SKIP() << "External memory mode is not FD-based on this host.";
+    }
+    EXPECT_NE(sCapturedFd, pipeFds[0]);
+    EXPECT_EQ(fcntl(sCapturedFd, F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+    EXPECT_NE(fcntl(pipeFds[0], F_GETFD), -1);
+    close(pipeFds[0]);
 }
 #endif
 

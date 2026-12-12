@@ -233,13 +233,17 @@ std::optional<ExternalHandleInfo> dupExternalMemory(std::optional<ExternalHandle
     }
 #if defined(_WIN32)
     auto myProcessHandle = GetCurrentProcess();
-    HANDLE res;
-    DuplicateHandle(myProcessHandle,
-                    static_cast<HANDLE>(
-                        reinterpret_cast<void*>(handleInfo->handle)),  // source process and handle
-                    myProcessHandle, &res,  // target process and pointer to handle
-                    0 /* desired access (ignored) */, true /* inherit */,
-                    DUPLICATE_SAME_ACCESS /* same access option */);
+    HANDLE res = nullptr;
+    if (!DuplicateHandle(myProcessHandle,
+                         static_cast<HANDLE>(reinterpret_cast<void*>(
+                             handleInfo->handle)),  // source process and handle
+                         myProcessHandle, &res,     // target process and pointer to handle
+                         0 /* desired access (ignored) */, true /* inherit */,
+                         DUPLICATE_SAME_ACCESS /* same access option */)) {
+        GFXSTREAM_ERROR("dupExternalMemory: DuplicateHandle failed for handle 0x%llx (error=%lu).",
+                        static_cast<unsigned long long>(handleInfo->handle), GetLastError());
+        return std::nullopt;
+    }
     return ExternalHandleInfo{
         .handle = reinterpret_cast<ExternalHandleType>(res),
         .streamHandleType = handleInfo->streamHandleType,
@@ -2706,7 +2710,10 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
                     "allocationSize=%" PRIu64 ", memoryTypeIndex=%u",
                     string_VkResult(mapRes), static_cast<int>(mapRes),
                     static_cast<uint64_t>(allocInfo.allocationSize), allocInfo.memoryTypeIndex);
+                // Ensure the allocated VkDeviceMemory is freed before releasing any underlying
+                // host-allocation view below.
                 allocationAttempts.push_back(info->memory);
+                info->memory = VK_NULL_HANDLE;
                 break;
             }
         }
@@ -3002,7 +3009,9 @@ bool VkEmulation::importExternalMemory(VulkanDispatch* vk, VkDevice targetDevice
     auto handleInfo = info->handleInfo;
 
     // Declare structures to ensure they are in scope for pNext
-    VkImportMemoryFdInfoKHR importInfoFd;
+    VkImportMemoryFdInfoKHR importInfoFd = {};
+    importInfoFd.fd = -1;
+    bool ownsImportedFd = false;
     VkImportMemoryHostPointerInfoEXT importInfoHostPtr;
 #ifdef _WIN32
     VkImportMemoryWin32HandleInfoKHR importInfoWin32;
@@ -3017,12 +3026,17 @@ bool VkEmulation::importExternalMemory(VulkanDispatch* vk, VkDevice targetDevice
         case ExternalMemory::Mode::AndroidAHB:
         case ExternalMemory::Mode::OpaqueFd:
         case ExternalMemory::Mode::DmaBuf: {
+            if (!handleInfo) {
+                GFXSTREAM_ERROR("importExternalMemory: external handle info is not available.");
+                return false;
+            }
             auto dupHandle = dupExternalMemory(handleInfo);
             if (!dupHandle) {
                 GFXSTREAM_ERROR(
-                    "importExternalMemory: Failed to duplicate handleInfo.handle: 0x%x, "
-                    "streamHandleType: %d",
-                    handleInfo->handle, handleInfo->streamHandleType);
+                    "importExternalMemory: Failed to duplicate handleInfo.handle: 0x%llx, "
+                    "streamHandleType: %u",
+                    static_cast<unsigned long long>(handleInfo->handle),
+                    handleInfo->streamHandleType);
                 return false;
             }
             importInfoFd = {
@@ -3034,6 +3048,7 @@ bool VkEmulation::importExternalMemory(VulkanDispatch* vk, VkDevice targetDevice
                 static_cast<int>(dupHandle->handle),
             };
             importInfoPtr = &importInfoFd;
+            ownsImportedFd = (dupHandle->streamHandleType != STREAM_HANDLE_TYPE_PLATFORM_AHB);
             break;
         }
 #ifdef _WIN32
@@ -3092,9 +3107,11 @@ bool VkEmulation::importExternalMemory(VulkanDispatch* vk, VkDevice targetDevice
                     ExternalMemory::to_string(mDeviceInfo.externalMemoryMode));
                 return false;
             }
+            // Per VUID-VkMemoryAllocateInfo-pNext-02806, VkMemoryDedicatedAllocateInfo
+            // must not be chained when importing a host pointer.
             importInfoHostPtr = {
                 .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-                .pNext = NULL,
+                .pNext = nullptr,
                 .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
                 .pHostPointer = info->hostAllocationPtr,
             };
@@ -3119,6 +3136,14 @@ bool VkEmulation::importExternalMemory(VulkanDispatch* vk, VkDevice targetDevice
     VkResult res = vk->vkAllocateMemory(targetDevice, &allocInfo, nullptr, out);
 
     if (res != VK_SUCCESS) {
+        // Per Vulkan spec, vkAllocateMemory only transfers FD ownership on VK_SUCCESS.
+#if !defined(_WIN32)
+        if (ownsImportedFd && importInfoFd.fd >= 0) {
+            close(importInfoFd.fd);
+        }
+#else
+        (void)ownsImportedFd;
+#endif
         GFXSTREAM_ERROR("%s: Failed with %s", __func__, string_VkResult(res));
         return false;
     }
@@ -5118,9 +5143,18 @@ int32_t VkEmulation::mapGpaToBufferHandle(uint32_t bufferHandle, uint64_t gpa, u
         return VK_ERROR_MEMORY_MAP_FAILED;
     }
 
-    memoryInfoPtr->gpa = gpa;
-    memoryInfoPtr->pageAlignedHva =
+    uint8_t* const pageAlignedHva =
         reinterpret_cast<uint8_t*>(memoryInfoPtr->mappedPtr) + memoryInfoPtr->bindOffset;
+    if (reinterpret_cast<uintptr_t>(pageAlignedHva) % kPageSize != 0) {
+        GFXSTREAM_ERROR("rcMapGpaToBufferHandle: handle %u mappedPtr=%p + bindOffset=0x%" PRIx64
+                        " is not page-aligned; refusing GPA mapping.",
+                        bufferHandle, memoryInfoPtr->mappedPtr,
+                        static_cast<uint64_t>(memoryInfoPtr->bindOffset));
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+
+    memoryInfoPtr->gpa = gpa;
+    memoryInfoPtr->pageAlignedHva = pageAlignedHva;
 
     size_t rawSize = memoryInfoPtr->size + memoryInfoPtr->pageOffset;
     if (size && size < rawSize) {
@@ -5300,15 +5334,19 @@ bool VkEmulation::setupVkBuffer(uint64_t size, uint32_t bufferHandle, bool vulka
         return false;
     }
 
-    bool isHostVisibleMemory = memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    const bool allocatedHostVisible =
+        (mDeviceInfo.memProps.memoryTypes[res.memory.typeIndex].propertyFlags &
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
 
-    if (isHostVisibleMemory) {
+    if (allocatedHostVisible && res.memory.mappedPtr == nullptr) {
         VkResult mapMemoryRes = vk->vkMapMemory(mDevice, res.memory.memory, 0, res.memory.size, {},
                                                 &res.memory.mappedPtr);
 
         if (mapMemoryRes != VK_SUCCESS) {
-            GFXSTREAM_ERROR("Failed to map image memory. Error: %s\n",
-                            string_VkResult(mapMemoryRes));
+            GFXSTREAM_ERROR("Failed to map buffer %u memory (size=%" PRIu64 "): %s", bufferHandle,
+                            static_cast<uint64_t>(res.memory.size), string_VkResult(mapMemoryRes));
+            vk->vkDestroyBuffer(mDevice, res.buffer, nullptr);
+            freeExternalMemoryLocked(vk, &res.memory);
             return false;
         }
     }
