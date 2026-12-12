@@ -678,6 +678,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     std::optional<VulkanInfo> getColorBufferVulkanInfo(HandleType colorBufferHandle);
     std::optional<VulkanInfo> getBufferVulkanInfo(HandleType bufferHandle);
     std::optional<bool> isColorBufferLinearTiling(HandleType colorBufferHandle);
+    std::optional<uint64_t> getVulkanAllocationSize(HandleType handle, bool isColorBuffer);
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     // Retrieves the color buffer handle associated with |p_surface|.
@@ -5405,6 +5406,22 @@ std::optional<bool> FrameBuffer::Impl::isColorBufferLinearTiling(HandleType colo
     return *tiling == VK_IMAGE_TILING_LINEAR || *tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
 }
 
+std::optional<uint64_t> FrameBuffer::Impl::getVulkanAllocationSize(HandleType handle,
+                                                                   bool isColorBuffer) {
+    if (!m_emulationVk) {
+        return std::nullopt;
+    }
+    VkDeviceSize size = 0;
+    const bool found =
+        isColorBuffer
+            ? m_emulationVk->getColorBufferAllocationInfo(handle, &size, nullptr, nullptr, nullptr)
+            : m_emulationVk->getBufferAllocationInfo(handle, &size, nullptr, nullptr);
+    if (!found || size == 0) {
+        return std::nullopt;
+    }
+    return static_cast<uint64_t>(size);
+}
+
 std::optional<VulkanInfo> FrameBuffer::Impl::getBufferVulkanInfo(HandleType bufferHandle) {
     if (!m_emulationVk) {
         return std::nullopt;
@@ -6551,6 +6568,11 @@ std::optional<VulkanInfo> FrameBuffer::getColorBufferVulkanInfo(HandleType color
 
 std::optional<bool> FrameBuffer::isColorBufferLinearTiling(HandleType colorBufferHandle) {
     return mImpl->isColorBufferLinearTiling(colorBufferHandle);
+}
+
+std::optional<uint64_t> FrameBuffer::getVulkanAllocationSize(HandleType handle,
+                                                             bool isColorBuffer) {
+    return mImpl->getVulkanAllocationSize(handle, isColorBuffer);
 }
 
 std::optional<VulkanInfo> FrameBuffer::getBufferVulkanInfo(HandleType bufferHandle) {

@@ -104,6 +104,11 @@ class VirtioGpuResource {
     ///   ColorBuffer without a Vulkan image.
     int GetModifier(uint64_t* outModifier) const;
 
+    /// Reports the size of the Vulkan allocation backing a COLOR_BUFFER or BUFFER resource.
+    /// @return 0 on success; -EINVAL for a null |outSize|, another resource type, or a resource
+    ///   without a Vulkan allocation.
+    int GetAllocationSize(uint64_t* outSize) const;
+
     int GetCaching(uint32_t* outHvaCaching) const;
 
     void SetHostPipe(std::shared_ptr<VirtioGpuPipe> pipe) { mHostPipe = pipe; }

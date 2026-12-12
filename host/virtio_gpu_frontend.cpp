@@ -984,6 +984,15 @@ int VirtioGpuFrontend::getResourceModifier(uint32_t resourceId, uint64_t* modifi
     return resourceIt->second.GetModifier(modifier);
 }
 
+int VirtioGpuFrontend::getResourceAllocationSize(uint32_t resourceId, uint64_t* size) {
+    auto resourceIt = mResources.find(resourceId);
+    if (resourceIt == mResources.end()) {
+        GFXSTREAM_ERROR("Failed to get allocation size: failed to find resource %u.", resourceId);
+        return -EINVAL;
+    }
+    return resourceIt->second.GetAllocationSize(size);
+}
+
 int VirtioGpuFrontend::destroyVirtioGpuObjects() {
     {
         std::vector<VirtioGpuResourceId> resourceIds;

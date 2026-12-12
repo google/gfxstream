@@ -472,6 +472,10 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     /// Returns whether ColorBuffer |colorBufferHandle|'s Vulkan image uses linear tiling, or
     /// std::nullopt if Vulkan emulation is disabled or the ColorBuffer has no Vulkan image.
     std::optional<bool> isColorBufferLinearTiling(HandleType colorBufferHandle);
+    /// Returns the size of the Vulkan memory allocation backing ColorBuffer (when
+    /// |isColorBuffer|) or Buffer |handle|, or std::nullopt if Vulkan emulation is disabled or
+    /// the resource has no Vulkan allocation.
+    std::optional<uint64_t> getVulkanAllocationSize(HandleType handle, bool isColorBuffer);
 
     bool hasEmulationGl() const;
     bool hasEmulationVk() const;

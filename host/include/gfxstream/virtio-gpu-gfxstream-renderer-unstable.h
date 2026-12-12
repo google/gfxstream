@@ -141,6 +141,13 @@ VG_EXPORT int stream_renderer_export_fence(uint64_t fence_id,
 // unknown or not a ColorBuffer, or it has no Vulkan image.
 VG_EXPORT int stream_renderer_resource_get_modifier(uint32_t res_handle, uint64_t* modifier);
 
+// Reports the size in bytes of the host memory allocation backing 3D ColorBuffer or Buffer
+// resource |res_handle|, which is the stream_renderer_import_data::size to use when importing a
+// handle from stream_renderer_export_blob() in another process. Returns 0 on success, or -EINVAL
+// if |size| is null, the resource is unknown or not a ColorBuffer/Buffer, or it has no Vulkan
+// allocation.
+VG_EXPORT int stream_renderer_resource_get_allocation_size(uint32_t res_handle, uint64_t* size);
+
 struct GfxstreamMetrics {
     uint32_t render_thread_count;
 };
