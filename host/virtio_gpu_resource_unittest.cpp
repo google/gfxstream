@@ -20,7 +20,12 @@
 #include <memory>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -321,7 +326,30 @@ TEST(VirtioGpuFrontendImportResourceTest, ValidatesImportArgumentsAndHandlesExis
     };
     ASSERT_EQ(frontend.createResource(&createArgs, nullptr, 0), 0);
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    // Importing an already-existing resource without STREAM_RENDERER_IMPORT_FLAG_RESOURCE_EXISTS
+    // succeeds (returns 0) and closes the transferred Win32 HANDLE.
+    HANDLE eventHandle = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    ASSERT_NE(eventHandle, nullptr);
+
+    struct stream_renderer_handle transferredHandle = {
+        .os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(eventHandle)),
+        .handle_type = STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32,
+    };
+    EXPECT_EQ(frontend.importResource(1, &transferredHandle, &dummyData), 0);
+    DWORD handleFlags = 0;
+    EXPECT_EQ(GetHandleInformation(eventHandle, &handleFlags), 0);
+
+    HANDLE shmHandle =
+        CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, nullptr);
+    ASSERT_NE(shmHandle, nullptr);
+    struct stream_renderer_handle transferredShmHandle = {
+        .os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(shmHandle)),
+        .handle_type = STREAM_HANDLE_TYPE_MEM_SHM,
+    };
+    EXPECT_EQ(frontend.importResource(1, &transferredShmHandle, &dummyData), 0);
+    EXPECT_EQ(GetHandleInformation(shmHandle, &handleFlags), 0);
+#else
     // Importing an already-existing resource without STREAM_RENDERER_IMPORT_FLAG_RESOURCE_EXISTS
     // succeeds (returns 0) and closes the transferred file descriptor.
     int pipeFds[2] = {-1, -1};
@@ -334,6 +362,18 @@ TEST(VirtioGpuFrontendImportResourceTest, ValidatesImportArgumentsAndHandlesExis
     };
     EXPECT_EQ(frontend.importResource(1, &transferredHandle, &dummyData), 0);
     EXPECT_EQ(fcntl(pipeFds[0], F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+
+    int shmPipeFds[2] = {-1, -1};
+    ASSERT_EQ(pipe(shmPipeFds), 0);
+    close(shmPipeFds[1]);
+
+    struct stream_renderer_handle transferredShmHandle = {
+        .os_handle = shmPipeFds[0],
+        .handle_type = STREAM_HANDLE_TYPE_MEM_SHM,
+    };
+    EXPECT_EQ(frontend.importResource(1, &transferredShmHandle, &dummyData), 0);
+    EXPECT_EQ(fcntl(shmPipeFds[0], F_GETFD), -1);
     EXPECT_EQ(errno, EBADF);
 #endif
 }
