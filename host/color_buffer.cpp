@@ -17,6 +17,9 @@
 #if GFXSTREAM_ENABLE_HOST_GLES
 #include "host/gl/emulation_gl.h"
 #endif
+#include <cinttypes>
+#include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -24,9 +27,9 @@
 #include "frame_buffer.h"
 #include "gfxstream/common/logging.h"
 #include "gfxstream/host/gfxstream_format.h"
+#include "gfxstream/host/guest_operations.h"
 #include "vulkan/color_buffer_vk.h"
 #include "vulkan/vk_common_operations.h"
-#include <cinttypes>
 
 namespace gfxstream {
 namespace host {
@@ -37,13 +40,12 @@ using gl::ColorBufferGl;
 #endif
 using vk::ColorBufferVk;
 
-// ColorBufferVk natively supports YUV images. However, ColorBufferGl
-// needs to emulate YUV support by having an underlying RGBA texture
-// and adding in additional YUV<->RGBA conversions when needed. The
-// memory should not be shared between the VK YUV image and the GL RGBA
-// texture.
+// ColorBufferVk natively supports YUV images while ColorBufferGl emulates YUV
+// with an RGBA texture + conversions. ColorBufferVk also promotes 3-bpp
+// R8G8B8_UNORM to 4-bpp R8G8B8A8_UNORM while ColorBufferGl allocates 3-bpp
+// GL_RGB8. Neither layout can be shared directly via glTexStorageMem2DEXT().
 bool shouldAttemptExternalMemorySharing(GfxstreamFormat format) {
-    return !gfxstream::host::IsYuvFormat(format);
+    return !gfxstream::host::IsYuvFormat(format) && format != GfxstreamFormat::R8G8B8_UNORM;
 }
 
 // ColorBufferGl::importMemory() only imports GL_HANDLE_TYPE_OPAQUE_WIN32_EXT on
@@ -56,6 +58,182 @@ bool isGlImportableExternalHandleType(uint32_t streamHandleType) {
 #endif
 }
 
+// Converts 4-bpp RGBA bytes (promoted by VkEmulation for R8G8B8_UNORM, or uploaded by legacy
+// API 33-35 ranchu gralloc RGBX_8888 callers) to tightly packed 3-bpp RGB bytes.
+bool maybeConvertVkRgbaToGlRgb(GfxstreamFormat format, uint32_t width, uint32_t height,
+                               const void* srcBytes, size_t srcSize, std::vector<uint8_t>* outRgb) {
+    if (format != GfxstreamFormat::R8G8B8_UNORM) {
+        return false;
+    }
+    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (srcSize != pixelCount * 4) {
+        return false;
+    }
+    outRgb->resize(pixelCount * 3);
+    const auto* src = static_cast<const uint8_t*>(srcBytes);
+    uint8_t* dst = outRgb->data();
+    for (size_t i = 0; i < pixelCount; ++i) {
+        dst[i * 3 + 0] = src[i * 4 + 0];
+        dst[i * 3 + 1] = src[i * 4 + 1];
+        dst[i * 3 + 2] = src[i * 4 + 2];
+    }
+    return true;
+}
+
+struct YuvLayout {
+    uint32_t planeCount = 0;  // 2 (semi-planar) or 3 (planar)
+    size_t cHeight = 0;       // height / 2 for 4:2:0, height for 4:2:2 (P210)
+    size_t yRowBytes = 0;
+    size_t cRowBytes = 0;
+    size_t yStrideBytes = 0;
+    size_t cStrideBytes = 0;
+    size_t yOffset = 0;
+    size_t c1Offset = 0;
+    size_t c2Offset = 0;  // unused when planeCount == 2
+    size_t totalBytes = 0;
+};
+
+// Computes caller/GL (YUVConverter::getYUVOffsets / packed semi-planar) and Vulkan
+// (getFormatTransferInfo) byte layouts for YUV formats (3-plane YV12/YV21 and 2-plane
+// NV12/NV21/P010/P210). Returns true iff the caller/GL and Vulkan row strides differ and
+// repacking is required (YV12 under goldfish gralloc, YV21 under minigbm, or odd-width
+// NV12/NV21/P010/P210 where Vulkan aligns width to 2 pixels).
+// Note: Vulkan VkSamplerYcbcrConversion already applies B<->R chroma swizzling for VU formats
+// (YV12, NV21, P010) via vk_utils.cpp, so plane/chroma ordering matches YUVConverter and is
+// preserved.
+bool getYuvLayouts(GfxstreamFormat format, uint32_t width, uint32_t height, YuvLayout* glLayout,
+                   YuvLayout* vkLayout) {
+    auto alignUp = [](size_t value, size_t alignment) -> size_t {
+        return ((value + alignment - 1) / alignment) * alignment;
+    };
+
+    if (format == GfxstreamFormat::YV12 || format == GfxstreamFormat::YV21) {
+        const size_t cHeight = static_cast<size_t>(height) / 2;
+        const bool isMinigbm = (get_gfxstream_guest_android_gralloc() == MINIGBM);
+        const size_t yRowBytes = width;
+        const size_t cRowBytes = static_cast<size_t>(width) / 2;
+
+        size_t glYStride = width;
+        size_t glCStride = cRowBytes;
+        if (format == GfxstreamFormat::YV12) {
+            glYStride = alignUp(width, isMinigbm ? 32 : 16);
+            glCStride = alignUp(glYStride / 2, 16);
+        }
+        const size_t glYSize = glYStride * height;
+        const size_t glCSize = glCStride * cHeight;
+        *glLayout = {
+            .planeCount = 3,
+            .cHeight = cHeight,
+            .yRowBytes = yRowBytes,
+            .cRowBytes = cRowBytes,
+            .yStrideBytes = glYStride,
+            .cStrideBytes = glCStride,
+            .yOffset = 0,
+            .c1Offset = glYSize,
+            .c2Offset = glYSize + glCSize,
+            .totalBytes = glYSize + 2 * glCSize,
+        };
+
+        const size_t vkYStride = isMinigbm ? alignUp(width, 32) : width;
+        const size_t vkCStride = vkYStride / 2;
+        const size_t vkYSize = vkYStride * height;
+        const size_t vkCSize = vkCStride * cHeight;
+        *vkLayout = {
+            .planeCount = 3,
+            .cHeight = cHeight,
+            .yRowBytes = yRowBytes,
+            .cRowBytes = cRowBytes,
+            .yStrideBytes = vkYStride,
+            .cStrideBytes = vkCStride,
+            .yOffset = 0,
+            .c1Offset = vkYSize,
+            .c2Offset = vkYSize + vkCSize,
+            .totalBytes = vkYSize + 2 * vkCSize,
+        };
+        return glYStride != vkYStride || glCStride != vkCStride;
+    }
+
+    if (format == GfxstreamFormat::NV12 || format == GfxstreamFormat::NV21 ||
+        format == GfxstreamFormat::P010 || format == GfxstreamFormat::P210) {
+        const size_t cHeight =
+            (format == GfxstreamFormat::P210) ? height : (static_cast<size_t>(height) / 2);
+        const size_t yBpp =
+            (format == GfxstreamFormat::P010 || format == GfxstreamFormat::P210) ? 2 : 1;
+        const size_t uvPairBytes = yBpp * 2;
+        const size_t yRowBytes = static_cast<size_t>(width) * yBpp;
+        const size_t cRowBytes = (static_cast<size_t>(width) / 2) * uvPairBytes;
+
+        const size_t glYStride = yRowBytes;
+        const size_t glCStride = cRowBytes;
+        const size_t glYSize = glYStride * height;
+        const size_t glCSize = glCStride * cHeight;
+        *glLayout = {
+            .planeCount = 2,
+            .cHeight = cHeight,
+            .yRowBytes = yRowBytes,
+            .cRowBytes = cRowBytes,
+            .yStrideBytes = glYStride,
+            .cStrideBytes = glCStride,
+            .yOffset = 0,
+            .c1Offset = glYSize,
+            .c2Offset = 0,
+            .totalBytes = glYSize + glCSize,
+        };
+
+        const size_t vkAlignedW = alignUp(width, 2);
+        const size_t vkYStride = vkAlignedW * yBpp;
+        const size_t vkCStride = (vkAlignedW / 2) * uvPairBytes;
+        const size_t vkYSize = vkYStride * height;
+        const size_t vkCSize = vkCStride * cHeight;
+        *vkLayout = {
+            .planeCount = 2,
+            .cHeight = cHeight,
+            .yRowBytes = yRowBytes,
+            .cRowBytes = cRowBytes,
+            .yStrideBytes = vkYStride,
+            .cStrideBytes = vkCStride,
+            .yOffset = 0,
+            .c1Offset = vkYSize,
+            .c2Offset = 0,
+            .totalBytes = vkYSize + vkCSize,
+        };
+        return glYStride != vkYStride || glCStride != vkCStride;
+    }
+
+    return false;
+}
+
+bool repackYuv(uint32_t height, const YuvLayout& srcLayout, const void* srcBytes, size_t srcSize,
+               const YuvLayout& dstLayout, std::vector<uint8_t>* outDst) {
+    if (srcLayout.planeCount != dstLayout.planeCount ||
+        (srcLayout.planeCount != 2 && srcLayout.planeCount != 3) ||
+        srcLayout.cHeight != dstLayout.cHeight || srcSize < srcLayout.totalBytes ||
+        srcLayout.yRowBytes > srcLayout.yStrideBytes ||
+        srcLayout.yRowBytes > dstLayout.yStrideBytes ||
+        srcLayout.cRowBytes > srcLayout.cStrideBytes ||
+        srcLayout.cRowBytes > dstLayout.cStrideBytes) {
+        return false;
+    }
+    const auto* src = static_cast<const uint8_t*>(srcBytes);
+    outDst->assign(dstLayout.totalBytes, 0);
+    uint8_t* dst = outDst->data();
+
+    for (size_t row = 0; row < height; ++row) {
+        std::memcpy(dst + dstLayout.yOffset + row * dstLayout.yStrideBytes,
+                    src + srcLayout.yOffset + row * srcLayout.yStrideBytes, srcLayout.yRowBytes);
+    }
+    for (size_t row = 0; row < srcLayout.cHeight; ++row) {
+        std::memcpy(dst + dstLayout.c1Offset + row * dstLayout.cStrideBytes,
+                    src + srcLayout.c1Offset + row * srcLayout.cStrideBytes, srcLayout.cRowBytes);
+        if (srcLayout.planeCount == 3) {
+            std::memcpy(dst + dstLayout.c2Offset + row * dstLayout.cStrideBytes,
+                        src + srcLayout.c2Offset + row * srcLayout.cStrideBytes,
+                        srcLayout.cRowBytes);
+        }
+    }
+    return true;
+}
+
 #if GFXSTREAM_ENABLE_HOST_GLES
 // YUVConverter::getYUVOffsets() only implements NV12, YV12, YV21, and P010; NV21 and P210 hit
 // GFXSTREAM_FATAL in ColorBufferGl::getRequiredDataSize()/replaceContents()/readContents() and
@@ -63,6 +241,31 @@ bool isGlImportableExternalHandleType(uint32_t streamHandleType) {
 // continues advertising VIRGL_FORMAT_P210 for Vulkan-backed resources.
 bool supportsColorBufferGlByteSync(GfxstreamFormat format) {
     return format != GfxstreamFormat::NV21 && format != GfxstreamFormat::P210;
+}
+
+enum class LayoutConvertStatus {
+    NotNeeded,
+    Converted,
+    Error,
+};
+
+LayoutConvertStatus maybeConvertVkToGlBytes(GfxstreamFormat format, uint32_t width, uint32_t height,
+                                            const void* srcBytes, size_t srcSize,
+                                            std::vector<uint8_t>* outGlBytes,
+                                            size_t* outExpectedBytes) {
+    *outExpectedBytes = 0;
+    if (maybeConvertVkRgbaToGlRgb(format, width, height, srcBytes, srcSize, outGlBytes)) {
+        return LayoutConvertStatus::Converted;
+    }
+    YuvLayout glLayout{};
+    YuvLayout vkLayout{};
+    if (getYuvLayouts(format, width, height, &glLayout, &vkLayout)) {
+        *outExpectedBytes = vkLayout.totalBytes;
+        return repackYuv(height, vkLayout, srcBytes, srcSize, glLayout, outGlBytes)
+                   ? LayoutConvertStatus::Converted
+                   : LayoutConvertStatus::Error;
+    }
+    return LayoutConvertStatus::NotNeeded;
 }
 #endif
 
@@ -141,6 +344,8 @@ class ColorBuffer::Impl : public LazySnapshotObj<ColorBuffer::Impl> {
     Impl(HandleType, uint32_t width, uint32_t height, GfxstreamFormat format);
 
     bool isCrossProcessSharedLocked() const { return mImportedFromVk || mExportedCrossProcess; }
+    bool readYuvFromVk(int x, int y, int width, int height, void* outPixels,
+                       uint64_t outPixelsSize);
     bool flushFromGlLocked();
     bool flushFromVkLocked();
     bool flushFromVkBytesLocked(const void* bytes, size_t bytesSize);
@@ -228,6 +433,13 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::create(
     }
 
 #if GFXSTREAM_ENABLE_HOST_GLES
+    if (colorBuffer->mColorBufferGl && colorBuffer->mColorBufferVk &&
+        format == GfxstreamFormat::R8G8B8_UNORM) {
+        // Prevent ColorBufferGl::subUpdate() from reformatting the GL texture away from
+        // R8G8B8_UNORM while ColorBufferVk owns the canonical 3-bpp format.
+        colorBuffer->mColorBufferGl->disableFormatCheck();
+    }
+
     bool vkSnapshotEnabled = emulationVk && emulationVk->getFeatures().VulkanSnapshots.enabled();
 
     if ((!stream || vkSnapshotEnabled) && colorBuffer->mColorBufferGl &&
@@ -324,22 +536,29 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::import(
                 "ColorBuffer::import(%u): failed to initialize ColorBufferGl; using Vulkan-only "
                 "backing.",
                 handle);
-        } else if (shouldAttemptExternalMemorySharing(format) &&
-                   isGlImportableExternalHandleType(importHandle->handle_type) &&
-                   emulationGl->isGlesVulkanInteropSupported() &&
-                   emulationVk->isGlInteropSupported()) {
-            auto memoryExport = emulationVk->exportColorBufferMemory(handle);
-            if (memoryExport) {
-                if (!isGlImportableExternalHandleType(memoryExport->handleInfo.streamHandleType)) {
-                    (void)memoryExport->handleInfo.toBlobDescriptorValue();
-                } else if (colorBuffer->mColorBufferGl->importMemory(
-                               memoryExport->handleInfo.toManagedDescriptor(), memoryExport->size,
-                               memoryExport->dedicatedAllocation, memoryExport->linearTiling,
-                               /*preserveContents=*/false)) {
-                    colorBuffer->mGlAndVkAreSharingExternalMemory = true;
-                    emulationVk->setColorBufferGlExported(handle, true);
-                } else {
-                    GFXSTREAM_ERROR("Failed to import memory to ColorBufferGl:%d", handle);
+        } else {
+            if (format == GfxstreamFormat::R8G8B8_UNORM) {
+                colorBuffer->mColorBufferGl->disableFormatCheck();
+            }
+            if (shouldAttemptExternalMemorySharing(format) &&
+                isGlImportableExternalHandleType(importHandle->handle_type) &&
+                emulationGl->isGlesVulkanInteropSupported() &&
+                emulationVk->isGlInteropSupported()) {
+                auto memoryExport = emulationVk->exportColorBufferMemory(handle);
+                if (memoryExport) {
+                    if (!isGlImportableExternalHandleType(
+                            memoryExport->handleInfo.streamHandleType)) {
+                        (void)memoryExport->handleInfo.toBlobDescriptorValue();
+                    } else if (colorBuffer->mColorBufferGl->importMemory(
+                                   memoryExport->handleInfo.toManagedDescriptor(),
+                                   memoryExport->size, memoryExport->dedicatedAllocation,
+                                   memoryExport->linearTiling,
+                                   /*preserveContents=*/false)) {
+                        colorBuffer->mGlAndVkAreSharingExternalMemory = true;
+                        emulationVk->setColorBufferGlExported(handle, true);
+                    } else {
+                        GFXSTREAM_ERROR("Failed to import memory to ColorBufferGl:%d", handle);
+                    }
                 }
             }
         }
@@ -452,6 +671,47 @@ bool ColorBuffer::Impl::readToBytes(int x, int y, int width, int height,
 #endif
 
     if (mColorBufferVk) {
+        if (mFormat == GfxstreamFormat::R8G8B8_UNORM &&
+            pixelsFormat == GfxstreamFormat::R8G8B8_UNORM && width > 0 && height > 0 && x == 0 &&
+            y == 0 && static_cast<uint32_t>(width) == mWidth &&
+            static_cast<uint32_t>(height) == mHeight) {
+            const uint64_t pixelCount =
+                static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+            if (pixelCount > std::numeric_limits<size_t>::max() / 4) {
+                GFXSTREAM_ERROR("ColorBuffer:%u RGB8 readback size overflow (%dx%d).", mHandle,
+                                width, height);
+                return false;
+            }
+            const uint64_t rgbSize = pixelCount * 3;
+            if (outPixelsSize < rgbSize) {
+                GFXSTREAM_ERROR("ColorBuffer:%u RGB8 readback buffer too small: required %" PRIu64
+                                " bytes, actual %" PRIu64 " bytes.",
+                                mHandle, rgbSize, outPixelsSize);
+                return false;
+            }
+            std::vector<uint8_t> vkBytes;
+            if (!mColorBufferVk->readToBytes(&vkBytes)) {
+                return false;
+            }
+            if (vkBytes.size() == rgbSize) {
+                std::memcpy(outPixels, vkBytes.data(), static_cast<size_t>(rgbSize));
+                return true;
+            }
+            std::vector<uint8_t> packedRgb;
+            if (maybeConvertVkRgbaToGlRgb(mFormat, mWidth, mHeight, vkBytes.data(), vkBytes.size(),
+                                          &packedRgb)) {
+                std::memcpy(outPixels, packedRgb.data(), packedRgb.size());
+                return true;
+            }
+            GFXSTREAM_ERROR(
+                "ColorBuffer:%u RGB8 readback returned unexpected VK size: got %zu bytes, "
+                "expected %" PRIu64 " or %" PRIu64 " bytes.",
+                mHandle, vkBytes.size(), rgbSize, pixelCount * 4);
+            return false;
+        }
+        if (gfxstream::host::IsYuvFormat(mFormat)) {
+            return readYuvFromVk(x, y, width, height, outPixels, outPixelsSize);
+        }
         return mColorBufferVk->readToBytes(x, y, width, height, outPixels, outPixelsSize);
     }
 
@@ -488,6 +748,41 @@ void ColorBuffer::Impl::readToBytesScaled(
     GFXSTREAM_FATAL("%s: No ColorBuffer impl", __func__);
 }
 
+bool ColorBuffer::Impl::readYuvFromVk(int x, int y, int width, int height, void* outPixels,
+                                      uint64_t outPixelsSize) {
+    YuvLayout glLayout{};
+    YuvLayout vkLayout{};
+    if (getYuvLayouts(mFormat, mWidth, mHeight, &glLayout, &vkLayout)) {
+        if (x != 0 || y != 0 || width != static_cast<int>(mWidth) ||
+            height != static_cast<int>(mHeight)) {
+            GFXSTREAM_ERROR(
+                "Failed to read YUV ColorBuffer:%u (%ux%u): unhandled subrect (%d,%d %dx%d).",
+                mHandle, mWidth, mHeight, x, y, width, height);
+            return false;
+        }
+        if (outPixelsSize < glLayout.totalBytes) {
+            GFXSTREAM_ERROR(
+                "Failed to read YUV ColorBuffer:%u: output buffer too small (required %zu, "
+                "actual %" PRIu64 ").",
+                mHandle, glLayout.totalBytes, outPixelsSize);
+            return false;
+        }
+        std::vector<uint8_t> vkBytes;
+        if (!mColorBufferVk->readToBytes(&vkBytes)) {
+            return false;
+        }
+        std::vector<uint8_t> glBytes;
+        if (!repackYuv(mHeight, vkLayout, vkBytes.data(), vkBytes.size(), glLayout, &glBytes)) {
+            GFXSTREAM_ERROR("Failed to repack YUV ColorBuffer:%u from Vulkan layout (%zu bytes).",
+                            mHandle, vkBytes.size());
+            return false;
+        }
+        std::memcpy(outPixels, glBytes.data(), glBytes.size());
+        return true;
+    }
+    return mColorBufferVk->readToBytes(x, y, width, height, outPixels, outPixelsSize);
+}
+
 bool ColorBuffer::Impl::readYuvToBytes(int x, int y, int width, int height, void* outPixels,
                                        uint32_t outPixelsSize) {
     touch();
@@ -497,7 +792,7 @@ bool ColorBuffer::Impl::readYuvToBytes(int x, int y, int width, int height, void
         std::lock_guard<std::mutex> lock(mSyncMutex);
         if (!mColorBufferGl->canReadYuvContents()) {
             if (mColorBufferVk && mHasVkImageBacking && !mGlTexDirty) {
-                return mColorBufferVk->readToBytes(x, y, width, height, outPixels, outPixelsSize);
+                return readYuvFromVk(x, y, width, height, outPixels, outPixelsSize);
             }
             GFXSTREAM_ERROR(
                 "Failed to read YUV ColorBuffer:%d: glGetTexImage is unavailable and GL backing "
@@ -516,7 +811,7 @@ bool ColorBuffer::Impl::readYuvToBytes(int x, int y, int width, int height, void
 #endif
 
     if (mColorBufferVk) {
-        return mColorBufferVk->readToBytes(x, y, width, height, outPixels, outPixelsSize);
+        return readYuvFromVk(x, y, width, height, outPixels, outPixelsSize);
     }
 
     GFXSTREAM_FATAL("%s: No ColorBuffer impl", __func__);
@@ -533,12 +828,109 @@ bool ColorBuffer::Impl::updateFromBytes(int x, int y, int width, int height,
         return false;
     }
 
+    // Legacy API 33-35 ranchu gralloc allocates RGBX_8888 as R8G8B8_UNORM (GL_RGB8) but uploads
+    // R8G8B8A8_UNORM (GL_RGBA). Pack 4-bpp RGBA updates to 3-bpp RGB for both GL+Vk (where
+    // ColorBufferGl::disableFormatCheck() keeps GL_RGB8) and Vulkan-only ColorBuffers (where
+    // VkEmulation::updateColorBufferFromBytesLocked() expects 3-bpp RGB before expanding to RGBA).
+    std::vector<uint8_t> packedRgb;
+    if (mColorBufferVk && mFormat == GfxstreamFormat::R8G8B8_UNORM &&
+        pixelsFormat == GfxstreamFormat::R8G8B8A8_UNORM) {
+        if (x < 0 || y < 0 || width <= 0 || height <= 0 ||
+            static_cast<uint64_t>(x) + static_cast<uint64_t>(width) > mWidth ||
+            static_cast<uint64_t>(y) + static_cast<uint64_t>(height) > mHeight) {
+            GFXSTREAM_ERROR(
+                "Failed to update R8G8B8 ColorBuffer:%u: rect (%d,%d %dx%d) out of bounds for "
+                "%ux%u.",
+                mHandle, x, y, width, height, mWidth, mHeight);
+            return false;
+        }
+        const uint64_t pixelCount = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+        if (pixelCount > std::numeric_limits<size_t>::max() / 4) {
+            GFXSTREAM_ERROR("Failed to update R8G8B8 ColorBuffer:%u: rect size overflow.", mHandle);
+            return false;
+        }
+        const size_t requiredRgbaBytes = static_cast<size_t>(pixelCount * 4);
+        if (pixelsSize.has_value() && *pixelsSize < requiredRgbaBytes) {
+            GFXSTREAM_ERROR(
+                "Failed to update R8G8B8 ColorBuffer:%u: RGBA input buffer size %zu is smaller "
+                "than required %zu bytes.",
+                mHandle, *pixelsSize, requiredRgbaBytes);
+            return false;
+        }
+        if (!maybeConvertVkRgbaToGlRgb(GfxstreamFormat::R8G8B8_UNORM, static_cast<uint32_t>(width),
+                                       static_cast<uint32_t>(height), pixels, requiredRgbaBytes,
+                                       &packedRgb)) {
+            return false;
+        }
+        pixelsFormat = GfxstreamFormat::R8G8B8_UNORM;
+        pixels = packedRgb.data();
+        pixelsSize = packedRgb.size();
+    }
+
     const bool isPartialUpdate = x != 0 || y != 0 || width != static_cast<int>(mWidth) ||
                                  height != static_cast<int>(mHeight);
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     if (mColorBufferGl && (supportsColorBufferGlByteSync(mFormat) || !mColorBufferVk)) {
         std::lock_guard<std::mutex> lock(mSyncMutex);
+        const bool cannotReadYuvGl = !mColorBufferGl->canReadYuvContents();
+        // Legacy goldfish gralloc callers pass R8G8B8A8_UNORM with YUV payloads, relying on
+        // ColorBufferGl::subUpdate() using m_format instead of pixelsFormat.
+        const bool isYuvPayloadFormat =
+            gfxstream::host::IsYuvFormat(mFormat) &&
+            (pixelsFormat == mFormat || pixelsFormat == GfxstreamFormat::R8G8B8A8_UNORM);
+        if (!isPartialUpdate && (isCrossProcessSharedLocked() || cannotReadYuvGl) &&
+            mColorBufferVk && mHasVkImageBacking && !mGlAndVkAreSharingExternalMemory &&
+            isYuvPayloadFormat) {
+            // Update the Vulkan YUV backing directly so full-frame YUV updates never depend on GL
+            // YUV texture readback (glGetTexImage is unavailable on non-ANGLE GLES), both before
+            // and after cross-process export/import.
+            YuvLayout glLayout{};
+            YuvLayout vkLayout{};
+            bool vkRes = false;
+            if (getYuvLayouts(mFormat, mWidth, mHeight, &glLayout, &vkLayout)) {
+                const size_t srcSize = pixelsSize.value_or(glLayout.totalBytes);
+                std::vector<uint8_t> vkBytes;
+                if (!repackYuv(mHeight, glLayout, pixels, srcSize, vkLayout, &vkBytes)) {
+                    GFXSTREAM_ERROR(
+                        "Failed to update YUV ColorBuffer:%u: input buffer size %zu is smaller "
+                        "than required %zu bytes.",
+                        mHandle, srcSize, glLayout.totalBytes);
+                    return false;
+                }
+                vkRes = mColorBufferVk->updateFromBytes(vkBytes);
+            } else {
+                const size_t requiredBytes = mColorBufferGl->getRequiredDataSize();
+                if (pixelsSize.has_value() && *pixelsSize < requiredBytes) {
+                    GFXSTREAM_ERROR(
+                        "Failed to update YUV ColorBuffer:%u: input buffer size %zu is smaller "
+                        "than required %zu bytes.",
+                        mHandle, *pixelsSize, requiredBytes);
+                    return false;
+                }
+                vkRes =
+                    pixelsSize.has_value()
+                        ? mColorBufferVk->updateFromBytes(x, y, width, height, pixels, *pixelsSize)
+                        : mColorBufferVk->updateFromBytes(x, y, width, height, pixels);
+            }
+            if (!vkRes) {
+                return false;
+            }
+            // The full-frame Vulkan write above succeeded, so GL holds nothing newer to flush.
+            mGlTexDirty = false;
+            return mColorBufferGl->subUpdate(x, y, width, height, pixelsFormat, pixels, metadata);
+        }
+        if (mColorBufferVk && mHasVkImageBacking && !mGlAndVkAreSharingExternalMemory &&
+            cannotReadYuvGl) {
+            // Partial or mismatched-format YUV updates on an unshared ColorBuffer would need GL
+            // YUV texture readback to sync back to Vulkan; reject before mutating GL or setting
+            // mGlTexDirty = true so subsequent VK-to-GL syncs and exportBlob() are not stalled.
+            GFXSTREAM_ERROR(
+                "Failed to update YUV ColorBuffer:%d: glGetTexImage is unavailable to sync GL "
+                "changes back to Vulkan.",
+                mHandle);
+            return false;
+        }
         if (!isPartialUpdate && pixelsSize.has_value() && pixelsFormat == mFormat) {
             const size_t requiredBytes = mColorBufferGl->getRequiredDataSize();
             if (*pixelsSize < requiredBytes) {
@@ -564,6 +956,22 @@ bool ColorBuffer::Impl::updateFromBytes(int x, int y, int width, int height,
 #endif
 
     if (mColorBufferVk) {
+        if (!isPartialUpdate && gfxstream::host::IsYuvFormat(mFormat)) {
+            YuvLayout glLayout{};
+            YuvLayout vkLayout{};
+            if (getYuvLayouts(mFormat, mWidth, mHeight, &glLayout, &vkLayout)) {
+                const size_t srcSize = pixelsSize.value_or(glLayout.totalBytes);
+                std::vector<uint8_t> vkBytes;
+                if (!repackYuv(mHeight, glLayout, pixels, srcSize, vkLayout, &vkBytes)) {
+                    GFXSTREAM_ERROR(
+                        "Failed to update YUV ColorBuffer:%u: input buffer size %zu is smaller "
+                        "than required %zu bytes.",
+                        mHandle, srcSize, glLayout.totalBytes);
+                    return false;
+                }
+                return mColorBufferVk->updateFromBytes(vkBytes);
+            }
+        }
         return pixelsSize.has_value()
                    ? mColorBufferVk->updateFromBytes(x, y, width, height, pixels, *pixelsSize)
                    : mColorBufferVk->updateFromBytes(x, y, width, height, pixels);
@@ -674,7 +1082,25 @@ bool ColorBuffer::Impl::flushFromVkLocked() {
     }
 
 #if GFXSTREAM_ENABLE_HOST_GLES
-    if (!mColorBufferGl->replaceContents(contents.data(), contents.size())) {
+    std::vector<uint8_t> convertedGl;
+    const void* uploadData = contents.data();
+    size_t uploadSize = contents.size();
+    size_t expectedBytes = 0;
+    const LayoutConvertStatus convStatus = maybeConvertVkToGlBytes(
+        mFormat, mWidth, mHeight, uploadData, uploadSize, &convertedGl, &expectedBytes);
+    if (convStatus == LayoutConvertStatus::Error) {
+        const std::string fmtStr = ToString(mFormat);
+        GFXSTREAM_ERROR(
+            "Failed to convert VK contents to GL layout for ColorBuffer:%d "
+            "(format=%s, %ux%u, got %zu bytes, expected >= %zu).",
+            mHandle, fmtStr.c_str(), mWidth, mHeight, uploadSize, expectedBytes);
+        return false;
+    }
+    if (convStatus == LayoutConvertStatus::Converted) {
+        uploadData = convertedGl.data();
+        uploadSize = convertedGl.size();
+    }
+    if (!mColorBufferGl->replaceContents(uploadData, uploadSize)) {
         GFXSTREAM_ERROR("Failed to set GL contents for ColorBuffer:%d", mHandle);
         return false;
     }
@@ -696,14 +1122,31 @@ bool ColorBuffer::Impl::flushFromVkBytesLocked(const void* bytes, size_t bytesSi
     if (mGlAndVkAreSharingExternalMemory) {
         return true;
     }
-
 #if GFXSTREAM_ENABLE_HOST_GLES
     if (!supportsColorBufferGlByteSync(mFormat)) {
         mGlTexDirty = false;
         return true;
     }
     if (mColorBufferGl) {
-        if (!mColorBufferGl->replaceContents(bytes, bytesSize)) {
+        std::vector<uint8_t> convertedGl;
+        const void* uploadData = bytes;
+        size_t uploadSize = bytesSize;
+        size_t expectedBytes = 0;
+        const LayoutConvertStatus convStatus = maybeConvertVkToGlBytes(
+            mFormat, mWidth, mHeight, uploadData, uploadSize, &convertedGl, &expectedBytes);
+        if (convStatus == LayoutConvertStatus::Error) {
+            const std::string fmtStr = ToString(mFormat);
+            GFXSTREAM_ERROR(
+                "Failed to convert VK bytes to GL layout for ColorBuffer:%d "
+                "(format=%s, %ux%u, got %zu bytes, expected >= %zu).",
+                mHandle, fmtStr.c_str(), mWidth, mHeight, uploadSize, expectedBytes);
+            return false;
+        }
+        if (convStatus == LayoutConvertStatus::Converted) {
+            uploadData = convertedGl.data();
+            uploadSize = convertedGl.size();
+        }
+        if (!mColorBufferGl->replaceContents(uploadData, uploadSize)) {
             GFXSTREAM_ERROR("Failed to update ColorBuffer:%d GL backing from VK bytes.", mHandle);
             return false;
         }
@@ -768,7 +1211,21 @@ bool ColorBuffer::Impl::invalidateForVkLocked() {
         return false;
     }
 
-    if (!mColorBufferVk->updateFromBytes(contents)) {
+    YuvLayout glLayout{};
+    YuvLayout vkLayout{};
+    std::vector<uint8_t> vkContents;
+    if (getYuvLayouts(mFormat, mWidth, mHeight, &glLayout, &vkLayout)) {
+        if (!repackYuv(mHeight, glLayout, contents.data(), contents.size(), vkLayout,
+                       &vkContents)) {
+            const std::string fmtStr = ToString(mFormat);
+            GFXSTREAM_ERROR(
+                "Failed to repack GL contents to VK layout for ColorBuffer:%d "
+                "(format=%s, %ux%u, got %zu bytes, expected >= %zu).",
+                mHandle, fmtStr.c_str(), mWidth, mHeight, contents.size(), glLayout.totalBytes);
+            return false;
+        }
+    }
+    if (!mColorBufferVk->updateFromBytes(vkContents.empty() ? contents : vkContents)) {
         GFXSTREAM_ERROR("Failed to set VK contents for ColorBuffer:%d", mHandle);
         return false;
     }

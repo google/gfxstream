@@ -6933,6 +6933,78 @@ TEST_F(FrameBufferGuestVulkanOnlyTest, PostCallbackDeliversRgbaAndBgraFromColorB
     mFb->closeColorBuffer(rgbaCb);
 }
 
+TEST_F(FrameBufferGuestVulkanOnlyTest, Rgb8AcceptsRgbaUpdateAndOddNv21RepacksLayouts) {
+    constexpr uint32_t kWidth = 15;
+    constexpr uint32_t kHeight = 16;
+    ASSERT_TRUE(initFrameBuffer(kWidth, kHeight));
+    EXPECT_FALSE(mFb->hasEmulationGl());
+    EXPECT_TRUE(mFb->hasEmulationVk());
+
+    // Vulkan-only R8G8B8_UNORM ColorBuffer updated with R8G8B8A8_UNORM (API 33-35 ranchu
+    // gralloc RGBX path) must pack 4-bpp RGBA -> 3-bpp RGB before VkEmulation converts RGB -> RGBA.
+    HandleType rgbCb = mFb->createColorBuffer(kWidth, kHeight, GfxstreamFormat::R8G8B8_UNORM);
+    ASSERT_NE(HandleType{0}, rgbCb);
+    ASSERT_EQ(0, mFb->openColorBuffer(rgbCb));
+    std::vector<uint8_t> rgbaInput(static_cast<size_t>(kWidth) * kHeight * 4);
+    for (size_t i = 0; i < static_cast<size_t>(kWidth) * kHeight; ++i) {
+        rgbaInput[i * 4 + 0] = 0x19;
+        rgbaInput[i * 4 + 1] = 0x2A;
+        rgbaInput[i * 4 + 2] = 0x3B;
+        rgbaInput[i * 4 + 3] = 0xFF;
+    }
+    EXPECT_FALSE(mFb->updateColorBuffer(rgbCb, 0, 0, kWidth + 1, kHeight,
+                                        GfxstreamFormat::R8G8B8A8_UNORM, rgbaInput.data()));
+    EXPECT_FALSE(mFb->updateColorBuffer(rgbCb, 0, 0, kWidth, kHeight,
+                                        GfxstreamFormat::R8G8B8A8_UNORM, rgbaInput.data(),
+                                        rgbaInput.size() - 1));
+    ASSERT_TRUE(mFb->updateColorBuffer(rgbCb, 0, 0, kWidth, kHeight,
+                                       GfxstreamFormat::R8G8B8A8_UNORM, rgbaInput.data(),
+                                       rgbaInput.size()));
+    std::vector<uint8_t> rgbReadback(static_cast<size_t>(kWidth) * kHeight * 3, 0x00);
+    ASSERT_TRUE(mFb->readColorBuffer(rgbCb, 0, 0, kWidth, kHeight, GfxstreamFormat::R8G8B8_UNORM,
+                                     rgbReadback.data(), rgbReadback.size()));
+    for (size_t i = 0; i < static_cast<size_t>(kWidth) * kHeight; ++i) {
+        EXPECT_EQ(rgbReadback[i * 3 + 0], 0x19u);
+        EXPECT_EQ(rgbReadback[i * 3 + 1], 0x2Au);
+        EXPECT_EQ(rgbReadback[i * 3 + 2], 0x3Bu);
+    }
+    mFb->closeColorBuffer(rgbCb);
+
+    // Vulkan-only odd-width NV21 ColorBuffer must repack strides between caller packed layout
+    // (15-byte Y stride, 14-byte UV stride) and Vulkan's 2-pixel aligned layout (16-byte strides).
+    if (mFb->isFormatSupported(GfxstreamFormat::NV21)) {
+        HandleType oddNv21Cb = mFb->createColorBuffer(kWidth, kHeight, GfxstreamFormat::NV21);
+        ASSERT_NE(HandleType{0}, oddNv21Cb);
+        ASSERT_EQ(0, mFb->openColorBuffer(oddNv21Cb));
+
+        constexpr size_t glYStride = kWidth;
+        constexpr size_t glCStride = (kWidth / 2) * 2;
+        constexpr size_t glYSize = glYStride * kHeight;
+        constexpr size_t glCSize = glCStride * (kHeight / 2);
+        std::vector<uint8_t> glWrite(glYSize + glCSize, 0x00);
+        std::memset(glWrite.data(), 0x41, glYSize);
+        for (size_t row = 0; row < kHeight / 2; ++row) {
+            for (size_t col = 0; col < kWidth / 2; ++col) {
+                glWrite[glYSize + row * glCStride + col * 2 + 0] = 0x52;
+                glWrite[glYSize + row * glCStride + col * 2 + 1] = 0x63;
+            }
+        }
+        EXPECT_FALSE(mFb->updateColorBuffer(oddNv21Cb, 0, 0, kWidth, kHeight, GfxstreamFormat::NV21,
+                                            glWrite.data(), glWrite.size() - 1));
+        ASSERT_TRUE(mFb->updateColorBuffer(oddNv21Cb, 0, 0, kWidth, kHeight, GfxstreamFormat::NV21,
+                                           glWrite.data(), glWrite.size()));
+
+        std::vector<uint8_t> glRead(glWrite.size(), 0x00);
+        EXPECT_FALSE(mFb->readColorBufferYUV(oddNv21Cb, 0, 0, kWidth, kHeight, glRead.data(),
+                                             static_cast<uint32_t>(glRead.size() - 1)));
+        ASSERT_TRUE(mFb->readColorBufferYUV(oddNv21Cb, 0, 0, kWidth, kHeight, glRead.data(),
+                                            static_cast<uint32_t>(glRead.size())));
+        EXPECT_EQ(glRead, glWrite);
+
+        mFb->closeColorBuffer(oddNv21Cb);
+    }
+}
+
 TEST_F(FrameBufferGuestVulkanOnlyTest, ComposeWithNeedPostAndDisplayConfigResize) {
     constexpr int kWidth = 16;
     constexpr int kHeight = 16;
@@ -9831,6 +9903,727 @@ TEST_F(FrameBufferEmulationGlImportTest, ImportsBufferAndColorBufferWithEmulatio
     ASSERT_TRUE(peerVk->readColorBufferToBytes(kPeerCb, &peerCbReadBack));
     EXPECT_EQ(cbUpdated, peerCbReadBack);
 
+    // Exercise unshared imported ColorBuffer synchronization paths using R8G8B8_UNORM (which
+    // VkEmulation promotes to 4-bpp RGBA8 while ColorBufferGl uses 3-bpp RGB8, forcing the
+    // unshared flushFromVk/invalidateForVk path and exercising RGBA<->RGB conversion).
+    constexpr HandleType kPeerRgbCb = 704;
+    constexpr HandleType kImportedRgbCb = 705;
+    ASSERT_TRUE(peerVk->createVkColorBuffer(kWidth, kHeight, GfxstreamFormat::R8G8B8_UNORM,
+                                            kPeerRgbCb, /*vulkanOnly=*/true,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+    auto rgbHandleOpt = peerVk->dupColorBufferExtMemoryHandle(kPeerRgbCb);
+    ASSERT_TRUE(rgbHandleOpt.has_value());
+    VkDeviceSize rgbAllocSize = 0;
+    uint32_t rgbMemType = 0;
+    ASSERT_TRUE(peerVk->getColorBufferAllocationInfo(kPeerRgbCb, &rgbAllocSize, &rgbMemType,
+                                                     nullptr, nullptr));
+    const VulkanInfo rgbVkInfo = peerVk->getVulkanInfo(rgbMemType);
+
+    std::vector<uint8_t> rgbInitial(static_cast<size_t>(kWidth) * kHeight * 3);
+    for (size_t i = 0; i < rgbInitial.size(); ++i) {
+        rgbInitial[i] = static_cast<uint8_t>((i * 7u + 13u) & 0xFFu);
+    }
+    ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerRgbCb, rgbInitial));
+
+    struct stream_renderer_handle rgbImportHandle = {
+        .os_handle = rgbHandleOpt->handle,
+        .handle_type = rgbHandleOpt->streamHandleType,
+    };
+    struct stream_renderer_import_data rgbImportData = {};
+    rgbImportData.flags =
+        STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    rgbImportData.size = static_cast<uint32_t>(rgbAllocSize);
+    rgbImportData.info_3d.width = kWidth;
+    rgbImportData.info_3d.height = kHeight;
+    rgbImportData.info_3d.drm_fourcc = DRM_FORMAT_BGR888;
+    rgbImportData.info_vulkan.memory_index = rgbVkInfo.memoryIndex;
+    std::memcpy(rgbImportData.info_vulkan.device_id.device_uuid, rgbVkInfo.deviceUUID,
+                VK_UUID_SIZE);
+    std::memcpy(rgbImportData.info_vulkan.device_id.driver_uuid, rgbVkInfo.driverUUID,
+                VK_UUID_SIZE);
+
+    ASSERT_TRUE(mFb->importColorBuffer(kImportedRgbCb, &rgbImportHandle, &rgbImportData));
+    ASSERT_EQ(0, mFb->openColorBuffer(kImportedRgbCb));
+
+    // Initial read after import must preserve 3-bpp RGB pixels cleanly without 4-bpp corruption.
+    std::vector<uint8_t> rgbReadBack(rgbInitial.size(), 0x00);
+    ASSERT_TRUE(mFb->readColorBuffer(kImportedRgbCb, 0, 0, kWidth, kHeight,
+                                     GfxstreamFormat::R8G8B8_UNORM, rgbReadBack.data(),
+                                     rgbReadBack.size()));
+    EXPECT_EQ(rgbInitial, rgbReadBack);
+
+    // Post-import peer mutation must be observed by readToBytes(), readToBytesScaled(),
+    // invalidateForGl(), and partial-region updateFromBytes().
+    std::vector<uint8_t> rgbPeerMutated(rgbInitial.size(), 0x42);
+    ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerRgbCb, rgbPeerMutated));
+    std::fill(rgbReadBack.begin(), rgbReadBack.end(), 0x00);
+    ASSERT_TRUE(mFb->readColorBuffer(kImportedRgbCb, 0, 0, kWidth, kHeight,
+                                     GfxstreamFormat::R8G8B8_UNORM, rgbReadBack.data(),
+                                     rgbReadBack.size()));
+    EXPECT_EQ(rgbPeerMutated, rgbReadBack);
+
+    std::vector<uint8_t> rgbPeerMutated2(rgbInitial.size(), 0x6C);
+    ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerRgbCb, rgbPeerMutated2));
+    auto rgbCbRef = mFb->findColorBuffer(kImportedRgbCb);
+    ASSERT_NE(rgbCbRef, nullptr);
+    std::vector<uint8_t> scaledReadBack(static_cast<size_t>(kWidth) * kHeight * 4, 0x00);
+    rgbCbRef->readToBytesScaled(kWidth, kHeight, 0, Rect{{0, 0}, {kWidth, kHeight}},
+                                GfxstreamFormat::R8G8B8A8_UNORM, scaledReadBack.data(),
+                                std::nullopt);
+    for (int i = 0; i < kWidth * kHeight; ++i) {
+        EXPECT_EQ(scaledReadBack[i * 4 + 0], 0x6C);
+        EXPECT_EQ(scaledReadBack[i * 4 + 1], 0x6C);
+        EXPECT_EQ(scaledReadBack[i * 4 + 2], 0x6C);
+    }
+
+    // invalidateForGl() must pull post-import peer mutations into the unshared GL texture.
+    std::vector<uint8_t> rgbPeerMutated3(rgbInitial.size(), 0x91);
+    ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerRgbCb, rgbPeerMutated3));
+    EXPECT_TRUE(mFb->invalidateColorBufferForGl(kImportedRgbCb));
+    ASSERT_NE(rgbCbRef->getColorBufferGl(), nullptr);
+    std::vector<uint8_t> glContents;
+    ASSERT_TRUE(rgbCbRef->getColorBufferGl()->readContents(&glContents));
+    EXPECT_EQ(rgbPeerMutated3, glContents);
+
+    // Partial-region updateColorBuffer() after a peer mutation must pull the peer's bytes into
+    // the uncovered bottom half before applying the top-half write and flushing back to Vulkan.
+    std::vector<uint8_t> rgbPeerMutated4(rgbInitial.size(), 0x33);
+    ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerRgbCb, rgbPeerMutated4));
+    std::vector<uint8_t> rgbTopPatch(static_cast<size_t>(kWidth) * (kHeight / 2) * 3, 0xCC);
+    ASSERT_TRUE(mFb->updateColorBuffer(kImportedRgbCb, 0, 0, kWidth, kHeight / 2,
+                                       GfxstreamFormat::R8G8B8_UNORM, rgbTopPatch.data()));
+    std::vector<uint8_t> peerRgbAfterPartial;
+    ASSERT_TRUE(peerVk->readColorBufferToBytes(kPeerRgbCb, &peerRgbAfterPartial));
+    const size_t kRgbPixels = static_cast<size_t>(kWidth) * kHeight;
+    ASSERT_TRUE(peerRgbAfterPartial.size() == kRgbPixels * 3 ||
+                peerRgbAfterPartial.size() == kRgbPixels * 4)
+        << "Unexpected R8G8B8 readback size: " << peerRgbAfterPartial.size();
+    const size_t peerRgbBpp = peerRgbAfterPartial.size() / kRgbPixels;
+    for (int y = 0; y < kHeight; ++y) {
+        const uint8_t expected = (y < kHeight / 2) ? 0xCC : 0x33;
+        for (int x = 0; x < kWidth; ++x) {
+            const size_t off = (static_cast<size_t>(y) * kWidth + x) * peerRgbBpp;
+            EXPECT_EQ(peerRgbAfterPartial[off + 0], expected);
+            EXPECT_EQ(peerRgbAfterPartial[off + 1], expected);
+            EXPECT_EQ(peerRgbAfterPartial[off + 2], expected);
+        }
+    }
+
+    // Exercise readYuvToBytes() post-import peer mutation visibility on an unshared NV12
+    // imported ColorBuffer when the Vulkan device supports NV12.
+    if (peerVk->isFormatSupported(GfxstreamFormat::NV12)) {
+        constexpr HandleType kPeerYuvCb = 706;
+        constexpr HandleType kImportedYuvCb = 707;
+        ASSERT_TRUE(peerVk->createVkColorBuffer(
+            kWidth, kHeight, GfxstreamFormat::NV12, kPeerYuvCb, /*vulkanOnly=*/true,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+        auto yuvHandleOpt = peerVk->dupColorBufferExtMemoryHandle(kPeerYuvCb);
+        ASSERT_TRUE(yuvHandleOpt.has_value());
+        VkDeviceSize yuvAllocSize = 0;
+        uint32_t yuvMemType = 0;
+        ASSERT_TRUE(peerVk->getColorBufferAllocationInfo(kPeerYuvCb, &yuvAllocSize, &yuvMemType,
+                                                         nullptr, nullptr));
+        const VulkanInfo yuvVkInfo = peerVk->getVulkanInfo(yuvMemType);
+
+        const size_t nv12Bytes = static_cast<size_t>(kWidth) * kHeight * 3 / 2;
+        std::vector<uint8_t> yuvInitial(nv12Bytes, 0x20);
+        ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerYuvCb, yuvInitial));
+
+        struct stream_renderer_handle yuvImportHandle = {
+            .os_handle = yuvHandleOpt->handle,
+            .handle_type = yuvHandleOpt->streamHandleType,
+        };
+        struct stream_renderer_import_data yuvImportData = {};
+        yuvImportData.flags =
+            STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+        yuvImportData.size = static_cast<uint32_t>(yuvAllocSize);
+        yuvImportData.info_3d.width = kWidth;
+        yuvImportData.info_3d.height = kHeight;
+        yuvImportData.info_3d.drm_fourcc = DRM_FORMAT_NV12;
+        yuvImportData.info_vulkan.memory_index = yuvVkInfo.memoryIndex;
+        std::memcpy(yuvImportData.info_vulkan.device_id.device_uuid, yuvVkInfo.deviceUUID,
+                    VK_UUID_SIZE);
+        std::memcpy(yuvImportData.info_vulkan.device_id.driver_uuid, yuvVkInfo.driverUUID,
+                    VK_UUID_SIZE);
+
+        ASSERT_TRUE(mFb->importColorBuffer(kImportedYuvCb, &yuvImportHandle, &yuvImportData));
+        ASSERT_EQ(0, mFb->openColorBuffer(kImportedYuvCb));
+
+        std::vector<uint8_t> yuvPeerMutated(nv12Bytes, 0x78);
+        ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerYuvCb, yuvPeerMutated));
+        std::vector<uint8_t> yuvReadBack(nv12Bytes, 0x00);
+        ASSERT_TRUE(mFb->readColorBufferYUV(kImportedYuvCb, 0, 0, kWidth, kHeight,
+                                            yuvReadBack.data(),
+                                            static_cast<uint32_t>(yuvReadBack.size())));
+        EXPECT_EQ(yuvPeerMutated, yuvReadBack);
+
+        // Full-frame updateColorBuffer() on an unshared imported NV12 ColorBuffer updates the
+        // shared Vulkan backing directly so peer processes see the new bytes, even when
+        // glGetTexImage is unavailable.
+        auto yuvCbRef = mFb->findColorBuffer(kImportedYuvCb);
+        ASSERT_NE(yuvCbRef, nullptr);
+        ASSERT_NE(yuvCbRef->getColorBufferGl(), nullptr);
+        {
+            struct ScopedNullGetTexImage {
+                decltype(gl::s_gles2.glGetTexImage) saved;
+                ScopedNullGetTexImage() : saved(gl::s_gles2.glGetTexImage) {
+                    gl::s_gles2.glGetTexImage = nullptr;
+                }
+                ~ScopedNullGetTexImage() { gl::s_gles2.glGetTexImage = saved; }
+            } nullGetTexImage;
+
+            ASSERT_FALSE(yuvCbRef->getColorBufferGl()->canReadYuvContents());
+
+            std::vector<uint8_t> yuvHostUpdated(nv12Bytes, 0x5A);
+            ASSERT_TRUE(mFb->updateColorBuffer(kImportedYuvCb, 0, 0, kWidth, kHeight,
+                                               GfxstreamFormat::NV12, yuvHostUpdated.data()));
+            std::vector<uint8_t> peerYuvReadBack;
+            ASSERT_TRUE(peerVk->readColorBufferToBytes(kPeerYuvCb, &peerYuvReadBack));
+            ASSERT_GE(peerYuvReadBack.size(), nv12Bytes);
+            EXPECT_EQ(0, std::memcmp(peerYuvReadBack.data(), yuvHostUpdated.data(), nv12Bytes));
+
+            // Legacy goldfish gralloc callers pass R8G8B8A8_UNORM with full-frame YUV payloads
+            // (matching ColorBufferGl::subUpdate()); verify this succeeds and syncs to Vulkan even
+            // when glGetTexImage is unavailable.
+            std::vector<uint8_t> yuvLegacyUpdated(nv12Bytes, 0x88);
+            ASSERT_TRUE(mFb->updateColorBuffer(kImportedYuvCb, 0, 0, kWidth, kHeight,
+                                               GfxstreamFormat::R8G8B8A8_UNORM,
+                                               yuvLegacyUpdated.data()));
+            std::vector<uint8_t> peerYuvAfterLegacy;
+            ASSERT_TRUE(peerVk->readColorBufferToBytes(kPeerYuvCb, &peerYuvAfterLegacy));
+            ASSERT_GE(peerYuvAfterLegacy.size(), nv12Bytes);
+            EXPECT_EQ(0,
+                      std::memcmp(peerYuvAfterLegacy.data(), yuvLegacyUpdated.data(), nv12Bytes));
+
+            // Partial-rect and non-alias mismatched-format YUV updates when glGetTexImage is
+            // unavailable must be rejected cleanly without poisoning mGlTexDirty for subsequent
+            // VK-to-GL reads.
+            std::vector<uint8_t> partialYuv(nv12Bytes, 0x99);
+            EXPECT_FALSE(mFb->updateColorBuffer(kImportedYuvCb, 0, 0, kWidth / 2, kHeight / 2,
+                                                GfxstreamFormat::NV12, partialYuv.data()));
+            std::vector<uint8_t> mismatchedRgb565(static_cast<size_t>(kWidth) * kHeight * 2, 0x77);
+            EXPECT_FALSE(mFb->updateColorBuffer(kImportedYuvCb, 0, 0, kWidth, kHeight,
+                                                GfxstreamFormat::R5G6B5_UNORM,
+                                                mismatchedRgb565.data()));
+
+            std::vector<uint8_t> yuvPeerAfterReject(nv12Bytes, 0x6C);
+            ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerYuvCb, yuvPeerAfterReject));
+            std::vector<uint8_t> yuvReadAfterReject(nv12Bytes, 0x00);
+            ASSERT_TRUE(mFb->readColorBufferYUV(kImportedYuvCb, 0, 0, kWidth, kHeight,
+                                                yuvReadAfterReject.data(),
+                                                static_cast<uint32_t>(yuvReadAfterReject.size())));
+            EXPECT_EQ(yuvPeerAfterReject, yuvReadAfterReject);
+
+            // flushColorBufferFromGl() when glGetTexImage is unavailable must also avoid
+            // poisoning mGlTexDirty so subsequent reads still succeed.
+            EXPECT_FALSE(mFb->flushColorBufferFromGl(kImportedYuvCb));
+            std::vector<uint8_t> yuvReadAfterFlush(nv12Bytes, 0x00);
+            ASSERT_TRUE(mFb->readColorBufferYUV(kImportedYuvCb, 0, 0, kWidth, kHeight,
+                                                yuvReadAfterFlush.data(),
+                                                static_cast<uint32_t>(yuvReadAfterFlush.size())));
+            EXPECT_EQ(yuvPeerAfterReject, yuvReadAfterFlush);
+
+            // Pre-export full-frame YUV updateColorBuffer() when glGetTexImage is unavailable must
+            // sync directly to Vulkan without poisoning mGlTexDirty, so subsequent
+            // exportColorBuffer() and readColorBufferYUV() both succeed.
+            constexpr HandleType kPreExportYuvCb = 710;
+            ASSERT_TRUE(mFb->createColorBufferWithResourceHandle(
+                kWidth, kHeight, GfxstreamFormat::NV12, kPreExportYuvCb));
+            ASSERT_EQ(0, mFb->openColorBuffer(kPreExportYuvCb));
+            std::vector<uint8_t> preExportYuv(nv12Bytes, 0x44);
+            ASSERT_TRUE(mFb->updateColorBuffer(kPreExportYuvCb, 0, 0, kWidth, kHeight,
+                                               GfxstreamFormat::NV12, preExportYuv.data()));
+            EXPECT_TRUE(mFb->exportColorBuffer(kPreExportYuvCb).has_value());
+            std::vector<uint8_t> preExportRead(nv12Bytes, 0x00);
+            ASSERT_TRUE(mFb->readColorBufferYUV(kPreExportYuvCb, 0, 0, kWidth, kHeight,
+                                                preExportRead.data(),
+                                                static_cast<uint32_t>(preExportRead.size())));
+            EXPECT_EQ(preExportYuv, preExportRead);
+            mFb->closeColorBuffer(kPreExportYuvCb);
+        }
+
+        mFb->closeColorBuffer(kImportedYuvCb);
+        peerVk->teardownVkColorBuffer(kPeerYuvCb);
+    }
+
+    // Exercise YV12 cross-process stride repacking between GL (16-byte chroma stride under
+    // goldfish gralloc) and Vulkan (packed chroma stride) for non-32-aligned widths.
+    if (peerVk->isFormatSupported(GfxstreamFormat::YV12)) {
+        struct ScopedGralloc {
+            GrallocImplementation saved;
+            explicit ScopedGralloc(GrallocImplementation impl)
+                : saved(get_gfxstream_guest_android_gralloc()) {
+                set_gfxstream_guest_android_gralloc(impl);
+            }
+            ~ScopedGralloc() { set_gfxstream_guest_android_gralloc(saved); }
+        } useGoldfishGralloc(GOLDFISH_GRALLOC);
+
+        constexpr HandleType kPeerYv12Cb = 711;
+        constexpr HandleType kImportedYv12Cb = 712;
+        constexpr uint32_t kYv12W = 16;
+        constexpr uint32_t kYv12H = 16;
+        constexpr size_t glYStride = 16;
+        constexpr size_t glCStride = 16;
+        constexpr size_t glYv12Bytes = glYStride * kYv12H + 2 * glCStride * (kYv12H / 2);
+        constexpr size_t vkYStride = kYv12W;
+        constexpr size_t vkCStride = vkYStride / 2;
+        constexpr size_t vkYv12Bytes = vkYStride * kYv12H + 2 * vkCStride * (kYv12H / 2);
+
+        ASSERT_TRUE(peerVk->createVkColorBuffer(
+            kYv12W, kYv12H, GfxstreamFormat::YV12, kPeerYv12Cb, /*vulkanOnly=*/true,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+        auto yv12HandleOpt = peerVk->dupColorBufferExtMemoryHandle(kPeerYv12Cb);
+        ASSERT_TRUE(yv12HandleOpt.has_value());
+        VkDeviceSize yv12AllocSize = 0;
+        uint32_t yv12MemType = 0;
+        ASSERT_TRUE(peerVk->getColorBufferAllocationInfo(kPeerYv12Cb, &yv12AllocSize, &yv12MemType,
+                                                         nullptr, nullptr));
+        const VulkanInfo yv12VkInfo = peerVk->getVulkanInfo(yv12MemType);
+
+        auto fillPlanar = [](uint32_t w, uint32_t h, size_t yStride, size_t cStride, uint8_t yVal,
+                             uint8_t vVal, uint8_t uVal) {
+            const size_t cH = h / 2;
+            const size_t ySize = yStride * h;
+            const size_t cSize = cStride * cH;
+            std::vector<uint8_t> buf(ySize + 2 * cSize, 0x00);
+            for (uint32_t row = 0; row < h; ++row) {
+                std::memset(buf.data() + row * yStride, yVal, w);
+            }
+            for (size_t row = 0; row < cH; ++row) {
+                std::memset(buf.data() + ySize + row * cStride, vVal, w / 2);
+                std::memset(buf.data() + ySize + cSize + row * cStride, uVal, w / 2);
+            }
+            return buf;
+        };
+
+        const std::vector<uint8_t> vkYv12Initial =
+            fillPlanar(kYv12W, kYv12H, vkYStride, vkCStride, 0x11, 0x22, 0x33);
+        ASSERT_EQ(vkYv12Initial.size(), vkYv12Bytes);
+        ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerYv12Cb, vkYv12Initial));
+
+        struct stream_renderer_handle yv12ImportHandle = {
+            .os_handle = yv12HandleOpt->handle,
+            .handle_type = yv12HandleOpt->streamHandleType,
+        };
+        struct stream_renderer_import_data yv12ImportData = {};
+        yv12ImportData.flags =
+            STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+        yv12ImportData.size = static_cast<uint32_t>(yv12AllocSize);
+        yv12ImportData.info_3d.width = kYv12W;
+        yv12ImportData.info_3d.height = kYv12H;
+        yv12ImportData.info_3d.drm_fourcc = DRM_FORMAT_YVU420;
+        yv12ImportData.info_vulkan.memory_index = yv12VkInfo.memoryIndex;
+        std::memcpy(yv12ImportData.info_vulkan.device_id.device_uuid, yv12VkInfo.deviceUUID,
+                    VK_UUID_SIZE);
+        std::memcpy(yv12ImportData.info_vulkan.device_id.driver_uuid, yv12VkInfo.driverUUID,
+                    VK_UUID_SIZE);
+
+        ASSERT_TRUE(mFb->importColorBuffer(kImportedYv12Cb, &yv12ImportHandle, &yv12ImportData));
+        ASSERT_EQ(0, mFb->openColorBuffer(kImportedYv12Cb));
+
+        // Compare active pixels across Y, V, and U planes without depending on undefined row
+        // stride padding bytes.
+        auto expectPlanar = [&](const std::vector<uint8_t>& buf, size_t yStride, size_t cStride,
+                                uint8_t yVal, uint8_t vVal, uint8_t uVal) {
+            const size_t ySize = yStride * kYv12H;
+            const size_t cSize = cStride * (kYv12H / 2);
+            ASSERT_EQ(buf.size(), ySize + 2 * cSize);
+            for (uint32_t row = 0; row < kYv12H; ++row) {
+                for (uint32_t col = 0; col < kYv12W; ++col) {
+                    EXPECT_EQ(buf[row * yStride + col], yVal);
+                }
+            }
+            for (uint32_t row = 0; row < kYv12H / 2; ++row) {
+                for (uint32_t col = 0; col < kYv12W / 2; ++col) {
+                    EXPECT_EQ(buf[ySize + row * cStride + col], vVal);
+                    EXPECT_EQ(buf[ySize + cSize + row * cStride + col], uVal);
+                }
+            }
+        };
+
+        std::vector<uint8_t> glReadWithGetTexImage(glYv12Bytes, 0x00);
+        ASSERT_TRUE(mFb->readColorBufferYUV(kImportedYv12Cb, 0, 0, kYv12W, kYv12H,
+                                            glReadWithGetTexImage.data(),
+                                            static_cast<uint32_t>(glReadWithGetTexImage.size())));
+        expectPlanar(glReadWithGetTexImage, glYStride, glCStride, 0x11, 0x22, 0x33);
+
+        // Exercise both VK -> GL fallback readback and GL -> VK direct update when glGetTexImage is
+        // unavailable.
+        {
+            struct ScopedNullGetTexImage {
+                decltype(gl::s_gles2.glGetTexImage) saved;
+                ScopedNullGetTexImage() : saved(gl::s_gles2.glGetTexImage) {
+                    gl::s_gles2.glGetTexImage = nullptr;
+                }
+                ~ScopedNullGetTexImage() { gl::s_gles2.glGetTexImage = saved; }
+            } nullGetTexImage;
+
+            std::vector<uint8_t> glReadNoGetTexImage(glYv12Bytes, 0x00);
+            ASSERT_TRUE(mFb->readColorBufferYUV(kImportedYv12Cb, 0, 0, kYv12W, kYv12H,
+                                                glReadNoGetTexImage.data(),
+                                                static_cast<uint32_t>(glReadNoGetTexImage.size())));
+            expectPlanar(glReadNoGetTexImage, glYStride, glCStride, 0x11, 0x22, 0x33);
+
+            std::vector<uint8_t> glYv12Update =
+                fillPlanar(kYv12W, kYv12H, glYStride, glCStride, 0x44, 0x55, 0x66);
+            // Null pixels pointer and undersized caller buffer must be rejected cleanly.
+            EXPECT_FALSE(mFb->updateColorBuffer(kImportedYv12Cb, 0, 0, kYv12W, kYv12H,
+                                                GfxstreamFormat::YV12, nullptr, glYv12Bytes));
+            EXPECT_FALSE(mFb->updateColorBuffer(kImportedYv12Cb, 0, 0, kYv12W, kYv12H,
+                                                GfxstreamFormat::YV12, glYv12Update.data(),
+                                                glYv12Bytes - 1));
+            ASSERT_TRUE(mFb->updateColorBuffer(kImportedYv12Cb, 0, 0, kYv12W, kYv12H,
+                                               GfxstreamFormat::YV12, glYv12Update.data(),
+                                               glYv12Update.size()));
+            std::vector<uint8_t> peerYv12Read;
+            ASSERT_TRUE(peerVk->readColorBufferToBytes(kPeerYv12Cb, &peerYv12Read));
+            expectPlanar(peerYv12Read, vkYStride, vkCStride, 0x44, 0x55, 0x66);
+        }
+
+        mFb->closeColorBuffer(kImportedYv12Cb);
+        peerVk->teardownVkColorBuffer(kPeerYv12Cb);
+
+        // Exporter-side pre-export YV12 ColorBuffer with glGetTexImage available must repack GL
+        // stride layout to Vulkan layout inside invalidateForVkLocked() when exportColorBuffer()
+        // flushes dirty GL state.
+        constexpr HandleType kExporterYv12Cb = 713;
+        ASSERT_TRUE(mFb->createColorBufferWithResourceHandle(kYv12W, kYv12H, GfxstreamFormat::YV12,
+                                                             kExporterYv12Cb));
+        ASSERT_EQ(0, mFb->openColorBuffer(kExporterYv12Cb));
+        std::vector<uint8_t> exporterGlYv12 =
+            fillPlanar(kYv12W, kYv12H, glYStride, glCStride, 0x77, 0x88, 0x99);
+        ASSERT_TRUE(mFb->updateColorBuffer(kExporterYv12Cb, 0, 0, kYv12W, kYv12H,
+                                           GfxstreamFormat::R8G8B8A8_UNORM, exporterGlYv12.data()));
+        EXPECT_TRUE(mFb->exportColorBuffer(kExporterYv12Cb).has_value());
+        auto exporterYv12Ref = mFb->findColorBuffer(kExporterYv12Cb);
+        ASSERT_NE(exporterYv12Ref, nullptr);
+        ASSERT_NE(exporterYv12Ref->getColorBufferVk(), nullptr);
+        std::vector<uint8_t> exporterVkYv12;
+        ASSERT_TRUE(exporterYv12Ref->getColorBufferVk()->readToBytes(&exporterVkYv12));
+        expectPlanar(exporterVkYv12, vkYStride, vkCStride, 0x77, 0x88, 0x99);
+        mFb->closeColorBuffer(kExporterYv12Cb);
+    }
+
+    // Exporter-side unshared ColorBuffer (R8G8B8_UNORM) must flush dirty GL state on
+    // exportBlob() and stay bidirectionally synced with peer-process Vulkan mutations.
+    {
+        constexpr HandleType kExporterRgbCb = 708;
+        constexpr HandleType kPeerImportedRgbCb = 709;
+        ASSERT_TRUE(mFb->createColorBufferWithResourceHandle(
+            kWidth, kHeight, GfxstreamFormat::R8G8B8_UNORM, kExporterRgbCb));
+        ASSERT_EQ(0, mFb->openColorBuffer(kExporterRgbCb));
+        // Updating a newly created R8G8B8_UNORM ColorBuffer with R8G8B8A8_UNORM (API 33-35 ranchu
+        // gralloc RGBX path) must pack RGBA -> RGB instead of reformatting ColorBufferGl or
+        // uploading GL_RGBA to a GL_RGB8 texture.
+        std::vector<uint8_t> exporterRgbaProbe(static_cast<size_t>(kWidth) * kHeight * 4);
+        for (size_t i = 0; i < static_cast<size_t>(kWidth) * kHeight; ++i) {
+            exporterRgbaProbe[i * 4 + 0] = 0x18;
+            exporterRgbaProbe[i * 4 + 1] = 0x29;
+            exporterRgbaProbe[i * 4 + 2] = 0x3A;
+            exporterRgbaProbe[i * 4 + 3] = 0xFF;
+        }
+        ASSERT_TRUE(mFb->updateColorBuffer(kExporterRgbCb, 0, 0, kWidth, kHeight,
+                                           GfxstreamFormat::R8G8B8A8_UNORM,
+                                           exporterRgbaProbe.data(), exporterRgbaProbe.size()));
+        auto exporterRgbCheck = mFb->findColorBuffer(kExporterRgbCb);
+        ASSERT_NE(exporterRgbCheck, nullptr);
+        ASSERT_NE(exporterRgbCheck->getColorBufferGl(), nullptr);
+        EXPECT_EQ(exporterRgbCheck->getColorBufferGl()->getRequiredDataSize(),
+                  static_cast<size_t>(kWidth) * kHeight * 3);
+        std::vector<uint8_t> exporterRgbProbeRead(static_cast<size_t>(kWidth) * kHeight * 3, 0x00);
+        ASSERT_TRUE(mFb->readColorBuffer(kExporterRgbCb, 0, 0, kWidth, kHeight,
+                                         GfxstreamFormat::R8G8B8_UNORM, exporterRgbProbeRead.data(),
+                                         exporterRgbProbeRead.size()));
+        for (size_t i = 0; i < static_cast<size_t>(kWidth) * kHeight; ++i) {
+            EXPECT_EQ(exporterRgbProbeRead[i * 3 + 0], 0x18);
+            EXPECT_EQ(exporterRgbProbeRead[i * 3 + 1], 0x29);
+            EXPECT_EQ(exporterRgbProbeRead[i * 3 + 2], 0x3A);
+        }
+
+        std::vector<uint8_t> exporterInitialRgb(static_cast<size_t>(kWidth) * kHeight * 3, 0x24);
+        ASSERT_TRUE(mFb->updateColorBuffer(kExporterRgbCb, 0, 0, kWidth, kHeight,
+                                           GfxstreamFormat::R8G8B8_UNORM,
+                                           exporterInitialRgb.data()));
+        auto exportedCbOpt = mFb->exportColorBuffer(kExporterRgbCb);
+        ASSERT_TRUE(exportedCbOpt.has_value());
+        ASSERT_TRUE(exportedCbOpt->vulkanInfoOpt.has_value());
+        auto* cbDesc = std::get_if<gfxstream::base::ManagedDescriptor>(
+            &exportedCbOpt->descriptorInfo.descriptor);
+        ASSERT_NE(cbDesc, nullptr);
+        const auto cbRawHandle = cbDesc->release();
+        ASSERT_TRUE(cbRawHandle.has_value());
+        const auto cbAllocSizeOpt =
+            mFb->getVulkanAllocationSize(kExporterRgbCb, /*isColorBuffer=*/true);
+        ASSERT_TRUE(cbAllocSizeOpt.has_value());
+        struct stream_renderer_handle peerCbHandle = {
+#ifdef _WIN32
+            .os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(*cbRawHandle)),
+#else
+            .os_handle = static_cast<int64_t>(*cbRawHandle),
+#endif
+            .handle_type = exportedCbOpt->descriptorInfo.streamHandleType,
+        };
+        struct stream_renderer_import_data peerCbData = {};
+        peerCbData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO |
+                           STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO |
+                           STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT;
+        peerCbData.size = *cbAllocSizeOpt;
+        peerCbData.info_3d.width = kWidth;
+        peerCbData.info_3d.height = kHeight;
+        peerCbData.virgl_format = 66u;  // VIRGL_FORMAT_R8G8B8_UNORM
+        peerCbData.info_vulkan.memory_index = exportedCbOpt->vulkanInfoOpt->memoryIndex;
+        std::memcpy(peerCbData.info_vulkan.device_id.device_uuid,
+                    exportedCbOpt->vulkanInfoOpt->deviceUUID, VK_UUID_SIZE);
+        std::memcpy(peerCbData.info_vulkan.device_id.driver_uuid,
+                    exportedCbOpt->vulkanInfoOpt->driverUUID, VK_UUID_SIZE);
+        ASSERT_TRUE(peerVk->importColorBuffer(kPeerImportedRgbCb, &peerCbHandle, &peerCbData));
+
+        // Peer must see the initial GL contents flushed to Vulkan on exportColorBuffer().
+        std::vector<uint8_t> peerRgbInitial;
+        ASSERT_TRUE(peerVk->readColorBufferToBytes(kPeerImportedRgbCb, &peerRgbInitial));
+        const size_t kExportedRgbPixels = static_cast<size_t>(kWidth) * kHeight;
+        ASSERT_TRUE(peerRgbInitial.size() == kExportedRgbPixels * 3 ||
+                    peerRgbInitial.size() == kExportedRgbPixels * 4)
+            << "Unexpected R8G8B8 readback size: " << peerRgbInitial.size();
+        EXPECT_EQ(peerRgbInitial[0], 0x24);
+        EXPECT_EQ(peerRgbInitial[1], 0x24);
+        EXPECT_EQ(peerRgbInitial[2], 0x24);
+
+        // Mutating in the peer must be visible through mFb->readColorBuffer() and
+        // mFb->invalidateColorBufferForGl() on the exporter.
+        std::vector<uint8_t> peerRgbMutated(exporterInitialRgb.size(), 0x9E);
+        ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerImportedRgbCb, peerRgbMutated));
+        std::vector<uint8_t> exporterRgbRead(exporterInitialRgb.size(), 0x00);
+        ASSERT_TRUE(mFb->readColorBuffer(kExporterRgbCb, 0, 0, kWidth, kHeight,
+                                         GfxstreamFormat::R8G8B8_UNORM, exporterRgbRead.data(),
+                                         exporterRgbRead.size()));
+        EXPECT_EQ(exporterRgbRead, peerRgbMutated);
+
+        std::vector<uint8_t> peerRgbMutated2(exporterInitialRgb.size(), 0x4B);
+        ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerImportedRgbCb, peerRgbMutated2));
+        EXPECT_TRUE(mFb->invalidateColorBufferForGl(kExporterRgbCb));
+        auto exporterCbRef = mFb->findColorBuffer(kExporterRgbCb);
+        ASSERT_NE(exporterCbRef, nullptr);
+        ASSERT_NE(exporterCbRef->getColorBufferGl(), nullptr);
+        std::vector<uint8_t> exporterGlContents;
+        ASSERT_TRUE(exporterCbRef->getColorBufferGl()->readContents(&exporterGlContents));
+        EXPECT_EQ(exporterGlContents, peerRgbMutated2);
+
+        // Post-export GL writes in the exporter must flush back to Vulkan so the peer sees them.
+        std::vector<uint8_t> exporterUpdatedRgb(exporterInitialRgb.size(), 0xD7);
+        ASSERT_TRUE(mFb->updateColorBuffer(kExporterRgbCb, 0, 0, kWidth, kHeight,
+                                           GfxstreamFormat::R8G8B8_UNORM,
+                                           exporterUpdatedRgb.data()));
+        std::vector<uint8_t> peerRgbAfterExporterUpdate;
+        ASSERT_TRUE(
+            peerVk->readColorBufferToBytes(kPeerImportedRgbCb, &peerRgbAfterExporterUpdate));
+        ASSERT_TRUE(peerRgbAfterExporterUpdate.size() == kExportedRgbPixels * 3 ||
+                    peerRgbAfterExporterUpdate.size() == kExportedRgbPixels * 4)
+            << "Unexpected R8G8B8 readback size: " << peerRgbAfterExporterUpdate.size();
+        EXPECT_EQ(peerRgbAfterExporterUpdate[0], 0xD7);
+        EXPECT_EQ(peerRgbAfterExporterUpdate[1], 0xD7);
+        EXPECT_EQ(peerRgbAfterExporterUpdate[2], 0xD7);
+
+        peerVk->teardownVkColorBuffer(kPeerImportedRgbCb);
+        mFb->closeColorBuffer(kExporterRgbCb);
+    }
+
+    // Odd-width NV12 ColorBuffer must repack row strides between GL (unaligned width) and
+    // Vulkan (2-pixel aligned width) without reading past the caller's GL-sized buffer.
+    if (peerVk->isFormatSupported(GfxstreamFormat::NV12)) {
+        constexpr HandleType kPeerOddNv12Cb = 714;
+        constexpr HandleType kImportedOddNv12Cb = 715;
+        constexpr uint32_t kOddW = 15;
+        constexpr uint32_t kOddH = 16;
+        constexpr size_t glYStride = kOddW;
+        constexpr size_t glCStride = (kOddW / 2) * 2;
+        constexpr size_t glOddNv12Bytes = glYStride * kOddH + glCStride * (kOddH / 2);
+        constexpr size_t vkYStride = 16;
+        constexpr size_t vkCStride = 16;
+
+        ASSERT_TRUE(peerVk->createVkColorBuffer(
+            kOddW, kOddH, GfxstreamFormat::NV12, kPeerOddNv12Cb, /*vulkanOnly=*/true,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+        auto oddHandleOpt = peerVk->dupColorBufferExtMemoryHandle(kPeerOddNv12Cb);
+        ASSERT_TRUE(oddHandleOpt.has_value());
+        VkDeviceSize oddAllocSize = 0;
+        uint32_t oddMemType = 0;
+        ASSERT_TRUE(peerVk->getColorBufferAllocationInfo(kPeerOddNv12Cb, &oddAllocSize, &oddMemType,
+                                                         nullptr, nullptr));
+        const VulkanInfo oddVkInfo = peerVk->getVulkanInfo(oddMemType);
+
+        auto fillSemiPlanar = [](uint32_t w, uint32_t h, size_t yStride, size_t cStride,
+                                 uint8_t yVal, uint8_t uVal, uint8_t vVal) {
+            const size_t ySize = yStride * h;
+            const size_t cSize = cStride * (h / 2);
+            std::vector<uint8_t> buf(ySize + cSize, 0x00);
+            for (uint32_t row = 0; row < h; ++row) {
+                std::memset(buf.data() + row * yStride, yVal, w);
+            }
+            for (uint32_t row = 0; row < h / 2; ++row) {
+                for (uint32_t col = 0; col < w / 2; ++col) {
+                    buf[ySize + row * cStride + col * 2 + 0] = uVal;
+                    buf[ySize + row * cStride + col * 2 + 1] = vVal;
+                }
+            }
+            return buf;
+        };
+        auto expectSemiPlanar = [&](const std::vector<uint8_t>& buf, size_t yStride, size_t cStride,
+                                    uint8_t yVal, uint8_t uVal, uint8_t vVal) {
+            const size_t ySize = yStride * kOddH;
+            const size_t cSize = cStride * (kOddH / 2);
+            ASSERT_EQ(buf.size(), ySize + cSize);
+            for (uint32_t row = 0; row < kOddH; ++row) {
+                for (uint32_t col = 0; col < kOddW; ++col) {
+                    EXPECT_EQ(buf[row * yStride + col], yVal);
+                }
+            }
+            for (uint32_t row = 0; row < kOddH / 2; ++row) {
+                for (uint32_t col = 0; col < kOddW / 2; ++col) {
+                    EXPECT_EQ(buf[ySize + row * cStride + col * 2 + 0], uVal);
+                    EXPECT_EQ(buf[ySize + row * cStride + col * 2 + 1], vVal);
+                }
+            }
+        };
+
+        const std::vector<uint8_t> vkOddInit =
+            fillSemiPlanar(kOddW, kOddH, vkYStride, vkCStride, 0x21, 0x32, 0x43);
+        ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerOddNv12Cb, vkOddInit));
+
+        struct stream_renderer_handle oddImportHandle = {
+            .os_handle = oddHandleOpt->handle,
+            .handle_type = oddHandleOpt->streamHandleType,
+        };
+        struct stream_renderer_import_data oddImportData = {};
+        oddImportData.flags =
+            STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+        oddImportData.size = static_cast<uint32_t>(oddAllocSize);
+        oddImportData.info_3d.width = kOddW;
+        oddImportData.info_3d.height = kOddH;
+        oddImportData.info_3d.drm_fourcc = DRM_FORMAT_NV12;
+        oddImportData.info_vulkan.memory_index = oddVkInfo.memoryIndex;
+        std::memcpy(oddImportData.info_vulkan.device_id.device_uuid, oddVkInfo.deviceUUID,
+                    VK_UUID_SIZE);
+        std::memcpy(oddImportData.info_vulkan.device_id.driver_uuid, oddVkInfo.driverUUID,
+                    VK_UUID_SIZE);
+
+        ASSERT_TRUE(mFb->importColorBuffer(kImportedOddNv12Cb, &oddImportHandle, &oddImportData));
+        ASSERT_EQ(0, mFb->openColorBuffer(kImportedOddNv12Cb));
+
+        std::vector<uint8_t> glOddRead(glOddNv12Bytes, 0x00);
+        ASSERT_TRUE(mFb->readColorBufferYUV(kImportedOddNv12Cb, 0, 0, kOddW, kOddH,
+                                            glOddRead.data(),
+                                            static_cast<uint32_t>(glOddRead.size())));
+        expectSemiPlanar(glOddRead, glYStride, glCStride, 0x21, 0x32, 0x43);
+
+        std::vector<uint8_t> glOddUpdate =
+            fillSemiPlanar(kOddW, kOddH, glYStride, glCStride, 0x54, 0x65, 0x76);
+        EXPECT_FALSE(mFb->updateColorBuffer(kImportedOddNv12Cb, 0, 0, kOddW, kOddH,
+                                            GfxstreamFormat::NV12, glOddUpdate.data(),
+                                            glOddNv12Bytes - 1));
+        ASSERT_TRUE(mFb->updateColorBuffer(kImportedOddNv12Cb, 0, 0, kOddW, kOddH,
+                                           GfxstreamFormat::NV12, glOddUpdate.data(),
+                                           glOddUpdate.size()));
+        std::vector<uint8_t> peerOddRead;
+        ASSERT_TRUE(peerVk->readColorBufferToBytes(kPeerOddNv12Cb, &peerOddRead));
+        expectSemiPlanar(peerOddRead, vkYStride, vkCStride, 0x54, 0x65, 0x76);
+
+        mFb->closeColorBuffer(kImportedOddNv12Cb);
+        peerVk->teardownVkColorBuffer(kPeerOddNv12Cb);
+    }
+
+    // NV21/P210 ColorBuffer imports with EmulationGl active must fall back to Vulkan-only
+    // backing (avoiding GFXSTREAM_FATAL in YUVConverter::getYUVOffsets()) while keeping
+    // FrameBuffer::isFormatSupported(P210) unchanged for VirtioGpuFrontend::fillCaps().
+    EXPECT_EQ(mFb->isFormatSupported(GfxstreamFormat::P210),
+              peerVk->isFormatSupported(GfxstreamFormat::P210));
+    if (peerVk->isFormatSupported(GfxstreamFormat::NV21)) {
+        constexpr HandleType kPeerNv21Cb = 716;
+        constexpr HandleType kImportedNv21Cb = 717;
+        ASSERT_TRUE(peerVk->createVkColorBuffer(
+            kWidth, kHeight, GfxstreamFormat::NV21, kPeerNv21Cb, /*vulkanOnly=*/true,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+        auto nv21HandleOpt = peerVk->dupColorBufferExtMemoryHandle(kPeerNv21Cb);
+        ASSERT_TRUE(nv21HandleOpt.has_value());
+        VkDeviceSize nv21AllocSize = 0;
+        uint32_t nv21MemType = 0;
+        ASSERT_TRUE(peerVk->getColorBufferAllocationInfo(kPeerNv21Cb, &nv21AllocSize, &nv21MemType,
+                                                         nullptr, nullptr));
+        const VulkanInfo nv21VkInfo = peerVk->getVulkanInfo(nv21MemType);
+
+        const size_t nv21Bytes = static_cast<size_t>(kWidth) * kHeight * 3 / 2;
+        std::vector<uint8_t> nv21Init(nv21Bytes, 0x33);
+        ASSERT_TRUE(peerVk->updateColorBufferFromBytes(kPeerNv21Cb, nv21Init));
+
+        struct stream_renderer_handle nv21ImportHandle = {
+            .os_handle = nv21HandleOpt->handle,
+            .handle_type = nv21HandleOpt->streamHandleType,
+        };
+        struct stream_renderer_import_data nv21ImportData = {};
+        nv21ImportData.flags =
+            STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+        nv21ImportData.size = static_cast<uint32_t>(nv21AllocSize);
+        nv21ImportData.info_3d.width = kWidth;
+        nv21ImportData.info_3d.height = kHeight;
+        nv21ImportData.info_3d.drm_fourcc = DRM_FORMAT_NV21;
+        nv21ImportData.info_vulkan.memory_index = nv21VkInfo.memoryIndex;
+        std::memcpy(nv21ImportData.info_vulkan.device_id.device_uuid, nv21VkInfo.deviceUUID,
+                    VK_UUID_SIZE);
+        std::memcpy(nv21ImportData.info_vulkan.device_id.driver_uuid, nv21VkInfo.driverUUID,
+                    VK_UUID_SIZE);
+
+        ASSERT_TRUE(mFb->importColorBuffer(kImportedNv21Cb, &nv21ImportHandle, &nv21ImportData));
+        ASSERT_EQ(0, mFb->openColorBuffer(kImportedNv21Cb));
+        auto importedNv21 = mFb->findColorBuffer(kImportedNv21Cb);
+        ASSERT_NE(importedNv21, nullptr);
+        EXPECT_EQ(importedNv21->getColorBufferGl(), nullptr);
+
+        std::vector<uint8_t> nv21Read(nv21Bytes, 0x00);
+        ASSERT_TRUE(mFb->readColorBufferYUV(kImportedNv21Cb, 0, 0, kWidth, kHeight, nv21Read.data(),
+                                            static_cast<uint32_t>(nv21Read.size())));
+        EXPECT_EQ(nv21Read[0], 0x33);
+        EXPECT_EQ(nv21Read.back(), 0x33);
+
+        std::vector<uint8_t> nv21Update(nv21Bytes, 0x66);
+        ASSERT_TRUE(mFb->updateColorBuffer(kImportedNv21Cb, 0, 0, kWidth, kHeight,
+                                           GfxstreamFormat::NV21, nv21Update.data(),
+                                           nv21Update.size()));
+        std::vector<uint8_t> peerNv21Read;
+        ASSERT_TRUE(peerVk->readColorBufferToBytes(kPeerNv21Cb, &peerNv21Read));
+        ASSERT_EQ(peerNv21Read.size(), nv21Bytes);
+        EXPECT_EQ(peerNv21Read[0], 0x66);
+        EXPECT_EQ(peerNv21Read.back(), 0x66);
+
+        mFb->closeColorBuffer(kImportedNv21Cb);
+        peerVk->teardownVkColorBuffer(kPeerNv21Cb);
+
+        // Locally-created NV21 ColorBuffers with EmulationGl active must also route updates and
+        // readbacks (both readColorBuffer and readColorBufferYUV) through mColorBufferVk instead
+        // of reading an uninitialized GL texture or aborting in YUVConverter::getYUVOffsets().
+        constexpr HandleType kLocalNv21Cb = 718;
+        ASSERT_TRUE(mFb->createColorBufferWithResourceHandle(kWidth, kHeight, GfxstreamFormat::NV21,
+                                                             kLocalNv21Cb));
+        ASSERT_EQ(0, mFb->openColorBuffer(kLocalNv21Cb));
+        std::vector<uint8_t> localNv21Write(nv21Bytes, 0x55);
+        ASSERT_TRUE(mFb->updateColorBuffer(kLocalNv21Cb, 0, 0, kWidth, kHeight,
+                                           GfxstreamFormat::NV21, localNv21Write.data(),
+                                           localNv21Write.size()));
+        std::vector<uint8_t> localNv21Read(nv21Bytes, 0x00);
+        ASSERT_TRUE(mFb->readColorBuffer(kLocalNv21Cb, 0, 0, kWidth, kHeight, GfxstreamFormat::NV21,
+                                         localNv21Read.data(), localNv21Read.size()));
+        EXPECT_EQ(localNv21Read[0], 0x55);
+        EXPECT_EQ(localNv21Read.back(), 0x55);
+        std::vector<uint8_t> localNv21YuvRead(nv21Bytes, 0x00);
+        ASSERT_TRUE(mFb->readColorBufferYUV(kLocalNv21Cb, 0, 0, kWidth, kHeight,
+                                            localNv21YuvRead.data(),
+                                            static_cast<uint32_t>(localNv21YuvRead.size())));
+        EXPECT_EQ(localNv21YuvRead[0], 0x55);
+        EXPECT_EQ(localNv21YuvRead.back(), 0x55);
+        mFb->closeColorBuffer(kLocalNv21Cb);
+    }
+
+    mFb->closeColorBuffer(kImportedRgbCb);
+    peerVk->teardownVkColorBuffer(kPeerRgbCb);
     mFb->closeColorBuffer(kImportedCb);
     peerVk->teardownVkColorBuffer(kPeerCb);
 }
