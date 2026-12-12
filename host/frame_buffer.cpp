@@ -1232,7 +1232,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     bool m_vulkanEnabled = false;
     // Whether the guest manages ColorBuffer lifetime
     // so we don't need refcounting on the host side.
-    bool m_guestManagedColorBufferLifetime = false;
+    std::atomic<bool> m_guestManagedColorBufferLifetime{false};
 
     gfxstream::base::MessageChannel<HandleType, 1024> mOutstandingColorBufferDestroys;
 
@@ -2864,7 +2864,7 @@ std::vector<HandleType> FrameBuffer::Impl::cleanupProcGLObjects_locked(uint64_t 
             auto colorBuffers = m_emulationGl->cleanupProcGLObjects(puid);
             bind.reset();
             for (auto cb : colorBuffers) {
-                if (!m_guestManagedColorBufferLifetime) {
+                if (!m_guestManagedColorBufferLifetime.load(std::memory_order_acquire)) {
                     if (m_refCountPipeEnabled) {
                         if (decColorBufferRefCountLocked(cb)) {
                             colorBuffersToCleanup.push_back(cb);
@@ -2884,7 +2884,7 @@ std::vector<HandleType> FrameBuffer::Impl::cleanupProcGLObjects_locked(uint64_t 
         // the guest process, to give the correct reference count.
         // (Note that a color buffer can be shared across guest processes.)
         {
-            if (!m_guestManagedColorBufferLifetime) {
+            if (!m_guestManagedColorBufferLifetime.load(std::memory_order_acquire)) {
                 auto procIte = m_procOwnedColorBuffers.find(puid);
                 if (procIte != m_procOwnedColorBuffers.end()) {
                     for (auto cb : procIte->second) {
@@ -4490,7 +4490,7 @@ bool FrameBuffer::Impl::onSave(Stream* stream,
             return false;
         }
         GFXSTREAM_DEBUG("snapshot save: save %zu color buffers", colorBufferCount);
-        stream->putByte(m_guestManagedColorBufferLifetime);
+        stream->putByte(m_guestManagedColorBufferLifetime.load(std::memory_order_acquire));
         bool colorBuffersSaved =
             trySaveCollection(stream, m_colorbuffers, kNumMaxColorBuffers,
                               [now](Stream* s, const auto& pair) {
@@ -4778,7 +4778,7 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
     {
         GFXSTREAM_DEBUG("snapshot load: load color buffers");
         AutoLock colorBufferMapLock(m_colorBufferMapLock);
-        m_guestManagedColorBufferLifetime = stream->getByte();
+        m_guestManagedColorBufferLifetime.store(stream->getByte() != 0, std::memory_order_release);
         bool colorBuffersLoaded = tryLoadCollection(
             stream, &m_colorbuffers, kNumMaxColorBuffers,
             [this, now](Stream* stream)
@@ -4974,14 +4974,14 @@ void FrameBuffer::Impl::openColorBufferByWindow(uint32_t colorBufferHandle) {
     auto c = m_colorbuffers.find(colorBufferHandle);
     if (c != m_colorbuffers.end()) {
         markOpened(&c->second);
-        if (!m_guestManagedColorBufferLifetime) {
+        if (!m_guestManagedColorBufferLifetime.load(std::memory_order_acquire)) {
             c->second.refcount++;
         }
     }
 }
 
 bool FrameBuffer::Impl::closeColorBufferByWindow(uint32_t colorBufferHandle) {
-    if (!m_guestManagedColorBufferLifetime) {
+    if (!m_guestManagedColorBufferLifetime.load(std::memory_order_acquire)) {
         if (m_refCountPipeEnabled) {
             return decColorBufferRefCountLocked(colorBufferHandle);
         } else {
@@ -5212,7 +5212,7 @@ void FrameBuffer::Impl::asyncWaitForGpuVulkanQsriWithCb(uint64_t image,
 }
 
 void FrameBuffer::Impl::setGuestManagedColorBufferLifetime(bool guestManaged) {
-    m_guestManagedColorBufferLifetime = guestManaged;
+    m_guestManagedColorBufferLifetime.store(guestManaged, std::memory_order_release);
 }
 
 void FrameBuffer::Impl::logVulkanDeviceLost() {
@@ -5652,7 +5652,7 @@ std::vector<HandleType> FrameBuffer::Impl::destroyEmulatedEglWindowSurfaceLocked
     std::vector<HandleType> colorBuffersToCleanUp;
     auto colorBuffers = m_emulationGl->destroyEmulatedEglWindowSurface(p_surface);
     for (auto cb : colorBuffers) {
-        if (!m_guestManagedColorBufferLifetime) {
+        if (!m_guestManagedColorBufferLifetime.load(std::memory_order_acquire)) {
             if (m_refCountPipeEnabled) {
                 if (decColorBufferRefCountLocked(cb)) {
                     colorBuffersToCleanUp.push_back(cb);
