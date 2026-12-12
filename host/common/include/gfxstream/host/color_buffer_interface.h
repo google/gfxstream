@@ -56,12 +56,12 @@ class IColorBuffer {
     virtual bool flushFromBackend(Backend backend) = 0;
     virtual bool importHandle(void* handle, bool preserveContent) = 0;
 
-    virtual void readToBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
+    virtual bool readToBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
                              void* outPixels, uint64_t outPixelsSize) = 0;
     virtual void readToBytesScaled(int pixelsWidth, int pixelsHeight, int pixelsRotation,
                                    const Rect& rect, GfxstreamFormat pixelsFormat, void* outPixels,
                                    const std::optional<std::array<float, 16>>& colorTransform) = 0;
-    virtual void readYuvToBytes(int x, int y, int width, int height, void* outPixels,
+    virtual bool readYuvToBytes(int x, int y, int width, int height, void* outPixels,
                                 uint32_t outPixelsSize) = 0;
 
     virtual bool updateFromBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,

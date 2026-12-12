@@ -873,7 +873,15 @@ int VirtioGpuResource::ReadFromBufferToLinear(uint64_t offset, stream_renderer_b
         return -EINVAL;
     }
 
-    FrameBuffer::getFB()->readBuffer(mCreateArgs->handle, 0, requiredSize, mLinear.data());
+    auto* fb = FrameBuffer::getFB();
+    if (!fb) {
+        GFXSTREAM_ERROR("Failed to transfer: FrameBuffer is not initialized for buffer %u.", mId);
+        return -EINVAL;
+    }
+    if (!fb->readBuffer(mCreateArgs->handle, 0, requiredSize, mLinear.data())) {
+        GFXSTREAM_ERROR("Failed to read buffer %u to linear.", mId);
+        return -EINVAL;
+    }
     return 0;
 }
 
@@ -896,7 +904,15 @@ int VirtioGpuResource::WriteToBufferFromLinear(uint64_t offset, stream_renderer_
         return -EINVAL;
     }
 
-    FrameBuffer::getFB()->updateBuffer(mCreateArgs->handle, 0, requiredSize, mLinear.data());
+    auto* fb = FrameBuffer::getFB();
+    if (!fb) {
+        GFXSTREAM_ERROR("Failed to transfer: FrameBuffer is not initialized for buffer %u.", mId);
+        return -EINVAL;
+    }
+    if (!fb->updateBuffer(mCreateArgs->handle, 0, requiredSize, mLinear.data())) {
+        GFXSTREAM_ERROR("Failed to update buffer %u from linear.", mId);
+        return -EINVAL;
+    }
     return 0;
 }
 
@@ -935,12 +951,17 @@ int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_rende
 
     // We always xfer the whole thing again from GL
     // since it's fiddly to calc / copy-out subregions
+    bool ok = false;
     if (IsYuvFormat(format)) {
-        fb->readColorBufferYUV(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
-                               mLinear.data(), mLinear.size());
+        ok = fb->readColorBufferYUV(mCreateArgs->handle, 0, 0, mCreateArgs->width,
+                                    mCreateArgs->height, mLinear.data(), mLinear.size());
     } else {
-        fb->readColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
-                            format, mLinear.data(), mLinear.size());
+        ok = fb->readColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
+                                 format, mLinear.data(), mLinear.size());
+    }
+    if (!ok) {
+        GFXSTREAM_ERROR("Failed to read ColorBuffer %u to linear.", mId);
+        return -EINVAL;
     }
 
     return 0;
@@ -973,10 +994,19 @@ int VirtioGpuResource::WriteToColorBufferFromLinear(uint64_t offset, stream_rend
         return -EINVAL;
     }
 
+    FrameBuffer* fb = FrameBuffer::getFB();
+    if (!fb) {
+        GFXSTREAM_ERROR("Failed to transfer: FrameBuffer is not initialized.");
+        return -EINVAL;
+    }
+
     // We always xfer the whole thing again to GL
     // since it's fiddly to calc / copy-out subregions
-    FrameBuffer::getFB()->updateColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width,
-                                            mCreateArgs->height, format, mLinear.data());
+    if (!fb->updateColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
+                               format, mLinear.data())) {
+        GFXSTREAM_ERROR("Failed to update ColorBuffer %u from linear.", mId);
+        return -EINVAL;
+    }
     return 0;
 }
 

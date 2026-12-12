@@ -44,7 +44,7 @@ class Buffer::Impl : public LazySnapshotObj<Buffer::Impl> {
     HandleType getHndl() const { return mHandle; }
     uint64_t getSize() const { return mSize; }
 
-    void readToBytes(uint64_t offset, uint64_t size, void* outBytes);
+    bool readToBytes(uint64_t offset, uint64_t size, void* outBytes);
     bool updateFromBytes(uint64_t offset, uint64_t size, const void* bytes);
     std::optional<BlobDescriptorInfo> exportBlob();
 
@@ -167,22 +167,22 @@ void Buffer::Impl::onSave(gfxstream::Stream* stream) {
 
 void Buffer::Impl::restore() {}
 
-void Buffer::Impl::readToBytes(uint64_t offset, uint64_t size, void* outBytes) {
+bool Buffer::Impl::readToBytes(uint64_t offset, uint64_t size, void* outBytes) {
     touch();
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     if (mBufferGl) {
         mBufferGl->read(offset, size, outBytes);
-        return;
+        return true;
     }
 #endif
 
     if (mBufferVk) {
-        mBufferVk->readToBytes(offset, size, outBytes);
-        return;
+        return mBufferVk->readToBytes(offset, size, outBytes);
     }
 
     GFXSTREAM_FATAL("No Buffer impl?");
+    return false;
 }
 
 bool Buffer::Impl::updateFromBytes(uint64_t offset, uint64_t size, const void* bytes) {
@@ -255,7 +255,7 @@ HandleType Buffer::getHndl() const { return mImpl->getHndl(); }
 
 uint64_t Buffer::getSize() const { return mImpl->getSize(); }
 
-void Buffer::readToBytes(uint64_t offset, uint64_t size, void* outBytes) {
+bool Buffer::readToBytes(uint64_t offset, uint64_t size, void* outBytes) {
     return mImpl->readToBytes(offset, size, outBytes);
 }
 
