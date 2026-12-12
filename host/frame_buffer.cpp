@@ -3359,7 +3359,11 @@ int FrameBuffer::Impl::getScreenshot(unsigned int nChannels, unsigned int* width
         int maxW = desiredWidth > 0 ? desiredWidth : (int)w;
         int maxH = desiredHeight > 0 ? desiredHeight : (int)h;
         if (cw > 0 && ch > 0 && maxW > 0 && maxH > 0) {
-            double scale = std::min((double)maxW / cw, (double)maxH / ch);
+            // Display-oriented frames keep the layer's own aspect: scale down
+            // only to fit the requested (or client mmap) box, never upscale.
+            const bool displayOriented = getenv("GFXSTREAM_DISPLAY_ORIENTED") != nullptr;
+            double fit = std::min((double)maxW / cw, (double)maxH / ch);
+            double scale = displayOriented ? std::min(1.0, fit) : fit;
             int outW = std::max(1, (int)(cw * scale));
             int outH = std::max(1, (int)(ch * scale));
             constexpr unsigned int kMaxDim = 1 << 16;
