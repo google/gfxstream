@@ -68,6 +68,9 @@ class YUVConverter {
     // if size mismatches, will read nothing.
     void readPixels(uint8_t* pixels, uint32_t pixels_size);
 
+    // Returns true if the active GLES dispatch provides glGetTexImage for YUV texture readback.
+    static bool canReadPixels();
+
     void swapTextures(GfxstreamFormat format, GLuint* textures, void* metadata = nullptr);
 
     // public so other classes can call

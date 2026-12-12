@@ -796,6 +796,8 @@ uint32_t YUVConverter::getDataSize() {
     return yStrideBytes * yHeight + uStrideBytes * uHeight + vStrideBytes * vHeight;
 }
 
+bool YUVConverter::canReadPixels() { return s_gles2.glGetTexImage != nullptr; }
+
 void YUVConverter::readPixels(uint8_t* pixels, uint32_t pixels_size) {
     const uint32_t needed = getDataSize();
     if (pixels_size < needed) {
