@@ -111,6 +111,8 @@ class VirtioGpuFrontend {
     int getResourceModifier(uint32_t res_handle, uint64_t* modifier);
     /// See stream_renderer_resource_get_allocation_size().
     int getResourceAllocationSize(uint32_t res_handle, uint64_t* size);
+    /// See stream_renderer_resource_sync_linear().
+    int syncResourceLinear(uint32_t res_handle);
 
     void setupWindow(void* nativeWindowHandle, int32_t windowX, int32_t windowY,
                      int32_t windowWidth, int32_t windowHeight, int32_t framebufferWidth,
