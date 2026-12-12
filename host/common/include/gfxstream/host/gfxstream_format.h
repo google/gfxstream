@@ -20,6 +20,9 @@
 #include <optional>
 #include <string>
 
+#ifndef DRM_FORMAT_INVALID
+#define DRM_FORMAT_INVALID 0
+#endif
 #ifndef DRM_FORMAT_ABGR16161616F
 #define DRM_FORMAT_ABGR16161616F fourcc_code('A', 'B', '4', 'H')
 #endif
@@ -609,6 +612,53 @@ inline std::optional<GfxstreamFormat> GetGfxstreamFormatFromDrmFormat(uint32_t d
             return GfxstreamFormat::YV21;
         case DRM_FORMAT_YVU420:
             return GfxstreamFormat::YV12;
+        default:
+            return std::nullopt;
+    }
+}
+
+/// Converts a Virgl protocol format ID (from `VIRGL_FORMAT_*`) to a `GfxstreamFormat`.
+inline std::optional<GfxstreamFormat> GetGfxstreamFormatFromVirglFormat(uint32_t virglFormat) {
+    switch (virglFormat) {
+        case 1:  // VIRGL_FORMAT_B8G8R8A8_UNORM
+        case 2:  // VIRGL_FORMAT_B8G8R8X8_UNORM
+            return GfxstreamFormat::B8G8R8A8_UNORM;
+        case 7:  // VIRGL_FORMAT_B5G6R5_UNORM
+            return GfxstreamFormat::R5G6B5_UNORM;
+        case 8:  // VIRGL_FORMAT_R10G10B10A2_UNORM
+            return GfxstreamFormat::R10G10B10A2_UNORM;
+        case 16:  // VIRGL_FORMAT_Z16_UNORM
+            return GfxstreamFormat::D16_UNORM;
+        case 18:  // VIRGL_FORMAT_Z32_FLOAT
+            return GfxstreamFormat::D32_FLOAT;
+        case 19:  // VIRGL_FORMAT_Z24_UNORM_S8_UINT
+            return GfxstreamFormat::D24_UNORM_S8_UINT;
+        case 21:  // VIRGL_FORMAT_Z24X8_UNORM
+            return GfxstreamFormat::D24_UNORM;
+        case 48:  // VIRGL_FORMAT_R16_UNORM
+            return GfxstreamFormat::R16_UNORM;
+        case 64:  // VIRGL_FORMAT_R8_UNORM
+            return GfxstreamFormat::R8_UNORM;
+        case 65:  // VIRGL_FORMAT_R8G8_UNORM
+            return GfxstreamFormat::R8G8_UNORM;
+        case 66:  // VIRGL_FORMAT_R8G8B8_UNORM
+            return GfxstreamFormat::R8G8B8_UNORM;
+        case 67:  // VIRGL_FORMAT_R8G8B8A8_UNORM
+            return GfxstreamFormat::R8G8B8A8_UNORM;
+        case 94:  // VIRGL_FORMAT_R16G16B16A16_FLOAT
+            return GfxstreamFormat::R16G16B16A16_FLOAT;
+        case 126:  // VIRGL_FORMAT_Z32_FLOAT_S8X24_UINT
+            return GfxstreamFormat::D32_FLOAT_S8_UINT;
+        case 134:  // VIRGL_FORMAT_R8G8B8X8_UNORM
+            return GfxstreamFormat::R8G8B8X8_UNORM;
+        case 163:  // VIRGL_FORMAT_YV12
+            return GfxstreamFormat::YV12;
+        case 166:  // VIRGL_FORMAT_NV12
+            return GfxstreamFormat::NV12;
+        case 314:  // VIRGL_FORMAT_P010
+            return GfxstreamFormat::P010;
+        case 481:  // VIRGL_FORMAT_P210
+            return GfxstreamFormat::P210;
         default:
             return std::nullopt;
     }

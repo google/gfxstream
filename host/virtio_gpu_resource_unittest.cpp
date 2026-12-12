@@ -112,7 +112,173 @@ TEST(VirtioGpuFormatUtilsTest, GetGfxstreamFormatFromDrmFormat) {
     EXPECT_EQ(GetGfxstreamFormatFromDrmFormat(DRM_FORMAT_YUV420), GfxstreamFormat::YV21);
     EXPECT_EQ(GetGfxstreamFormatFromDrmFormat(DRM_FORMAT_YVU420), GfxstreamFormat::YV12);
     EXPECT_EQ(GetGfxstreamFormatFromDrmFormat(0), std::nullopt);
+
+    const std::pair<uint32_t, GfxstreamFormat> kVirglCases[] = {
+        {VIRGL_FORMAT_B8G8R8A8_UNORM, GfxstreamFormat::B8G8R8A8_UNORM},
+        {VIRGL_FORMAT_B8G8R8X8_UNORM, GfxstreamFormat::B8G8R8A8_UNORM},
+        {VIRGL_FORMAT_B5G6R5_UNORM, GfxstreamFormat::R5G6B5_UNORM},
+        {VIRGL_FORMAT_R10G10B10A2_UNORM, GfxstreamFormat::R10G10B10A2_UNORM},
+        {VIRGL_FORMAT_Z16_UNORM, GfxstreamFormat::D16_UNORM},
+        {VIRGL_FORMAT_Z32_FLOAT, GfxstreamFormat::D32_FLOAT},
+        {VIRGL_FORMAT_Z24_UNORM_S8_UINT, GfxstreamFormat::D24_UNORM_S8_UINT},
+        {VIRGL_FORMAT_Z24X8_UNORM, GfxstreamFormat::D24_UNORM},
+        {VIRGL_FORMAT_R16_UNORM, GfxstreamFormat::R16_UNORM},
+        {VIRGL_FORMAT_R8_UNORM, GfxstreamFormat::R8_UNORM},
+        {VIRGL_FORMAT_R8G8_UNORM, GfxstreamFormat::R8G8_UNORM},
+        {VIRGL_FORMAT_R8G8B8_UNORM, GfxstreamFormat::R8G8B8_UNORM},
+        {VIRGL_FORMAT_R8G8B8A8_UNORM, GfxstreamFormat::R8G8B8A8_UNORM},
+        {VIRGL_FORMAT_R16G16B16A16_FLOAT, GfxstreamFormat::R16G16B16A16_FLOAT},
+        {VIRGL_FORMAT_Z32_FLOAT_S8X24_UINT, GfxstreamFormat::D32_FLOAT_S8_UINT},
+        {VIRGL_FORMAT_R8G8B8X8_UNORM, GfxstreamFormat::R8G8B8X8_UNORM},
+        {VIRGL_FORMAT_YV12, GfxstreamFormat::YV12},
+        {VIRGL_FORMAT_NV12, GfxstreamFormat::NV12},
+        {VIRGL_FORMAT_P010, GfxstreamFormat::P010},
+        {VIRGL_FORMAT_P210, GfxstreamFormat::P210},
+    };
+    for (const auto& [virglFormat, expected] : kVirglCases) {
+        EXPECT_EQ(GetGfxstreamFormatFromVirglFormat(virglFormat), expected)
+            << "virglFormat=" << virglFormat;
+        EXPECT_EQ(ToGfxstreamFormat(virglFormat), expected) << "virglFormat=" << virglFormat;
+    }
+    EXPECT_EQ(GetGfxstreamFormatFromVirglFormat(0), std::nullopt);
+    EXPECT_EQ(ToGfxstreamFormat(0), std::nullopt);
 }
+
+TEST(VirtioGpuFormatUtilsTest, DrmFourccToVirglFormat) {
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_ARGB8888), VIRGL_FORMAT_B8G8R8A8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_XRGB8888), VIRGL_FORMAT_B8G8R8X8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_RGB565), VIRGL_FORMAT_B5G6R5_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_ABGR8888), VIRGL_FORMAT_R8G8B8A8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_XBGR8888), VIRGL_FORMAT_R8G8B8X8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_BGR888), VIRGL_FORMAT_R8G8B8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_GR88), VIRGL_FORMAT_R8G8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_R8), VIRGL_FORMAT_R8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_R16), VIRGL_FORMAT_R16_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_ABGR16161616F), VIRGL_FORMAT_R16G16B16A16_FLOAT);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_ABGR2101010), VIRGL_FORMAT_R10G10B10A2_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_NV12), VIRGL_FORMAT_NV12);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_P010), VIRGL_FORMAT_P010);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_P210), VIRGL_FORMAT_P210);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_YVU420), VIRGL_FORMAT_YV12);
+    // Formats accepted by GetGfxstreamFormatFromDrmFormat() without a
+    // corresponding VIRGL_FORMAT_* constant must return std::nullopt.
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_NV21), std::nullopt);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_YUV420), std::nullopt);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_ARGB2101010), std::nullopt);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_XRGB2101010), std::nullopt);
+    // Byte-order or alpha variants of a mapped Virgl format must not alias it.
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_RGB888), std::nullopt);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_RG88), std::nullopt);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_XBGR2101010), std::nullopt);
+    EXPECT_EQ(DrmFourccToVirglFormat(0), std::nullopt);
+}
+
+#ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+TEST(VirtioGpuFormatUtilsTest, ResourceGetInfoCoversColorYuvAndDepthFormats) {
+    struct FormatCase {
+        uint32_t virglFormat;
+        uint32_t expectedFourcc;
+        uint32_t expectedBpp;
+    };
+    const FormatCase kCases[] = {
+        {VIRGL_FORMAT_B8G8R8A8_UNORM, DRM_FORMAT_ARGB8888, 4},
+        {VIRGL_FORMAT_B8G8R8X8_UNORM, DRM_FORMAT_XRGB8888, 4},
+        {VIRGL_FORMAT_B5G6R5_UNORM, DRM_FORMAT_RGB565, 2},
+        {VIRGL_FORMAT_R8G8B8A8_UNORM, DRM_FORMAT_ABGR8888, 4},
+        {VIRGL_FORMAT_R8G8B8X8_UNORM, DRM_FORMAT_XBGR8888, 4},
+        {VIRGL_FORMAT_R8G8B8_UNORM, DRM_FORMAT_BGR888, 3},
+        {VIRGL_FORMAT_R8G8_UNORM, DRM_FORMAT_GR88, 2},
+        {VIRGL_FORMAT_R8_UNORM, DRM_FORMAT_R8, 1},
+        {VIRGL_FORMAT_R16_UNORM, DRM_FORMAT_R16, 2},
+        {VIRGL_FORMAT_R16G16B16A16_FLOAT, DRM_FORMAT_ABGR16161616F, 8},
+        {VIRGL_FORMAT_R10G10B10A2_UNORM, DRM_FORMAT_ABGR2101010, 4},
+        {VIRGL_FORMAT_NV12, DRM_FORMAT_NV12, 1},
+        {VIRGL_FORMAT_P010, DRM_FORMAT_P010, 2},
+        {VIRGL_FORMAT_P210, DRM_FORMAT_P210, 2},
+        {VIRGL_FORMAT_YV12, DRM_FORMAT_YVU420, 1},
+        {VIRGL_FORMAT_Z16_UNORM, DRM_FORMAT_INVALID, 2},
+        {VIRGL_FORMAT_Z24X8_UNORM, DRM_FORMAT_INVALID, 4},
+        {VIRGL_FORMAT_Z24_UNORM_S8_UINT, DRM_FORMAT_INVALID, 4},
+        {VIRGL_FORMAT_Z32_FLOAT, DRM_FORMAT_INVALID, 4},
+        {VIRGL_FORMAT_Z32_FLOAT_S8X24_UINT, DRM_FORMAT_INVALID, 8},
+    };
+    for (const auto& c : kCases) {
+        snapshot::VirtioGpuResourceSnapshot snap;
+        snap.set_id(100);
+        snap.set_type(
+            static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::COLOR_BUFFER));
+        auto* args = snap.mutable_create_args();
+        args->set_id(100);
+        args->set_target(2);  // PIPE_TEXTURE_2D
+        args->set_format(c.virglFormat);
+        args->set_bind(VIRGL_BIND_SAMPLER_VIEW);
+        args->set_width(16);
+        args->set_height(16);
+        args->set_depth(1);
+        args->set_array_size(1);
+
+        auto resOpt = VirtioGpuResource::Restore(snap);
+        ASSERT_TRUE(resOpt.has_value()) << "virglFormat=" << c.virglFormat;
+        struct stream_renderer_resource_info info = {};
+        ASSERT_EQ(resOpt->GetInfo(&info), 0) << "virglFormat=" << c.virglFormat;
+        EXPECT_EQ(static_cast<uint32_t>(info.drm_fourcc), c.expectedFourcc)
+            << "virglFormat=" << c.virglFormat;
+        EXPECT_EQ(info.virgl_format, c.virglFormat);
+        // 16-pixel-wide rows: 16-byte aligned, except YV12 which aligns to 32.
+        const uint32_t expectedStride =
+            c.virglFormat == VIRGL_FORMAT_YV12 ? 32u : 16u * c.expectedBpp;
+        EXPECT_EQ(info.stride, expectedStride) << "virglFormat=" << c.virglFormat;
+        if (c.expectedFourcc != DRM_FORMAT_INVALID) {
+            EXPECT_EQ(DrmFourccToVirglFormat(static_cast<uint32_t>(info.drm_fourcc)),
+                      c.virglFormat);
+        }
+    }
+
+    // Non-multiple-of-16 width exercises stride round-up (16-byte generic, 32-byte YV12).
+    for (const auto& [fmt, expectedStride] : std::vector<std::pair<uint32_t, uint32_t>>{
+             {VIRGL_FORMAT_R8G8B8A8_UNORM, 80u}, {VIRGL_FORMAT_YV12, 32u}}) {
+        snapshot::VirtioGpuResourceSnapshot snap;
+        snap.set_id(101);
+        snap.set_type(
+            static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::COLOR_BUFFER));
+        auto* args = snap.mutable_create_args();
+        args->set_id(101);
+        args->set_target(2);
+        args->set_format(fmt);
+        args->set_bind(VIRGL_BIND_SAMPLER_VIEW);
+        args->set_width(17);
+        args->set_height(16);
+        args->set_depth(1);
+        args->set_array_size(1);
+        auto resOpt = VirtioGpuResource::Restore(snap);
+        ASSERT_TRUE(resOpt.has_value());
+        struct stream_renderer_resource_info info = {};
+        ASSERT_EQ(resOpt->GetInfo(&info), 0);
+        EXPECT_EQ(info.stride, expectedStride) << "virglFormat=" << fmt;
+    }
+
+    // Stride exceeding uint32_t max must return EINVAL.
+    {
+        snapshot::VirtioGpuResourceSnapshot snap;
+        snap.set_id(102);
+        snap.set_type(
+            static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::COLOR_BUFFER));
+        auto* args = snap.mutable_create_args();
+        args->set_id(102);
+        args->set_target(2);
+        args->set_format(VIRGL_FORMAT_R8G8B8A8_UNORM);
+        args->set_bind(VIRGL_BIND_SAMPLER_VIEW);
+        args->set_width(0x80000000u);
+        args->set_height(1);
+        args->set_depth(1);
+        args->set_array_size(1);
+        auto resOpt = VirtioGpuResource::Restore(snap);
+        ASSERT_TRUE(resOpt.has_value());
+        struct stream_renderer_resource_info info = {};
+        EXPECT_EQ(resOpt->GetInfo(&info), EINVAL);
+    }
+}
+#endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
 
 TEST(VirtioGpuFrontendImportResourceTest, ValidatesImportArgumentsAndHandlesExistingResource) {
     VirtioGpuFrontend frontend;
