@@ -678,6 +678,19 @@ class VkEmulation {
         VulkanDispatch* vk, ColorBufferInfo* cbInfoPtr, VkDeviceSize minSize);
 #endif
 
+    // Validates size, Vulkan device/driver UUID match, and memory type index for an imported
+    // Buffer or ColorBuffer descriptor.
+    bool validateImportedVulkanMetadataLocked(
+        const char* resourceLabel, uint32_t handle,
+        const struct ::stream_renderer_import_data* importData) const REQUIRES(mMutex);
+
+    // Creates the external VkBuffer, imports its backing ExternalMemoryInfo, and binds it.
+    // Rejects imports whose |importSize| is smaller than the VkBuffer memory requirements.
+    // On failure, destroys any allocated Vulkan objects and restores |bufInfo->memory.size|.
+    bool createAndBindImportedBufferLocked(uint32_t handle, uint32_t streamHandleType,
+                                           VkDeviceSize importSize, BufferInfo* bufInfo)
+        REQUIRES(mMutex);
+
     bool readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int pixelsWidth,
                                         int pixelsHeight, GFXSTREAM_ROTATION pixelsRotation,
                                         const Rect& rect, GfxstreamFormat pixelsFormat,
