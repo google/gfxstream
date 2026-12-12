@@ -23,6 +23,7 @@
 
 #include <glm/gtc/type_ptr.hpp>
 #include <iomanip>
+#include <limits>
 #include <ostream>
 #include <sstream>
 #include <unordered_set>
@@ -221,6 +222,100 @@ float rotationToDegrees(gfxstream::GFXSTREAM_ROTATION rotation) {
             return 0.0f;
     }
 }
+
+// Validates that external memory import is supported on the device and that an imported
+// stream_renderer_handle carries a handle type compatible with the active device
+// externalMemoryMode/supportsDmaBuf and a non-sentinel OS handle value.
+bool validateImportHandle(const char* resourceLabel, uint32_t resourceHandle,
+                          const struct ::stream_renderer_handle* importHandle,
+                          bool supportsExternalMemoryImport,
+                          ExternalMemory::Mode externalMemoryMode, bool supportsDmaBuf) {
+    if (!supportsExternalMemoryImport) {
+        GFXSTREAM_ERROR("Failed to import %s %u: device does not support external memory import.",
+                        resourceLabel, resourceHandle);
+        return false;
+    }
+#ifdef _WIN32
+    (void)supportsDmaBuf;
+    const uint32_t handleType = importHandle->handle_type;
+    if (handleType == STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32) {
+        if (externalMemoryMode != ExternalMemory::Mode::OpaqueWin32) {
+            GFXSTREAM_ERROR(
+                "Failed to import %s %u: OPAQUE_WIN32 handle incompatible with external memory "
+                "mode %s.",
+                resourceLabel, resourceHandle, ExternalMemory::to_string(externalMemoryMode));
+            return false;
+        }
+    } else {
+        GFXSTREAM_ERROR("Failed to import %s %u: unsupported handle_type %u.", resourceLabel,
+                        resourceHandle, handleType);
+        return false;
+    }
+    if (importHandle->os_handle == 0 || importHandle->os_handle == -1) {
+        GFXSTREAM_ERROR("Failed to import %s %u: invalid os_handle %lld.", resourceLabel,
+                        resourceHandle, static_cast<long long>(importHandle->os_handle));
+        return false;
+    }
+#else
+    const uint32_t handleType = importHandle->handle_type;
+    if (handleType == STREAM_HANDLE_TYPE_MEM_OPAQUE_FD) {
+        // Only OpaqueFd and DmaBuf modes guarantee VK_KHR_external_memory_fd with OPAQUE_FD
+        // support; AndroidAHB mode uses AHB / DMA-BUF handle types downstream.
+        if (externalMemoryMode != ExternalMemory::Mode::OpaqueFd &&
+            externalMemoryMode != ExternalMemory::Mode::DmaBuf) {
+            GFXSTREAM_ERROR(
+                "Failed to import %s %u: OPAQUE_FD handle incompatible with external memory mode "
+                "%s.",
+                resourceLabel, resourceHandle, ExternalMemory::to_string(externalMemoryMode));
+            return false;
+        }
+    } else if (handleType == STREAM_HANDLE_TYPE_MEM_DMABUF) {
+        const bool dmaBufModeSupported =
+            externalMemoryMode == ExternalMemory::Mode::DmaBuf ||
+            ((externalMemoryMode == ExternalMemory::Mode::OpaqueFd ||
+              externalMemoryMode == ExternalMemory::Mode::AndroidAHB) &&
+             supportsDmaBuf);
+        if (!dmaBufModeSupported) {
+            GFXSTREAM_ERROR(
+                "Failed to import %s %u: DMA_BUF handle requires VK_EXT_external_memory_dma_buf "
+                "(mode=%s, supportsDmaBuf=%d).",
+                resourceLabel, resourceHandle, ExternalMemory::to_string(externalMemoryMode),
+                supportsDmaBuf ? 1 : 0);
+            return false;
+        }
+    } else {
+        GFXSTREAM_ERROR("Failed to import %s %u: unsupported handle_type %u.", resourceLabel,
+                        resourceHandle, handleType);
+        return false;
+    }
+    if (importHandle->os_handle < 0 || importHandle->os_handle > std::numeric_limits<int>::max()) {
+        GFXSTREAM_ERROR("Failed to import %s %u: invalid os_handle %lld.", resourceLabel,
+                        resourceHandle, static_cast<long long>(importHandle->os_handle));
+        return false;
+    }
+#endif
+    return true;
+}
+
+// Maps a stream_renderer_handle handle_type to the corresponding Vulkan external memory bit
+// required on VkExternalMemory{Buffer,Image}CreateInfo::handleTypes.
+VkExternalMemoryHandleTypeFlags getVkExternalMemoryHandleType(uint32_t streamHandleType) {
+#ifdef _WIN32
+    (void)streamHandleType;
+    return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+#else
+    return (streamHandleType == STREAM_HANDLE_TYPE_MEM_DMABUF)
+               ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+               : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+#endif
+}
+
+// Shared usage mask for host Buffer VkBuffers so exported and cross-process imported buffers have
+// identical VkBufferCreateInfo::usage (required for dedicated imports, VUID 01877 / 01879).
+constexpr VkBufferUsageFlags kDefaultVkBufferUsageFlags =
+    VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
 }  // namespace
 
@@ -5236,9 +5331,7 @@ bool VkEmulation::setupVkBuffer(uint64_t size, uint32_t bufferHandle, bool vulka
     res.handle = bufferHandle;
 
     res.size = size;
-    res.usageFlags = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
-                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    res.usageFlags = kDefaultVkBufferUsageFlags;
     res.createFlags = 0;
 
     res.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -5383,8 +5476,167 @@ bool VkEmulation::teardownVkBuffer(uint32_t bufferHandle) {
     return true;
 }
 
-bool VkEmulation::importBuffer(uint32_t handle,
-                               const struct ::stream_renderer_handle* importHandle,
+bool VkEmulation::validateImportedVulkanMetadataLocked(
+    const char* resourceLabel, uint32_t handle,
+    const struct ::stream_renderer_import_data* importData) const {
+    if (importData->size == 0) {
+        GFXSTREAM_ERROR("Failed to import %s %u: invalid size 0.", resourceLabel, handle);
+        return false;
+    }
+
+    if (std::memcmp(importData->info_vulkan.device_id.device_uuid, mDeviceInfo.idProps.deviceUUID,
+                    VK_UUID_SIZE) != 0 ||
+        std::memcmp(importData->info_vulkan.device_id.driver_uuid, mDeviceInfo.idProps.driverUUID,
+                    VK_UUID_SIZE) != 0) {
+        GFXSTREAM_ERROR("Failed to import %s %u: Vulkan device_id mismatch.", resourceLabel,
+                        handle);
+        return false;
+    }
+
+    const uint32_t typeIndex = importData->info_vulkan.memory_index;
+    if (typeIndex >= mDeviceInfo.memProps.memoryTypeCount) {
+        GFXSTREAM_ERROR("Failed to import %s %u: invalid memory_index %u.", resourceLabel, handle,
+                        typeIndex);
+        return false;
+    }
+
+    return true;
+}
+
+bool VkEmulation::createAndBindImportedBufferLocked(uint32_t handle, uint32_t streamHandleType,
+                                                    VkDeviceSize importSize, BufferInfo* bufInfo) {
+    VulkanDispatch* vk = mDvk;
+
+    VkExternalMemoryBufferCreateInfo extBufferCi = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .pNext = nullptr,
+        .handleTypes = getVkExternalMemoryHandleType(streamHandleType),
+    };
+    VkBufferCreateInfo bufferCi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = &extBufferCi,
+        .flags = 0,
+        .size = importSize,
+        .usage = kDefaultVkBufferUsageFlags,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = 0,
+        .pQueueFamilyIndices = nullptr,
+    };
+    bufInfo->createFlags = bufferCi.flags;
+    bufInfo->usageFlags = bufferCi.usage;
+    bufInfo->sharingMode = bufferCi.sharingMode;
+
+    VkResult res = vk->vkCreateBuffer(mDevice, &bufferCi, nullptr, &bufInfo->buffer);
+    if (res != VK_SUCCESS) {
+        GFXSTREAM_ERROR("Failed to create imported VkBuffer for handle %u: %s", handle,
+                        string_VkResult(res));
+        bufInfo->buffer = VK_NULL_HANDLE;
+        return false;
+    }
+
+    // Query buffer memory requirements (and dedicated allocation preference for non-host
+    // external memory modes) and validate memoryTypeBits.
+    VkMemoryRequirements memReqs = {};
+    bool requiresDedicated = false;
+    if (vk->vkGetBufferMemoryRequirements2KHR) {
+        VkMemoryDedicatedRequirements dedicatedReqs = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+            .pNext = nullptr,
+        };
+        VkMemoryRequirements2 reqs2 = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+            .pNext = &dedicatedReqs,
+        };
+        VkBufferMemoryRequirementsInfo2 reqsInfo2 = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+            .pNext = nullptr,
+            .buffer = bufInfo->buffer,
+        };
+        vk->vkGetBufferMemoryRequirements2KHR(mDevice, &reqsInfo2, &reqs2);
+        memReqs = reqs2.memoryRequirements;
+        requiresDedicated = dedicatedReqs.requiresDedicatedAllocation != VK_FALSE;
+    } else {
+        vk->vkGetBufferMemoryRequirements(mDevice, bufInfo->buffer, &memReqs);
+    }
+
+    if (bufInfo->memory.typeIndex >= VK_MAX_MEMORY_TYPES ||
+        (memReqs.memoryTypeBits & (uint32_t{1} << bufInfo->memory.typeIndex)) == 0) {
+        GFXSTREAM_ERROR(
+            "Failed to import Buffer %u: memory_index %u is incompatible with buffer "
+            "memoryTypeBits 0x%x.",
+            handle, bufInfo->memory.typeIndex, memReqs.memoryTypeBits);
+        vk->vkDestroyBuffer(mDevice, bufInfo->buffer, nullptr);
+        bufInfo->buffer = VK_NULL_HANDLE;
+        return false;
+    }
+
+    // The exported allocation is exactly |importSize| bytes; allocating more would violate
+    // VUID-VkMemoryAllocateInfo-allocationSize-01742 and map past the imported memory.
+    if (memReqs.size > importSize) {
+        GFXSTREAM_ERROR(
+            "Failed to import Buffer %u: imported allocation (%llu bytes) is smaller than the "
+            "VkBuffer memory requirements (%llu bytes).",
+            handle, static_cast<unsigned long long>(importSize),
+            static_cast<unsigned long long>(memReqs.size));
+        vk->vkDestroyBuffer(mDevice, bufInfo->buffer, nullptr);
+        bufInfo->buffer = VK_NULL_HANDLE;
+        return false;
+    }
+    // VUID-VkMemoryDedicatedAllocateInfo-buffer-02965 requires allocationSize >= memReqs.size
+    // (already enforced by the memReqs.size > importSize check above) for non-AHB/QNX allocations.
+    const bool useDedicated = requiresDedicated;
+    bufInfo->memory.dedicatedAllocation = useDedicated;
+    VkMemoryDedicatedAllocateInfo dedicatedInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .image = VK_NULL_HANDLE,
+        .buffer = bufInfo->buffer,
+    };
+    if (!importExternalMemory(vk, mDevice, &bufInfo->memory,
+                              useDedicated ? &dedicatedInfo : nullptr, &bufInfo->memory.memory)) {
+        GFXSTREAM_ERROR("Failed to import external memory for Buffer %u.", handle);
+        vk->vkDestroyBuffer(mDevice, bufInfo->buffer, nullptr);
+        bufInfo->buffer = VK_NULL_HANDLE;
+        return false;
+    }
+
+    res = vk->vkBindBufferMemory(mDevice, bufInfo->buffer, bufInfo->memory.memory, 0);
+    if (res != VK_SUCCESS) {
+        GFXSTREAM_ERROR("Failed to bind imported VkBuffer memory for handle %u: %s", handle,
+                        string_VkResult(res));
+        vk->vkFreeMemory(mDevice, bufInfo->memory.memory, nullptr);
+        bufInfo->memory.memory = VK_NULL_HANDLE;
+        vk->vkDestroyBuffer(mDevice, bufInfo->buffer, nullptr);
+        bufInfo->buffer = VK_NULL_HANDLE;
+        return false;
+    }
+
+    const VkMemoryPropertyFlags memoryProperty =
+        mDeviceInfo.memProps.memoryTypes[bufInfo->memory.typeIndex].propertyFlags;
+    if (memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        res = vk->vkMapMemory(mDevice, bufInfo->memory.memory, 0, bufInfo->memory.size, 0,
+                              &bufInfo->memory.mappedPtr);
+        if (res != VK_SUCCESS) {
+            GFXSTREAM_ERROR("Failed to map host-visible memory for imported Buffer %u: %s", handle,
+                            string_VkResult(res));
+            vk->vkFreeMemory(mDevice, bufInfo->memory.memory, nullptr);
+            bufInfo->memory.memory = VK_NULL_HANDLE;
+            vk->vkDestroyBuffer(mDevice, bufInfo->buffer, nullptr);
+            bufInfo->buffer = VK_NULL_HANDLE;
+            bufInfo->memory.mappedPtr = nullptr;
+            return false;
+        }
+        bufInfo->memory.pageOffset =
+            reinterpret_cast<uint64_t>(bufInfo->memory.mappedPtr) % kPageSize;
+        // The imported buffer is already bound at offset 0 with exact size |bufInfo->memory.size|;
+        // never shift bindOffset forward past offset 0 or past the end of the allocation.
+        // mapGpaToBufferHandle() enforces page alignment before permitting GPA mappings.
+        bufInfo->memory.bindOffset = 0u;
+    }
+    return true;
+}
+
+bool VkEmulation::importBuffer(uint32_t handle, const struct ::stream_renderer_handle* importHandle,
                                const struct ::stream_renderer_import_data* importData) {
     if (!importHandle || !importData) {
         return false;
@@ -5392,64 +5644,44 @@ bool VkEmulation::importBuffer(uint32_t handle,
 
     std::lock_guard<std::mutex> lock(mMutex);
 
-#ifdef _WIN32
-    return false;
-#else
+    if (mBuffers.find(handle) != mBuffers.end()) {
+        GFXSTREAM_ERROR("Failed to import Buffer %u: handle already exists.", handle);
+        return false;
+    }
     if (!(importData->flags & STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO)) {
         GFXSTREAM_ERROR("Failed to import Buffer %u: missing Vulkan info.", handle);
         return false;
     }
-
-    if (importHandle->handle_type != STREAM_HANDLE_TYPE_MEM_OPAQUE_FD &&
-        importHandle->handle_type != STREAM_HANDLE_TYPE_MEM_DMABUF) {
-        GFXSTREAM_ERROR("Failed to import Buffer %u: unsupported handle_type %u.", handle,
-                        importHandle->handle_type);
+    if (!validateImportHandle("Buffer", handle, importHandle,
+                              mDeviceInfo.supportsExternalMemoryImport,
+                              mDeviceInfo.externalMemoryMode, mDeviceInfo.supportsDmaBuf) ||
+        !validateImportedVulkanMetadataLocked("Buffer", handle, importData)) {
         return false;
     }
 
-    if (importHandle->os_handle < 0) {
-        GFXSTREAM_ERROR("Failed to import Buffer %u: invalid os_handle %lld.", handle,
-                        static_cast<long long>(importHandle->os_handle));
-        return false;
-    }
-
-    if (importData->size == 0) {
-        GFXSTREAM_ERROR("Failed to import Buffer %u: invalid size 0.", handle);
-        return false;
-    }
-
-    if (std::memcmp(importData->info_vulkan.device_id.device_uuid,
-                    mDeviceInfo.idProps.deviceUUID, VK_UUID_SIZE) != 0 ||
-        std::memcmp(importData->info_vulkan.device_id.driver_uuid,
-                    mDeviceInfo.idProps.driverUUID, VK_UUID_SIZE) != 0) {
-        GFXSTREAM_ERROR("Failed to import Buffer %u: Vulkan device_id mismatch.", handle);
-        return false;
-    }
-
-    const uint32_t typeIndex = importData->info_vulkan.memory_index;
-    if (typeIndex >= mDeviceInfo.memProps.memoryTypeCount) {
-        GFXSTREAM_ERROR("Failed to import Buffer %u: invalid memory_index %u.", handle, typeIndex);
-        return false;
-    }
-
-    ExternalHandleInfo handleInfo = {
-        .handle = static_cast<ExternalHandleType>(importHandle->os_handle),
-        .streamHandleType = importHandle->handle_type,
-    };
-
-    VkEmulation::BufferInfo bufInfo;
+    VkEmulation::BufferInfo bufInfo = {};
     bufInfo.handle = handle;
     bufInfo.size = importData->size;
     bufInfo.glExported = false;
     bufInfo.vulkanMode = VkEmulation::VulkanMode::VulkanOnly;
     bufInfo.memory.size = importData->size;
-    bufInfo.memory.typeIndex = typeIndex;
+    bufInfo.memory.typeIndex = importData->info_vulkan.memory_index;
     bufInfo.memory.dedicatedAllocation = false;
-    bufInfo.memory.handleInfo = handleInfo;
-    mBuffers[handle] = bufInfo;
+    bufInfo.memory.handleInfo = ExternalHandleInfo{
+        .handle = static_cast<ExternalHandleType>(importHandle->os_handle),
+        .streamHandleType = importHandle->handle_type,
+    };
 
+    // Bind immediately when a Vulkan device is initialized so cross-process buffer transfers and
+    // vkBindBufferMemory consumers find a live VkBuffer handle.
+    if (mDvk && mDevice != VK_NULL_HANDLE &&
+        !createAndBindImportedBufferLocked(handle, importHandle->handle_type, importData->size,
+                                           &bufInfo)) {
+        return false;
+    }
+
+    mBuffers[handle] = bufInfo;
     return true;
-#endif
 }
 
 bool VkEmulation::importColorBuffer(uint32_t handle,

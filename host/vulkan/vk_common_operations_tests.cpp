@@ -32,6 +32,8 @@
 #include "gfxstream/BumpPool.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
 #include "gfxstream/host/features.h"
+#include "gfxstream/host/gfxstream_format.h"
+#include "gfxstream/virtio-gpu-gfxstream-renderer.h"
 #include "vulkan/render_thread_info_vk.h"
 #include "vulkan/vk_decoder_global_state.h"
 #include "vulkan/vk_snapshot_handles.h"
@@ -162,6 +164,63 @@ TEST_F(VkEmulationBufferTransferTest, TreatsZeroSizeTransfersAsNoOp) {
 
     mVkEmu->teardownVkBuffer(kBufferHandle);
 }
+
+#if !defined(__ANDROID__)
+TEST_F(VkEmulationBufferTransferTest, ImportExportBufferRoundTrip) {
+    constexpr uint64_t kBufferSize = 4096;
+    constexpr uint32_t kSrcHandle = 200;
+    constexpr uint32_t kDstHandle = 201;
+    ASSERT_TRUE(mVkEmu->setupVkBuffer(kBufferSize, kSrcHandle, /*vulkanOnly=*/true,
+                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+
+    auto dupHandleOpt = mVkEmu->dupBufferExtMemoryHandle(kSrcHandle);
+    if (!dupHandleOpt) {
+        mVkEmu->teardownVkBuffer(kSrcHandle);
+        GTEST_SKIP() << "Host Vulkan driver does not export external buffer memory handles.";
+    }
+
+    VkDeviceSize allocSize = 0;
+    uint32_t memTypeIndex = 0;
+    bool isDedicated = false;
+    ASSERT_TRUE(
+        mVkEmu->getBufferAllocationInfo(kSrcHandle, &allocSize, &memTypeIndex, &isDedicated));
+    const VulkanInfo vkInfo = mVkEmu->getVulkanInfo(memTypeIndex);
+
+    struct stream_renderer_handle importHandle = {
+        .os_handle = dupHandleOpt->handle,
+        .handle_type = dupHandleOpt->streamHandleType,
+    };
+    struct stream_renderer_import_data importData = {};
+    importData.flags = STREAM_RENDERER_IMPORT_FLAG_VULKAN_INFO;
+    importData.size = static_cast<uint32_t>(allocSize);
+    importData.info_vulkan.memory_index = vkInfo.memoryIndex;
+    std::memcpy(importData.info_vulkan.device_id.device_uuid, vkInfo.deviceUUID, VK_UUID_SIZE);
+    std::memcpy(importData.info_vulkan.device_id.driver_uuid, vkInfo.driverUUID, VK_UUID_SIZE);
+
+    ASSERT_TRUE(mVkEmu->importBuffer(kDstHandle, &importHandle, &importData));
+
+    // Re-importing over an already-present handle must fail without leaking the live buffer.
+    EXPECT_FALSE(mVkEmu->importBuffer(kDstHandle, &importHandle, &importData));
+
+    // Host-visible imported buffers must be eagerly mapped so GPA mapping succeeds when the
+    // driver supports host-visible external memory types.
+    if (mVkEmu->mapGpaToBufferHandle(kSrcHandle, /*gpa=*/0x200000, kBufferSize) >= 0) {
+        EXPECT_GE(mVkEmu->mapGpaToBufferHandle(kDstHandle, /*gpa=*/0x100000, kBufferSize), 0);
+    }
+
+    // Verify writes to the source buffer are visible through the imported handle.
+    std::vector<uint8_t> written(kBufferSize, 0x3C);
+    std::vector<uint8_t> readBack(kBufferSize, 0x00);
+    EXPECT_TRUE(mVkEmu->updateBufferFromBytes(kSrcHandle, 0, kBufferSize, written.data()));
+    EXPECT_TRUE(mVkEmu->readBufferToBytes(kDstHandle, 0, kBufferSize, readBack.data()));
+    EXPECT_EQ(written, readBack);
+
+    mVkEmu->teardownVkBuffer(kDstHandle);
+    mVkEmu->teardownVkBuffer(kSrcHandle);
+}
+#endif  // !defined(__ANDROID__)
 
 TEST_F(VkEmulationBufferTransferTest, RejectsUndersizedDepthStencilColorBufferTransfers) {
     constexpr uint32_t kWidth = 8;
