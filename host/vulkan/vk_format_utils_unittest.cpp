@@ -424,6 +424,8 @@ TEST(VkFormatUtilsTest, PackUnpackD24S8RoundTrip) {
 
     TransferInfo transferInfo;
     ASSERT_THAT(getFormatTransferInfo(format, extent, &transferInfo), IsTrue());
+    EXPECT_THAT(transferInfo.unpackedBufferSize, Eq(64));
+    EXPECT_THAT(transferInfo.stagingBufferCopySize, Eq(80));
     ASSERT_THAT(transferInfo.packFunction, NotNull());
     ASSERT_THAT(transferInfo.unpackFunction, NotNull());
 
@@ -445,6 +447,14 @@ TEST(VkFormatUtilsTest, PackUnpackD24S8RoundTrip) {
     std::vector<uint8_t> roundTripped(natural.size(), 0);
     transferInfo.unpackFunction(extent, staging.data(), roundTripped.data());
     EXPECT_THAT(roundTripped, Eq(natural));
+
+    // Odd-pixel D16S8 has a 4-byte aligned stencil plane in staging (29 bytes) while its natural
+    // unpacked pixel payload is 3 bytes per pixel (27 bytes).
+    TransferInfo oddD16Info;
+    ASSERT_THAT(getFormatTransferInfo(VK_FORMAT_D16_UNORM_S8_UINT, {3, 3, 1}, &oddD16Info),
+                IsTrue());
+    EXPECT_THAT(oddD16Info.unpackedBufferSize, Eq(27));
+    EXPECT_THAT(oddD16Info.stagingBufferCopySize, Eq(29));
 }
 
 TEST(VkFormatUtilsTest, GetTransferInfoDepthStencilWithDepth) {
