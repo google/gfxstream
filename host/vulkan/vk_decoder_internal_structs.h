@@ -273,6 +273,8 @@ struct MemoryInfo {
     std::optional<gfxstream::base::HeapMemory> heapMemory;
     // virtio-gpu blobs
     uint64_t blobId = 0;
+    // Non-zero VkExportMemoryAllocateInfo::handleTypes when allocated for ExternalBlob export.
+    VkExternalMemoryHandleTypeFlags exportedExternalMemoryHandleTypes = 0;
 
     // Buffer, provided via vkAllocateMemory().
     std::optional<HandleType> boundBuffer;

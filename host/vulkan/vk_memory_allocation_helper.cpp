@@ -209,6 +209,22 @@ VkResult selectImportGuestBlobStrategy(uint64_t blobId,
 VkResult selectHostVisibleSharedMemoryStrategy(const VkMemoryAllocationHelper& helper,
                                                const VkMemoryAllocationInputs& inputs,
                                                VkMemoryAllocationPlan* outPlan) {
+    const bool allocateAsUdmabuf = helper.features->VulkanAllocateHostVisibleAsUdmabuf.enabled();
+    const VkExternalMemoryHandleTypeFlags requiredHandleType =
+        allocateAsUdmabuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                          : VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    if (inputs.dedicatedResourceExternalHandleTypes.has_value() &&
+        (*inputs.dedicatedResourceExternalHandleTypes & requiredHandleType) == 0) {
+        // The dedicated buffer/image was created without the external handle type required by
+        // SystemBlob / Udmabuf; fall back to a plain driver allocation to satisfy VUID 02985.
+        GFXSTREAM_WARNING(
+            "Falling back to DriverAllocatedStrategy for shared memory: dedicated resource "
+            "handleTypes=0x%x lacks required=0x%x.",
+            *inputs.dedicatedResourceExternalHandleTypes, requiredHandleType);
+        outPlan->strategy = DriverAllocatedStrategy{};
+        return VK_SUCCESS;
+    }
+
     // A system blob is imported as a host pointer, and a driver can ask for a
     // coarser alignment than a page: Apple silicon pages are 16KB.
     uint64_t blobAlignment = kPageSizeforBlob;
@@ -230,7 +246,6 @@ VkResult selectHostVisibleSharedMemoryStrategy(const VkMemoryAllocationHelper& h
     }
     outPlan->allocationSize = alignedSize;
 
-    const bool allocateAsUdmabuf = helper.features->VulkanAllocateHostVisibleAsUdmabuf.enabled();
     if (allocateAsUdmabuf) {
 #if defined(__linux__)
         if (!helper.canUseDmaBuf(inputs)) {
@@ -242,6 +257,10 @@ VkResult selectHostVisibleSharedMemoryStrategy(const VkMemoryAllocationHelper& h
         GFXSTREAM_ERROR("Import from shared memory should not work here");
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 #endif
+    } else {
+        // SystemBlob imports a host pointer via VkImportMemoryHostPointerInfoEXT, which cannot
+        // be combined with VkMemoryDedicatedAllocateInfo (VUID-VkMemoryAllocateInfo-pNext-02806).
+        outPlan->dedicatedAllocInfo.reset();
     }
 
     outPlan->strategy = HostVisibleSharedMemoryStrategy{
@@ -256,6 +275,20 @@ VkResult selectHostVisibleExternalBlobStrategy(const VkMemoryAllocationHelper& h
                                                const VkMemoryAllocationInputs& inputs,
                                                VkMemoryAllocationPlan* outPlan) {
     VkExternalMemoryHandleTypeFlags handleTypes = helper.defaultExternalMemoryHandleType;
+    if (handleTypes == 0 || handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_FLAG_BITS_MAX_ENUM ||
+        handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+        handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_SCREEN_BUFFER_BIT_QNX) {
+        // HOST_ALLOCATION_BIT_EXT and SCREEN_BUFFER_BIT_QNX are import-only
+        // (VUID-VkExportMemoryAllocateInfo-handleTypes-00656), and
+        // ExternalMemory::getHandleType(Mode::NotSupported) returns FLAG_BITS_MAX_ENUM; fall back
+        // to a plain driver allocation.
+        GFXSTREAM_DEBUG(
+            "Falling back to DriverAllocatedStrategy for ExternalBlob: default handleTypes=0x%x "
+            "is not exportable.",
+            handleTypes);
+        outPlan->strategy = DriverAllocatedStrategy{};
+        return VK_SUCCESS;
+    }
 #ifdef __linux__
     // In AndroidAHB mode, the memory is exported as an AHardwareBuffer. Also requesting the
     // dma-buf handle type makes some drivers (e.g. Adreno) export a handle that is not a valid
@@ -267,6 +300,21 @@ VkResult selectHostVisibleExternalBlobStrategy(const VkMemoryAllocationHelper& h
 #else
     (void)inputs;
 #endif
+    if (inputs.dedicatedResourceExternalHandleTypes.has_value()) {
+        const VkExternalMemoryHandleTypeFlags requestedHandleTypes = handleTypes;
+        handleTypes &= *inputs.dedicatedResourceExternalHandleTypes;
+        if (handleTypes == 0) {
+            // The dedicated buffer/image was created without compatible external handle types
+            // (e.g. PREINITIALIZED layout, DEDICATED_ONLY_BIT, or compressed mipmap mismatch);
+            // fall back to a plain driver allocation to satisfy VUID-vkBind*Memory-memory-02726/8.
+            GFXSTREAM_WARNING(
+                "Falling back to DriverAllocatedStrategy for ExternalBlob: requested "
+                "handleTypes=0x%x incompatible with dedicated resource handleTypes=0x%x.",
+                requestedHandleTypes, *inputs.dedicatedResourceExternalHandleTypes);
+            outPlan->strategy = DriverAllocatedStrategy{};
+            return VK_SUCCESS;
+        }
+    }
 
     outPlan->strategy = HostVisibleExternalBlobStrategy{
         .handleTypes = handleTypes,

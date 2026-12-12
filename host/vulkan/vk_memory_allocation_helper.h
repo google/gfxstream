@@ -180,6 +180,9 @@ struct VkMemoryAllocationInputs {
     bool dedicatedImageEligibleForShadowBind = false;
     VkImageTiling dedicatedImageTiling = VK_IMAGE_TILING_OPTIMAL;
     uint32_t dedicatedImageMemoryTypeBits = 0;
+    // When pAllocateInfo chains VkMemoryDedicatedAllocateInfo for a non-ANB VkBuffer or VkImage,
+    // holds the exact VkExternalMemory*CreateInfo::handleTypes used when creating that resource.
+    std::optional<VkExternalMemoryHandleTypeFlags> dedicatedResourceExternalHandleTypes;
     std::optional<ImportedColorBufferAllocationInfo> importedColorBufferInfo;
     std::optional<ImportedBufferAllocationInfo> importedBufferInfo;
 };
