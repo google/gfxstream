@@ -10911,6 +10911,9 @@ class VkDecoderGlobalState::Impl {
         memoryInfo.boundColorBuffer = plan.boundColorBuffer;
         memoryInfo.boundBuffer = plan.boundBuffer;
         memoryInfo.blobId = plan.blobId.value_or(0);
+        if (const auto* extBlob = std::get_if<HostVisibleExternalBlobStrategy>(&plan.strategy)) {
+            memoryInfo.exportedExternalMemoryHandleTypes = extBlob->handleTypes;
+        }
 
         if (auto* shmem = std::get_if<SharedMemory>(&plan.backing)) {
             memoryInfo.sharedMemory.emplace(std::move(*shmem));
@@ -11778,6 +11781,14 @@ class VkDecoderGlobalState::Impl {
         } else if (getFeatures().ExternalBlob.enabled() || info->boundColorBuffer.has_value()) {
             // A ColorBuffer's memory must always be exported for scanout, regardless of
             // ExternalBlob (which only governs the map_blob transport for non-scanout memory).
+            if (!info->boundColorBuffer.has_value() &&
+                info->exportedExternalMemoryHandleTypes == 0) {
+                GFXSTREAM_ERROR(
+                    "%s: ExternalBlob VkDeviceMemory:%p was allocated without exportable external "
+                    "memory handle types; cannot export blob.",
+                    __func__, memory);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
 #ifdef __APPLE__
             if (m_vkEmulation &&
                 m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::Metal) {
@@ -17013,24 +17024,43 @@ class VkDecoderGlobalState::Impl {
                     GFXSTREAM_ERROR("%s: External memory function not supported.", __func__);
                     return std::nullopt;
                 }
-                VkMemoryGetFdInfoKHR memoryGetFdInfo = {
-                    .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
-                    .pNext = nullptr,
-                    .memory = memory,
-                    .handleType = extMemMode == ExternalMemory::Mode::OpaqueFd
-                                      ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
-                                      : VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-                };
+                VkExternalMemoryHandleTypeFlagBits exportHandleType =
+                    extMemMode == ExternalMemory::Mode::OpaqueFd
+                        ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                        : VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
                 ret.streamHandleType = extMemMode == ExternalMemory::Mode::OpaqueFd
                                            ? STREAM_HANDLE_TYPE_MEM_OPAQUE_FD
                                            : STREAM_HANDLE_TYPE_MEM_DMABUF;
 
 #if defined(__linux__)
                 if (m_vkEmulation->supportsDmaBuf()) {
-                    memoryGetFdInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    exportHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
                     ret.streamHandleType = STREAM_HANDLE_TYPE_MEM_DMABUF;
                 }
 #endif
+                // Respect the handleTypes actually exported in VkExportMemoryAllocateInfo (e.g.,
+                // OPAQUE_FD-only when the device lacks VK_EXT_external_memory_dma_buf or a
+                // dedicated resource only supports OPAQUE_FD), avoiding
+                // VUID-VkMemoryGetFdInfoKHR-handleType-00672.
+                if (info && info->exportedExternalMemoryHandleTypes != 0 &&
+                    (info->exportedExternalMemoryHandleTypes & exportHandleType) == 0) {
+                    if ((info->exportedExternalMemoryHandleTypes &
+                         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) != 0) {
+                        exportHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+                        ret.streamHandleType = STREAM_HANDLE_TYPE_MEM_OPAQUE_FD;
+                    } else if ((info->exportedExternalMemoryHandleTypes &
+                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0) {
+                        exportHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                        ret.streamHandleType = STREAM_HANDLE_TYPE_MEM_DMABUF;
+                    }
+                }
+
+                VkMemoryGetFdInfoKHR memoryGetFdInfo = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+                    .pNext = nullptr,
+                    .memory = memory,
+                    .handleType = exportHandleType,
+                };
 
                 int fd = -1;
                 VkResult res = vk->vkGetMemoryFdKHR(device, &memoryGetFdInfo, &fd);

@@ -622,6 +622,149 @@ TEST_F(VkMemoryAllocationHelperTest, HostVisibleExternalBlobDoesNotExportDmaBufI
 }
 
 TEST_F(VkMemoryAllocationHelperTest,
+       HostVisibleExternalBlobIntersectsDedicatedResourceHandleTypes) {
+    mFeatures.ExternalBlob.setEnabled(true);
+    RebuildMemoryPropertiesHelper(/*hostColorBufferMemoryTypeIndex=*/0);
+    mHelper.defaultExternalMemoryHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    mHelper.supportsDmaBuf = true;
+    mAllocInputs.deviceHasDmaBufExt = true;
+
+    const VkMemoryAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 2,
+    };
+
+    // Dedicated resource supporting only OPAQUE_FD_BIT narrows VkExportMemoryAllocateInfo.
+    mAllocInputs.dedicatedResourceExternalHandleTypes =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    VkMemoryAllocationPlan narrowedPlan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &narrowedPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(narrowedPlan.kind(), Eq(MemoryAllocationKind::kHostVisibleExternalBlob));
+    narrowedPlan.WithVkMemoryAllocateInfo([&](const VkMemoryAllocateInfo& hostAllocInfo) {
+        const auto* exportInfo = vk_find_struct<VkExportMemoryAllocateInfo>(&hostAllocInfo);
+        ASSERT_THAT(exportInfo, NotNull());
+        EXPECT_THAT(exportInfo->handleTypes, Eq(static_cast<VkExternalMemoryHandleTypeFlags>(
+                                                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)));
+    });
+
+    // Dedicated resource created without external handle types (0) omits
+    // VkExportMemoryAllocateInfo so vkBind*Memory does not violate VUID 02726 / 02728.
+    mAllocInputs.dedicatedResourceExternalHandleTypes = 0;
+    VkMemoryAllocationPlan fallbackPlan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &fallbackPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(fallbackPlan.kind(), Eq(MemoryAllocationKind::kDriverAllocated));
+    fallbackPlan.WithVkMemoryAllocateInfo([&](const VkMemoryAllocateInfo& hostAllocInfo) {
+        EXPECT_THAT(vk_find_struct<VkExportMemoryAllocateInfo>(&hostAllocInfo), IsNull());
+    });
+
+    // Dedicated resource with handleTypes == 0 under AndroidAHB also falls back cleanly.
+    mHelper.externalMemoryMode = ExternalMemory::Mode::AndroidAHB;
+    mHelper.defaultExternalMemoryHandleType =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    VkMemoryAllocationPlan ahbFallbackPlan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &ahbFallbackPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(ahbFallbackPlan.kind(), Eq(MemoryAllocationKind::kDriverAllocated));
+    ahbFallbackPlan.WithVkMemoryAllocateInfo([&](const VkMemoryAllocateInfo& hostAllocInfo) {
+        EXPECT_THAT(vk_find_struct<VkExportMemoryAllocateInfo>(&hostAllocInfo), IsNull());
+    });
+
+    // Import-only HOST_ALLOCATION_BIT_EXT must never chain VkExportMemoryAllocateInfo
+    // (VUID-VkExportMemoryAllocateInfo-handleTypes-00656), even for non-dedicated allocations.
+    mHelper.externalMemoryMode = ExternalMemory::Mode::HostAllocation;
+    mHelper.defaultExternalMemoryHandleType =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    mAllocInputs.dedicatedResourceExternalHandleTypes = std::nullopt;
+    VkMemoryAllocationPlan hostAllocPlan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &hostAllocPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(hostAllocPlan.kind(), Eq(MemoryAllocationKind::kDriverAllocated));
+    hostAllocPlan.WithVkMemoryAllocateInfo([&](const VkMemoryAllocateInfo& hostAllocInfo) {
+        EXPECT_THAT(vk_find_struct<VkExportMemoryAllocateInfo>(&hostAllocInfo), IsNull());
+    });
+
+    // ExternalMemory::getHandleType(Mode::NotSupported) returns FLAG_BITS_MAX_ENUM (0x7FFFFFFF),
+    // not 0; it must fall back to DriverAllocatedStrategy without chaining an export struct.
+    mHelper.externalMemoryMode = ExternalMemory::Mode::NotSupported;
+    mHelper.defaultExternalMemoryHandleType =
+        ExternalMemory::getHandleType(ExternalMemory::Mode::NotSupported);
+    VkMemoryAllocationPlan notSupportedPlan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &notSupportedPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(notSupportedPlan.kind(), Eq(MemoryAllocationKind::kDriverAllocated));
+    notSupportedPlan.WithVkMemoryAllocateInfo([&](const VkMemoryAllocateInfo& hostAllocInfo) {
+        EXPECT_THAT(vk_find_struct<VkExportMemoryAllocateInfo>(&hostAllocInfo), IsNull());
+    });
+
+    // Import-only SCREEN_BUFFER_BIT_QNX must also fall back to DriverAllocatedStrategy.
+    mHelper.externalMemoryMode = ExternalMemory::Mode::QnxScreenBuffer;
+    mHelper.defaultExternalMemoryHandleType =
+        ExternalMemory::getHandleType(ExternalMemory::Mode::QnxScreenBuffer);
+    VkMemoryAllocationPlan qnxPlan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &qnxPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(qnxPlan.kind(), Eq(MemoryAllocationKind::kDriverAllocated));
+    qnxPlan.WithVkMemoryAllocateInfo([&](const VkMemoryAllocateInfo& hostAllocInfo) {
+        EXPECT_THAT(vk_find_struct<VkExportMemoryAllocateInfo>(&hostAllocInfo), IsNull());
+    });
+}
+
+TEST_F(VkMemoryAllocationHelperTest,
+       HostVisibleSharedMemoryChecksDedicatedHandleTypesAndStripsSystemBlobDedicatedInfo) {
+    mFeatures.SystemBlob.setEnabled(true);
+    RebuildMemoryPropertiesHelper(/*hostColorBufferMemoryTypeIndex=*/0);
+    mHelper.supportsExternalMemoryHostProperties = true;
+
+    VkMemoryDedicatedAllocateInfo dedicatedInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .image = reinterpret_cast<VkImage>(0x4444),
+        .buffer = VK_NULL_HANDLE,
+    };
+    const VkMemoryAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &dedicatedInfo,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 1,
+    };
+
+    // SystemBlob with compatible HOST_ALLOCATION_BIT_EXT strips VkMemoryDedicatedAllocateInfo
+    // to satisfy VUID-VkMemoryAllocateInfo-pNext-02806.
+    mAllocInputs.dedicatedResourceExternalHandleTypes =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkMemoryAllocationPlan sysBlobPlan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &sysBlobPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(sysBlobPlan.kind(), Eq(MemoryAllocationKind::kHostVisibleSharedMemory));
+    EXPECT_THAT(sysBlobPlan.dedicatedAllocInfo, Eq(std::nullopt));
+
+    // SystemBlob for a dedicated resource without HOST_ALLOCATION_BIT_EXT falls back to
+    // DriverAllocatedStrategy (preserving dedicatedAllocInfo) to satisfy VUID 02985.
+    mAllocInputs.dedicatedResourceExternalHandleTypes = 0;
+    VkMemoryAllocationPlan sysBlobFallbackPlan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &sysBlobFallbackPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(sysBlobFallbackPlan.kind(), Eq(MemoryAllocationKind::kDriverAllocated));
+    EXPECT_THAT(sysBlobFallbackPlan.dedicatedAllocInfo, Ne(std::nullopt));
+
+#if defined(__linux__)
+    // Udmabuf checks DMA_BUF_BIT_EXT on dedicatedResourceExternalHandleTypes.
+    mFeatures.SystemBlob.setEnabled(false);
+    mFeatures.VulkanAllocateHostVisibleAsUdmabuf.setEnabled(true);
+    mHelper.supportsDmaBuf = true;
+    mAllocInputs.deviceHasDmaBufExt = true;
+
+    mAllocInputs.dedicatedResourceExternalHandleTypes =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkMemoryAllocationPlan udmabufPlan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &udmabufPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(udmabufPlan.kind(), Eq(MemoryAllocationKind::kHostVisibleSharedMemory));
+    EXPECT_THAT(udmabufPlan.dedicatedAllocInfo, Ne(std::nullopt));
+
+    mAllocInputs.dedicatedResourceExternalHandleTypes = 0;
+    VkMemoryAllocationPlan udmabufFallbackPlan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &udmabufFallbackPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(udmabufFallbackPlan.kind(), Eq(MemoryAllocationKind::kDriverAllocated));
+#endif
+}
+
+TEST_F(VkMemoryAllocationHelperTest,
        HostVisibleExternalBlobMapsWhenDeviceUsesAstcCpuDecompression) {
     mFeatures.ExternalBlob.setEnabled(true);
     RebuildMemoryPropertiesHelper(/*hostColorBufferMemoryTypeIndex=*/0);
