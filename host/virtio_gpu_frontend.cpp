@@ -29,7 +29,13 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
-#if !defined(_WIN32)
+#include <limits>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
 #endif
 #if defined(__ANDROID__)
@@ -481,10 +487,19 @@ int VirtioGpuFrontend::importResource(uint32_t res_handle,
     } else if (!(import_data->flags & STREAM_RENDERER_IMPORT_FLAG_RESOURCE_EXISTS)) {
         auto resourceIt = mResources.find(res_handle);
         if (resourceIt != mResources.end()) {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+            if ((import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32 ||
+                 import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_SHM) &&
+                import_handle->os_handle != 0 && import_handle->os_handle != -1) {
+                CloseHandle(
+                    reinterpret_cast<HANDLE>(static_cast<intptr_t>(import_handle->os_handle)));
+            }
+#else
             if ((import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_OPAQUE_FD ||
-                 import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_DMABUF) &&
-                import_handle->os_handle >= 0) {
+                 import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_DMABUF ||
+                 import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_SHM) &&
+                import_handle->os_handle >= 0 &&
+                import_handle->os_handle <= std::numeric_limits<int>::max()) {
                 close(static_cast<int>(import_handle->os_handle));
             }
 #endif
