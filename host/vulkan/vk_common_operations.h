@@ -312,6 +312,22 @@ class VkEmulation {
     // waitForImportedColorBufferAllocationInfo().
     void setShuttingDown();
 
+    /// Callback invoked with no VkEmulation mutex held when a ColorBuffer or Buffer handle is
+    /// not yet registered in this process. Returns 0 after importing |handle|, or negative errno.
+    using MissingResourceCallback = int (*)(void* userData, uint32_t handle);
+
+    /// Registers or clears (when |cb| is nullptr) the missing-resource callback. Clearing or
+    /// replacing waits for any in-flight callback invocations to finish and must not be called
+    /// from inside the callback itself. Thread-safe.
+    void setMissingResourceCallback(MissingResourceCallback cb, void* userData);
+
+    /// Invokes the registered missing-resource callback (if any) for |handle| without holding
+    /// any VkEmulation mutex. Deduplicates concurrent requests for the same |handle| while
+    /// allowing distinct handles to run concurrently. Must not be called while holding
+    /// VkEmulation::mMutex or VkDecoderGlobalState::mMutex. Returns true if |handle| is already
+    /// present or the callback reported success (0).
+    bool tryImportMissingResource(uint32_t handle);
+
     // Returns the VkImageTiling of ColorBuffer |colorBufferHandle|'s image, or std::nullopt if
     // the ColorBuffer is unknown. Thread-safe.
     std::optional<VkImageTiling> getColorBufferTiling(uint32_t colorBufferHandle);
@@ -872,6 +888,18 @@ class VkEmulation {
 
     // Buffers are intended to back the guest's shareable Vulkan buffers.
     std::unordered_map<uint32_t, BufferInfo> mBuffers GUARDED_BY(mMutex);
+
+    // Protects registration, clearing, and in-flight tracking of mMissingResourceCallback.
+    // Released before invoking the callback itself so distinct handles run concurrently and no
+    // VkEmulation mutex is held across the callback.
+    // Lock order: mMissingResourceMutex is always acquired before mMutex (never while holding
+    // mMutex).
+    std::mutex mMissingResourceMutex;
+    std::condition_variable mMissingResourceCv;
+    MissingResourceCallback mMissingResourceCallback GUARDED_BY(mMissingResourceMutex) = nullptr;
+    void* mMissingResourceUserData GUARDED_BY(mMissingResourceMutex) = nullptr;
+    size_t mInFlightMissingResourceCalls GUARDED_BY(mMissingResourceMutex) = 0;
+    std::unordered_set<uint32_t> mInFlightMissingResourceHandles GUARDED_BY(mMissingResourceMutex);
 
     // In order to support VK_KHR_external_memory_(fd|win32) we need also to
     // support the concept of plain external memories that are just memory and

@@ -604,6 +604,14 @@ VG_EXPORT int stream_renderer_resource_sync_linear(uint32_t res_handle) {
     return sFrontend()->syncResourceLinear(res_handle);
 }
 
+VG_EXPORT void stream_renderer_set_missing_resource_callback(
+    stream_renderer_missing_resource_callback cb, void* user_data) {
+    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
+                          "stream_renderer_set_missing_resource_callback()");
+
+    sFrontend()->setMissingResourceCallback(cb, user_data);
+}
+
 VG_EXPORT int stream_renderer_suspend() {
     GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY, "stream_renderer_suspend()");
 

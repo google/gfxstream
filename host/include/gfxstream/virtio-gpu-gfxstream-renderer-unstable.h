@@ -154,6 +154,35 @@ VG_EXPORT int stream_renderer_resource_get_allocation_size(uint32_t res_handle, 
 // Returns 0 on success, or -EINVAL if the resource is unknown or has no attached backing.
 VG_EXPORT int stream_renderer_resource_sync_linear(uint32_t res_handle);
 
+// Callback invoked when a guest Vulkan renderer operation (such as
+// VkNativeBufferANDROID / VkImportColorBufferGOOGLE / VkImportBufferGOOGLE)
+// references a ColorBuffer or Buffer |res_handle| that has not yet been
+// imported into this process. Never invoked synchronously from VMM-thread
+// stream_renderer_* metadata queries (such as
+// stream_renderer_resource_get_allocation_size()).
+//
+// Threading: invoked on a renderer thread (for example an ASG RenderThread)
+// with no VkEmulation or VkDecoderGlobalState mutex held. Because
+// stream_renderer_* entry points are externally synchronized by the VMM, the
+// callback must marshal stream_renderer_import_resource(|res_handle|, ...) onto
+// the VMM thread (never calling stream_renderer_* concurrently with other VMM
+// operations) and return 0 on success (or a negative errno if the resource
+// cannot be imported), after which the renderer retries the lookup once. The
+// callback must not call stream_renderer_set_missing_resource_callback().
+typedef int (*stream_renderer_missing_resource_callback)(void* user_data, uint32_t res_handle);
+
+// Registers (or clears, when |cb| is NULL) the callback invoked when a
+// referenced ColorBuffer or Buffer resource is not yet present in this process.
+// Clearing or replacing waits for any in-flight callback invocations to finish
+// and therefore must not be called from inside the callback itself; if the
+// callback marshals stream_renderer_import_resource() onto the VMM thread, the
+// embedder must cancel/unblock any pending marshaled requests before calling
+// stream_renderer_set_missing_resource_callback(NULL, NULL) or
+// stream_renderer_teardown() on the VMM thread. Call after
+// stream_renderer_init(); stream_renderer_teardown() also clears the callback.
+VG_EXPORT void stream_renderer_set_missing_resource_callback(
+    stream_renderer_missing_resource_callback cb, void* user_data);
+
 struct GfxstreamMetrics {
     uint32_t render_thread_count;
 };

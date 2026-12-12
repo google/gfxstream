@@ -3326,14 +3326,88 @@ std::optional<VulkanInfo> VkEmulation::getColorBufferVulkanInfo(uint32_t colorBu
 }
 
 void VkEmulation::setShuttingDown() {
+    {
+        // Prevent new missing-resource callbacks from starting during teardown without blocking
+        // on in-flight callbacks (which may be marshaling onto the VMM thread).
+        std::lock_guard<std::mutex> cbLock(mMissingResourceMutex);
+        mMissingResourceCallback = nullptr;
+        mMissingResourceUserData = nullptr;
+    }
     std::lock_guard<std::mutex> lock(mMutex);
     mShuttingDown = true;
     mImportCv.notify_all();
 }
 
+void VkEmulation::setMissingResourceCallback(MissingResourceCallback cb, void* userData) {
+    std::unique_lock<std::mutex> lock(mMissingResourceMutex);
+    mMissingResourceCallback = cb;
+    mMissingResourceUserData = cb ? userData : nullptr;
+    mMissingResourceCv.wait(lock, [this]() {
+        gfxstream::base::ScopedLockAssertion lockAssertion(mMissingResourceMutex);
+        return mInFlightMissingResourceCalls == 0;
+    });
+}
+
+bool VkEmulation::tryImportMissingResource(uint32_t handle) {
+    if (handle == 0) {
+        return false;
+    }
+    MissingResourceCallback cb = nullptr;
+    void* userData = nullptr;
+    {
+        std::unique_lock<std::mutex> cbLock(mMissingResourceMutex);
+        mMissingResourceCv.wait(cbLock, [this, handle]() {
+            gfxstream::base::ScopedLockAssertion lockAssertion(mMissingResourceMutex);
+            return mInFlightMissingResourceHandles.count(handle) == 0;
+        });
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (mShuttingDown) {
+                return false;
+            }
+            const auto* cbInfo = gfxstream::base::find(mColorBuffers, handle);
+            if ((cbInfo && cbInfo->initialized) || gfxstream::base::find(mBuffers, handle)) {
+                return true;
+            }
+        }
+        if (!mMissingResourceCallback) {
+            return false;
+        }
+        cb = mMissingResourceCallback;
+        userData = mMissingResourceUserData;
+        ++mInFlightMissingResourceCalls;
+        mInFlightMissingResourceHandles.insert(handle);
+    }
+
+    const int res = cb(userData, handle);
+
+    {
+        std::lock_guard<std::mutex> cbLock(mMissingResourceMutex);
+        mInFlightMissingResourceHandles.erase(handle);
+        --mInFlightMissingResourceCalls;
+        mMissingResourceCv.notify_all();
+    }
+    if (res != 0) {
+        GFXSTREAM_WARNING("Missing-resource import callback failed for handle %u (res=%d).", handle,
+                          res);
+    }
+    return res == 0;
+}
+
 bool VkEmulation::waitForImportedColorBufferAllocationInfo(
     uint32_t colorBufferHandle, VkDeviceSize* outSize, uint32_t* outMemoryTypeIndex,
     bool* outMemoryIsDedicatedAlloc, void** outMappedPtr, std::chrono::milliseconds timeout) {
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (getColorBufferAllocationInfoLocked(colorBufferHandle, outSize, outMemoryTypeIndex,
+                                               outMemoryIsDedicatedAlloc, outMappedPtr)) {
+            return true;
+        }
+        if (mShuttingDown) {
+            return false;
+        }
+    }
+    (void)tryImportMissingResource(colorBufferHandle);
     std::unique_lock<std::mutex> lock(mMutex);
     gfxstream::base::ScopedLockAssertion lockAssertion(mMutex);
     bool found = getColorBufferAllocationInfoLocked(

@@ -21653,6 +21653,204 @@ TEST(VkDecoderGlobalStateSnapshotFilterTest,
     }
 }
 
+TEST(VkDecoderGlobalStateExternalBlobTest,
+     MissingResourceCallbackImportsColorBufferAndBufferViaDecoderEntryPoints) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+        << "Failed to configure graphics test environment";
+    VulkanDispatch* globalVk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(globalVk, nullptr);
+
+    const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+
+    RecordingGlobalState globalState;
+    gfxstream::host::FeatureSet features;
+    features.GlDirectMem.setEnabled(true);
+    features.VulkanQueueSubmitWithCommands.setEnabled(false);
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+
+    auto vkEmu = VkEmulation::create(globalVk, &globalState, features);
+    ASSERT_NE(vkEmu, nullptr);
+
+    VkDecoderGlobalState::initialize(vkEmu.get());
+    struct StateGuard {
+        ~StateGuard() { VkDecoderGlobalState::reset(); }
+    } stateGuard;
+    VkDecoderGlobalState* state = VkDecoderGlobalState::get();
+    ASSERT_NE(state, nullptr);
+
+    RenderThreadInfoVk threadInfo;
+    threadInfo.ctx_id = 1;
+    gfxstream::base::BumpPool pool;
+
+    const VkApplicationInfo appInfo = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "MissingResourceDecoderTest",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .pEngineName = "gfxstream",
+        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion = VK_API_VERSION_1_1,
+    };
+    const VkInstanceCreateInfo instanceCi = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &appInfo,
+    };
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateInstance(&pool, kInvalidSnapshotApiCallHandle,
+                                                     &instanceCi, nullptr, &boxedInstance));
+    uint32_t physCount = 0;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkEnumeratePhysicalDevices(&pool, kInvalidSnapshotApiCallHandle,
+                                                               boxedInstance, &physCount, nullptr));
+    ASSERT_GT(physCount, 0u);
+    std::vector<VkPhysicalDevice> physDevs(physCount, VK_NULL_HANDLE);
+    ASSERT_EQ(VK_SUCCESS,
+              state->on_vkEnumeratePhysicalDevices(&pool, kInvalidSnapshotApiCallHandle,
+                                                   boxedInstance, &physCount, physDevs.data()));
+    const float queuePriority = 1.0f;
+    const VkDeviceQueueCreateInfo queueCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = 0,
+        .queueCount = 1,
+        .pQueuePriorities = &queuePriority,
+    };
+    const VkDeviceCreateInfo deviceCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queueCi,
+    };
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateDevice(&pool, kInvalidSnapshotApiCallHandle,
+                                                   physDevs[0], &deviceCi, nullptr, &boxedDevice));
+
+    constexpr uint32_t kTransformCb = 801;
+    constexpr uint32_t kCreateImageCb = 802;
+    constexpr uint32_t kAllocCb = 803;
+    constexpr uint32_t kAllocBuf = 804;
+
+    struct CallbackRecorder {
+        VkEmulation* vkEmu = nullptr;
+        std::vector<uint32_t> importedHandles;
+    } recorder{vkEmu.get(), {}};
+
+    auto cb = [](void* userData, uint32_t handle) -> int {
+        auto* r = static_cast<CallbackRecorder*>(userData);
+        r->importedHandles.push_back(handle);
+        if (handle == kTransformCb || handle == kCreateImageCb || handle == kAllocCb) {
+            return r->vkEmu->createVkColorBuffer(16, 16, GfxstreamFormat::R8G8B8A8_UNORM, handle,
+                                                 /*vulkanOnly=*/true,
+                                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                 /*mipLevels=*/1)
+                       ? 0
+                       : -EIO;
+        }
+        if (handle == kAllocBuf) {
+            return r->vkEmu->setupVkBuffer(4096, handle, /*vulkanOnly=*/true,
+                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                       ? 0
+                       : -EIO;
+        }
+        return -ENOENT;
+    };
+    vkEmu->setMissingResourceCallback(cb, &recorder);
+
+    // transformImpl_VkImageCreateInfo_tohost() imports missing VkNativeBufferANDROID handle.
+    uint32_t transformHandle = kTransformCb;
+    VkNativeBufferANDROID transformAnb = {
+        .sType = VK_STRUCTURE_TYPE_NATIVE_BUFFER_ANDROID,
+        .pNext = nullptr,
+        .handle = &transformHandle,
+        .stride = 16,
+        .format = 1,
+        .usage = 0,
+    };
+    VkImageCreateInfo transformImgCi = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &transformAnb,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = {16, 16, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    state->transformImpl_VkImageCreateInfo_tohost(&transformImgCi, 1);
+    EXPECT_TRUE(vkEmu->getColorBufferInfo(kTransformCb).has_value());
+
+    // on_vkCreateImage() imports missing VkNativeBufferANDROID handle before acquiring mMutex.
+    uint32_t createImgHandle = kCreateImageCb;
+    VkNativeBufferANDROID createImgAnb = transformAnb;
+    createImgAnb.handle = &createImgHandle;
+    VkImageCreateInfo createImgCi = transformImgCi;
+    createImgCi.pNext = &createImgAnb;
+    VkImage boxedAnbImage = VK_NULL_HANDLE;
+    const VkResult anbCreateRes = state->on_vkCreateImage(
+        &pool, kInvalidSnapshotApiCallHandle, boxedDevice, &createImgCi, nullptr, &boxedAnbImage);
+    EXPECT_TRUE(vkEmu->getColorBufferInfo(kCreateImageCb).has_value());
+    if (anbCreateRes == VK_SUCCESS) {
+        state->on_vkDestroyImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, boxedAnbImage,
+                                 nullptr);
+    }
+
+    // on_vkAllocateMemory() with VkImportColorBufferGOOGLE imports missing ColorBuffer handle.
+    VkImportColorBufferGOOGLE importCbInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_COLOR_BUFFER_GOOGLE,
+        .pNext = nullptr,
+        .colorBuffer = kAllocCb,
+    };
+    VkMemoryAllocateInfo allocCbCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &importCbInfo,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 0,
+    };
+    VkDeviceMemory boxedCbMem = VK_NULL_HANDLE;
+    const VkResult cbAllocRes = state->on_vkAllocateMemory(
+        &pool, kInvalidSnapshotApiCallHandle, boxedDevice, &allocCbCi, nullptr, &boxedCbMem);
+    EXPECT_TRUE(vkEmu->getColorBufferInfo(kAllocCb).has_value());
+    if (cbAllocRes == VK_SUCCESS) {
+        state->on_vkFreeMemory(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, boxedCbMem,
+                               nullptr);
+    }
+
+    // on_vkAllocateMemory() with VkImportBufferGOOGLE imports missing Buffer handle.
+    VkImportBufferGOOGLE importBufInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_BUFFER_GOOGLE,
+        .pNext = nullptr,
+        .buffer = kAllocBuf,
+    };
+    VkMemoryAllocateInfo allocBufCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &importBufInfo,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 0,
+    };
+    VkDeviceMemory boxedBufMem = VK_NULL_HANDLE;
+    const VkResult bufAllocRes = state->on_vkAllocateMemory(
+        &pool, kInvalidSnapshotApiCallHandle, boxedDevice, &allocBufCi, nullptr, &boxedBufMem);
+    VkDeviceSize importedBufSize = 0;
+    EXPECT_TRUE(vkEmu->getBufferAllocationInfo(kAllocBuf, &importedBufSize, nullptr, nullptr));
+    if (bufAllocRes == VK_SUCCESS) {
+        state->on_vkFreeMemory(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, boxedBufMem,
+                               nullptr);
+    }
+
+    EXPECT_EQ(recorder.importedHandles,
+              (std::vector<uint32_t>{kTransformCb, kCreateImageCb, kAllocCb, kAllocBuf}));
+
+    vkEmu->setMissingResourceCallback(nullptr, nullptr);
+    vkEmu->teardownVkBuffer(kAllocBuf);
+    vkEmu->teardownVkColorBuffer(kAllocCb);
+    vkEmu->teardownVkColorBuffer(kCreateImageCb);
+    vkEmu->teardownVkColorBuffer(kTransformCb);
+    state->on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
 }  // namespace
 }  // namespace vk
 }  // namespace host
