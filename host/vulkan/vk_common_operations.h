@@ -691,6 +691,28 @@ class VkEmulation {
                                            VkDeviceSize importSize, BufferInfo* bufInfo)
         REQUIRES(mMutex);
 
+    // Queries image memory requirements and whether the driver requires or prefers a dedicated
+    // allocation for the imported VkImage.
+    void queryImportedImageMemoryRequirementsLocked(VulkanDispatch* vk, VkImage image,
+                                                    VkMemoryRequirements* outReqs,
+                                                    bool* outRequiresDedicated,
+                                                    bool* outPrefersDedicated) const
+        REQUIRES(mMutex);
+
+    // Creates a VkImageView for an imported ColorBuffer, attaching a YCbCr sampler conversion
+    // when required by the image's VkFormat. Returns VK_NULL_HANDLE on failure.
+    VkImageView createImportedColorBufferImageViewLocked(VulkanDispatch* vk, uint32_t handle,
+                                                         GfxstreamFormat format,
+                                                         const ColorBufferInfo& cbInfo)
+        REQUIRES(mMutex);
+
+    // Creates the external VkImage, imports and binds its backing memory, maps host-visible
+    // memory when needed, creates the VkImageView, and sets initial external layout/queue state.
+    bool createAndBindImportedColorBufferImageLocked(uint32_t handle, uint32_t streamHandleType,
+                                                     VkDeviceSize importSize, bool isHostVisible,
+                                                     bool allowDrmModifierFallback,
+                                                     ColorBufferInfo* cbInfo) REQUIRES(mMutex);
+
     bool readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int pixelsWidth,
                                         int pixelsHeight, GFXSTREAM_ROTATION pixelsRotation,
                                         const Rect& rect, GfxstreamFormat pixelsFormat,
