@@ -118,6 +118,11 @@ class VirtioGpuResource {
     int TransferRead(uint64_t offset, stream_renderer_box* box,
                      std::optional<std::vector<struct iovec>> iovs = std::nullopt);
 
+    /// Copies backend Buffer/ColorBuffer contents into the attached linear
+    /// backing (`mLinear`) without copying to any iov.
+    /// @return 0 on success; -EINVAL if no backing is attached or the copy fails.
+    int ReadToLinear();
+
     // Corresponds to Virtio GPU "TransferToHost" commands.
     int TransferWrite(uint64_t offset, stream_renderer_box* box,
                       std::optional<std::vector<struct iovec>> iovs = std::nullopt);

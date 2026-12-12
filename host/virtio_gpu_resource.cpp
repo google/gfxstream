@@ -989,6 +989,25 @@ int VirtioGpuResource::TransferRead(uint64_t offset, stream_renderer_box* box,
     return ret;
 }
 
+int VirtioGpuResource::ReadToLinear() {
+    if (mLinear.empty()) {
+        GFXSTREAM_ERROR("Failed to sync resource %u to linear: no attached backing.", mId);
+        return -EINVAL;
+    }
+    struct stream_renderer_box unusedBox = {};
+    int ret = 0;
+    if (mResourceType == VirtioGpuResourceType::BUFFER) {
+        ret = ReadFromBufferToLinear(0, &unusedBox);
+    } else if (mResourceType == VirtioGpuResourceType::COLOR_BUFFER) {
+        ret = ReadFromColorBufferToLinear(0, &unusedBox);
+    } else {
+        GFXSTREAM_ERROR("Failed to sync resource %u to linear: unsupported resource type %d.", mId,
+                        static_cast<int>(mResourceType));
+        return -EINVAL;
+    }
+    return ret > 0 ? -ret : ret;
+}
+
 // Corresponds to Virtio GPU "TransferToHost" commands.
 int VirtioGpuResource::TransferWrite(uint64_t offset, stream_renderer_box* box,
                                      std::optional<std::vector<struct iovec>> iovs) {

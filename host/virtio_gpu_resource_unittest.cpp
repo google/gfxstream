@@ -1019,6 +1019,43 @@ TEST(VirtioGpuResourceCreateTest, RejectsGuestHandleBlobCombinedWith3DCreateArgs
             .has_value());
 }
 
+TEST(VirtioGpuResourceSyncLinearTest, RejectsPipeAndMissingFrameBuffer) {
+    struct stream_renderer_resource_create_args pipeArgs = {
+        .handle = 50,
+        .target = 0,  // PIPE_BUFFER
+        .format = VIRGL_FORMAT_R8_UNORM,
+        .bind = VIRGL_BIND_CUSTOM,
+        .width = 64,
+        .height = 1,
+        .depth = 1,
+        .array_size = 1,
+    };
+    std::vector<uint8_t> backing(64, 0x11);
+    struct iovec iov = {.iov_base = backing.data(), .iov_len = backing.size()};
+    auto pipeResOpt = VirtioGpuResource::Create(&pipeArgs, &iov, 1);
+    ASSERT_TRUE(pipeResOpt.has_value());
+    EXPECT_EQ(pipeResOpt->ReadToLinear(), -EINVAL);
+
+#ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+    snapshot::VirtioGpuResourceSnapshot bufSnap;
+    bufSnap.set_id(51);
+    bufSnap.set_type(static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::BUFFER));
+    auto* bufArgs = bufSnap.mutable_create_args();
+    bufArgs->set_id(51);
+    bufArgs->set_target(0);
+    bufArgs->set_format(VIRGL_FORMAT_R8_UNORM);
+    bufArgs->set_bind(VIRGL_BIND_LINEAR);
+    bufArgs->set_width(64);
+    bufArgs->set_height(1);
+    bufArgs->set_depth(1);
+    bufArgs->set_array_size(1);
+    auto bufResOpt = VirtioGpuResource::Restore(bufSnap);
+    ASSERT_TRUE(bufResOpt.has_value());
+    bufResOpt->AttachIov(&iov, 1);
+    EXPECT_EQ(bufResOpt->ReadToLinear(), -EINVAL);
+#endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+}
+
 }  // namespace
 }  // namespace host
 }  // namespace gfxstream

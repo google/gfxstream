@@ -993,6 +993,16 @@ int VirtioGpuFrontend::getResourceAllocationSize(uint32_t resourceId, uint64_t* 
     return resourceIt->second.GetAllocationSize(size);
 }
 
+int VirtioGpuFrontend::syncResourceLinear(uint32_t resourceId) {
+    auto resourceIt = mResources.find(resourceId);
+    if (resourceIt == mResources.end()) {
+        GFXSTREAM_ERROR("Failed to sync resource to linear: failed to find resource %u.",
+                        resourceId);
+        return -EINVAL;
+    }
+    return resourceIt->second.ReadToLinear();
+}
+
 int VirtioGpuFrontend::destroyVirtioGpuObjects() {
     {
         std::vector<VirtioGpuResourceId> resourceIds;

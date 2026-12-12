@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <vector>
 
+#include "frame_buffer.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
 #include "gfxstream/host/iostream.h"
 #include "gfxstream/host/testing/OSWindow.h"
@@ -167,6 +168,225 @@ TEST_F(GfxStreamBackendTest, ResourceSharingQueriesValidateArguments) {
     uint64_t size = 0;
     EXPECT_EQ(stream_renderer_resource_get_allocation_size(kResId, nullptr), -EINVAL);
     EXPECT_EQ(stream_renderer_resource_get_allocation_size(kUnknownResId, &size), -EINVAL);
+
+    // Syncing needs attached backing to copy into.
+    EXPECT_EQ(stream_renderer_resource_sync_linear(kUnknownResId), -EINVAL);
+    EXPECT_EQ(stream_renderer_resource_sync_linear(kResId), -EINVAL);
+
+    std::vector<uint8_t> backing(16 * 16 * 4, 0);
+    struct iovec iov = {.iov_base = backing.data(), .iov_len = backing.size()};
+    ASSERT_EQ(stream_renderer_resource_attach_iov(kResId, &iov, 1), 0);
+    EXPECT_EQ(stream_renderer_resource_sync_linear(kResId), 0);
+    stream_renderer_resource_detach_iov(kResId, nullptr, nullptr);
+    stream_renderer_resource_unref(kResId);
+}
+
+TEST_F(GfxStreamBackendTest, ResourceSyncLinearPreservesUncoveredPixelsAcrossPartialWrite) {
+    ASSERT_EQ(stream_renderer_init(streamRendererParams.data(), streamRendererParams.size()), 0);
+
+    constexpr uint32_t kWidth = 4;
+    constexpr uint32_t kHeight = 4;
+    constexpr uint32_t kResId = 10;
+    struct stream_renderer_resource_create_args args = {
+        .handle = kResId,
+        .target = 2,  // PIPE_TEXTURE_2D
+        .format = VIRGL_FORMAT_R8G8B8A8_UNORM,
+        .bind = VIRGL_BIND_SAMPLER_VIEW,
+        .width = kWidth,
+        .height = kHeight,
+        .depth = 1,
+        .array_size = 1,
+    };
+    ASSERT_EQ(stream_renderer_resource_create(&args, nullptr, 0), 0);
+
+    // Populate the host ColorBuffer with 0xAA across all 4x4 pixels.
+    std::vector<uint8_t> initialBacking(kWidth * kHeight * 4, 0xAA);
+    struct iovec initialIov = {.iov_base = initialBacking.data(), .iov_len = initialBacking.size()};
+    ASSERT_EQ(stream_renderer_resource_attach_iov(kResId, &initialIov, 1), 0);
+    struct stream_renderer_box fullBox = {0, 0, 0, kWidth, kHeight, 1};
+    ASSERT_EQ(stream_renderer_transfer_write_iov(kResId, 0, 0, 0, 0, &fullBox, 0, &initialIov, 1),
+              0);
+
+    // Re-attach a zeroed backing so the frontend's mLinear cache is stale (all zeros)
+    // relative to the 0xAA host ColorBuffer contents.
+    stream_renderer_resource_detach_iov(kResId, nullptr, nullptr);
+    std::vector<uint8_t> staleBacking(kWidth * kHeight * 4, 0x00);
+    struct iovec staleIov = {.iov_base = staleBacking.data(), .iov_len = staleBacking.size()};
+    ASSERT_EQ(stream_renderer_resource_attach_iov(kResId, &staleIov, 1), 0);
+
+    // Sync host contents into mLinear before a partial top-half (4x2) transfer_write_iov.
+    ASSERT_EQ(stream_renderer_resource_sync_linear(kResId), 0);
+
+    std::vector<uint8_t> patchBacking(kWidth * kHeight * 4, 0x55);
+    struct iovec patchIov = {.iov_base = patchBacking.data(), .iov_len = patchBacking.size()};
+    struct stream_renderer_box subBox = {0, 0, 0, kWidth, 2, 1};
+    ASSERT_EQ(stream_renderer_transfer_write_iov(kResId, 0, 0, 0, 0, &subBox, 0, &patchIov, 1), 0);
+
+    // Read back all 4x4 pixels: the top 2 rows must be 0x55 and the uncovered bottom 2 rows
+    // must still be 0xAA (without sync_linear they would have been clobbered with 0x00 from
+    // stale mLinear).
+    std::vector<uint8_t> readback(kWidth * kHeight * 4, 0x00);
+    struct iovec readIov = {.iov_base = readback.data(), .iov_len = readback.size()};
+    ASSERT_EQ(stream_renderer_transfer_read_iov(kResId, 0, 0, 0, 0, &fullBox, 0, &readIov, 1), 0);
+    for (uint32_t y = 0; y < kHeight; ++y) {
+        for (uint32_t x = 0; x < kWidth; ++x) {
+            const uint8_t expected = (y < 2) ? 0x55 : 0xAA;
+            const size_t offset = (y * kWidth + x) * 4;
+            for (size_t c = 0; c < 4; ++c) {
+                EXPECT_EQ(readback[offset + c], expected)
+                    << "pixel (" << x << ", " << y << ") channel " << c;
+            }
+        }
+    }
+
+    stream_renderer_resource_detach_iov(kResId, nullptr, nullptr);
+    stream_renderer_resource_unref(kResId);
+}
+
+TEST_F(GfxStreamBackendTest, ResourceSyncLinearForBufferPreservesUncoveredBytesAndPropagatesError) {
+    if (!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver()) {
+        GTEST_SKIP() << "Vulkan driver not provided in test environment.";
+    }
+    std::vector<stream_renderer_param> vkParams = streamRendererParams;
+    for (auto& param : vkParams) {
+        if (param.key == STREAM_RENDERER_PARAM_RENDERER_FLAGS) {
+            param.value = STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT |
+                          STREAM_RENDERER_FLAGS_USE_VK_BIT |
+                          STREAM_RENDERER_FLAGS_VULKAN_NATIVE_SWAPCHAIN_BIT;
+        }
+    }
+    ASSERT_EQ(stream_renderer_init(vkParams.data(), vkParams.size()), 0);
+
+    constexpr uint32_t kSize = 64;
+    constexpr uint32_t kBufId = 15;
+    struct stream_renderer_resource_create_args args = {
+        .handle = kBufId,
+        .target = 0,  // PIPE_BUFFER
+        .format = VIRGL_FORMAT_R8_UNORM,
+        .bind = VIRGL_BIND_LINEAR,
+        .width = kSize,
+        .height = 1,
+        .depth = 1,
+        .array_size = 1,
+    };
+    ASSERT_EQ(stream_renderer_resource_create(&args, nullptr, 0), 0);
+
+    // Populate the host Vulkan Buffer with 0xAA across all 64 bytes.
+    std::vector<uint8_t> initialBacking(kSize, 0xAA);
+    struct iovec initialIov = {.iov_base = initialBacking.data(), .iov_len = initialBacking.size()};
+    ASSERT_EQ(stream_renderer_resource_attach_iov(kBufId, &initialIov, 1), 0);
+    struct stream_renderer_box fullBox = {0, 0, 0, kSize, 1, 1};
+    ASSERT_EQ(stream_renderer_transfer_write_iov(kBufId, 0, 0, 0, 0, &fullBox, 0, &initialIov, 1),
+              0);
+
+    // Re-attach a zeroed backing so the frontend's mLinear cache is stale (all zeros).
+    stream_renderer_resource_detach_iov(kBufId, nullptr, nullptr);
+    std::vector<uint8_t> staleBacking(kSize, 0x00);
+    struct iovec staleIov = {.iov_base = staleBacking.data(), .iov_len = staleBacking.size()};
+    ASSERT_EQ(stream_renderer_resource_attach_iov(kBufId, &staleIov, 1), 0);
+
+    // Sync host Buffer contents into mLinear before a partial [0, 32) write of 0x55.
+    ASSERT_EQ(stream_renderer_resource_sync_linear(kBufId), 0);
+    std::vector<uint8_t> patchBacking(kSize, 0x55);
+    struct iovec patchIov = {.iov_base = patchBacking.data(), .iov_len = patchBacking.size()};
+    struct stream_renderer_box subBox = {0, 0, 0, kSize / 2, 1, 1};
+    ASSERT_EQ(stream_renderer_transfer_write_iov(kBufId, 0, 0, 0, 0, &subBox, 0, &patchIov, 1), 0);
+
+    // Verify [0, 32) is 0x55 and uncovered [32, 64) preserved 0xAA from host memory.
+    std::vector<uint8_t> readback(kSize, 0x00);
+    struct iovec readIov = {.iov_base = readback.data(), .iov_len = readback.size()};
+    ASSERT_EQ(stream_renderer_transfer_read_iov(kBufId, 0, 0, 0, 0, &fullBox, 0, &readIov, 1), 0);
+    for (uint32_t i = 0; i < kSize; ++i) {
+        EXPECT_EQ(readback[i], i < kSize / 2 ? 0x55 : 0xAA) << "byte " << i;
+    }
+
+    // Undersized attached backing and backend FrameBuffer::readBuffer() failure must return
+    //    -EINVAL.
+    stream_renderer_resource_detach_iov(kBufId, nullptr, nullptr);
+    std::vector<uint8_t> shortBacking(kSize / 2, 0x00);
+    struct iovec shortIov = {.iov_base = shortBacking.data(), .iov_len = shortBacking.size()};
+    ASSERT_EQ(stream_renderer_resource_attach_iov(kBufId, &shortIov, 1), 0);
+    EXPECT_EQ(stream_renderer_resource_sync_linear(kBufId), -EINVAL);
+
+    stream_renderer_resource_detach_iov(kBufId, nullptr, nullptr);
+    ASSERT_EQ(stream_renderer_resource_attach_iov(kBufId, &staleIov, 1), 0);
+    ASSERT_NE(gfxstream::host::FrameBuffer::getFB(), nullptr);
+    gfxstream::host::FrameBuffer::getFB()->closeBuffer(kBufId);
+    EXPECT_EQ(stream_renderer_resource_sync_linear(kBufId), -EINVAL);
+
+    stream_renderer_resource_detach_iov(kBufId, nullptr, nullptr);
+    stream_renderer_resource_unref(kBufId);
+}
+
+TEST_F(GfxStreamBackendTest, ResourceSyncLinearForVulkanOnlyRgb8ColorBuffer) {
+    if (!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver()) {
+        GTEST_SKIP() << "Vulkan driver not provided in test environment.";
+    }
+    std::vector<stream_renderer_param> vkParams = streamRendererParams;
+    for (auto& param : vkParams) {
+        if (param.key == STREAM_RENDERER_PARAM_RENDERER_FLAGS) {
+            param.value = STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT |
+                          STREAM_RENDERER_FLAGS_USE_VK_BIT |
+                          STREAM_RENDERER_FLAGS_VULKAN_NATIVE_SWAPCHAIN_BIT;
+        }
+    }
+    ASSERT_EQ(stream_renderer_init(vkParams.data(), vkParams.size()), 0);
+
+    constexpr uint32_t kResId = 42;
+    constexpr uint32_t kWidth = 4;
+    constexpr uint32_t kHeight = 4;
+    constexpr size_t kRgbBytes = kWidth * kHeight * 3;
+    struct stream_renderer_resource_create_args args = {
+        .handle = kResId,
+        .target = 2,  // PIPE_TEXTURE_2D
+        .format = VIRGL_FORMAT_R8G8B8_UNORM,
+        .bind = VIRGL_BIND_SAMPLER_VIEW,
+        .width = kWidth,
+        .height = kHeight,
+        .depth = 1,
+        .array_size = 1,
+    };
+    std::vector<uint8_t> backing(kRgbBytes, 0x00);
+    for (size_t i = 0; i < kRgbBytes; ++i) {
+        backing[i] = static_cast<uint8_t>((i * 19u + 3u) & 0xFFu);
+    }
+    struct iovec iov = {.iov_base = backing.data(), .iov_len = backing.size()};
+    ASSERT_EQ(stream_renderer_resource_create(&args, &iov, 1), 0);
+
+    struct stream_renderer_box fullBox = {0, 0, 0, kWidth, kHeight, 1};
+    ASSERT_EQ(stream_renderer_transfer_write_iov(kResId, 0, 0, 0, 0, &fullBox, 0, &iov, 1), 0);
+
+    // Re-attach a zeroed backing so mLinear is stale, sync host RGB8 contents into mLinear,
+    // then issue a partial top-half (4x2) write; uncovered bottom rows must preserve the synced
+    // 3-bpp RGB bytes instead of being clobbered with 0x00 from stale mLinear.
+    const std::vector<uint8_t> expected = backing;
+    stream_renderer_resource_detach_iov(kResId, nullptr, nullptr);
+    std::vector<uint8_t> staleBacking(kRgbBytes, 0x00);
+    struct iovec staleIov = {.iov_base = staleBacking.data(), .iov_len = staleBacking.size()};
+    ASSERT_EQ(stream_renderer_resource_attach_iov(kResId, &staleIov, 1), 0);
+
+    ASSERT_EQ(stream_renderer_resource_sync_linear(kResId), 0);
+
+    std::vector<uint8_t> patchBacking(kRgbBytes, 0x55);
+    struct iovec patchIov = {.iov_base = patchBacking.data(), .iov_len = patchBacking.size()};
+    struct stream_renderer_box subBox = {0, 0, 0, kWidth, 2, 1};
+    ASSERT_EQ(stream_renderer_transfer_write_iov(kResId, 0, 0, 0, 0, &subBox, 0, &patchIov, 1), 0);
+
+    std::vector<uint8_t> readback(kRgbBytes, 0x00);
+    struct iovec readIov = {.iov_base = readback.data(), .iov_len = readback.size()};
+    ASSERT_EQ(stream_renderer_transfer_read_iov(kResId, 0, 0, 0, 0, &fullBox, 0, &readIov, 1), 0);
+    for (uint32_t y = 0; y < kHeight; ++y) {
+        for (uint32_t x = 0; x < kWidth; ++x) {
+            const size_t offset = (y * kWidth + x) * 3;
+            for (size_t c = 0; c < 3; ++c) {
+                const uint8_t want = (y < 2) ? 0x55 : expected[offset + c];
+                EXPECT_EQ(readback[offset + c], want)
+                    << "pixel (" << x << ", " << y << ") channel " << c;
+            }
+        }
+    }
+
+    stream_renderer_resource_detach_iov(kResId, nullptr, nullptr);
     stream_renderer_resource_unref(kResId);
 }
 

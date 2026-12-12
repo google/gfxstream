@@ -597,6 +597,13 @@ VG_EXPORT int stream_renderer_resource_get_allocation_size(uint32_t res_handle, 
     return sFrontend()->getResourceAllocationSize(res_handle, size);
 }
 
+VG_EXPORT int stream_renderer_resource_sync_linear(uint32_t res_handle) {
+    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
+                          "stream_renderer_resource_sync_linear()");
+
+    return sFrontend()->syncResourceLinear(res_handle);
+}
+
 VG_EXPORT int stream_renderer_suspend() {
     GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY, "stream_renderer_suspend()");
 

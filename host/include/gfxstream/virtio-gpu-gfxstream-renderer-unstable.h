@@ -148,6 +148,12 @@ VG_EXPORT int stream_renderer_resource_get_modifier(uint32_t res_handle, uint64_
 // allocation.
 VG_EXPORT int stream_renderer_resource_get_allocation_size(uint32_t res_handle, uint64_t* size);
 
+// Copies the current host contents of 3D resource |res_handle| into its attached backing so a
+// following partial stream_renderer_transfer_write_iov() preserves the bytes it does not cover.
+// Used when another process may have modified the shared resource since the last transfer.
+// Returns 0 on success, or -EINVAL if the resource is unknown or has no attached backing.
+VG_EXPORT int stream_renderer_resource_sync_linear(uint32_t res_handle);
+
 struct GfxstreamMetrics {
     uint32_t render_thread_count;
 };
