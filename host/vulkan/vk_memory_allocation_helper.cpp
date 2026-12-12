@@ -385,14 +385,19 @@ VkResult executeResourceImport(uint32_t handle,
     }
 
     if (opaqueFd && supportsExternalMemoryImport) {
-#if defined(__ANDROID__)
-        if (!isColorBuffer) {
-            return VK_SUCCESS;
-        }
-#endif
         std::optional<ExternalHandleInfo> dupHandleInfo =
             isColorBuffer ? provider->dupColorBufferExtMemoryHandle(handle)
                           : provider->dupBufferExtMemoryHandle(handle);
+#if defined(__ANDROID__)
+        // Skip FD import for Android Buffers without an external handle or backed by
+        // non-owning PLATFORM_AHB (dupBufferExtMemoryHandle() does not acquire an AHB reference,
+        // and ImportBufferStrategy does not suppress host vkMapMemory()), while allowing
+        // FD/DMA-BUF-imported Buffers to chain VkImportMemoryFdInfoKHR below.
+        if (!isColorBuffer && (!dupHandleInfo || dupHandleInfo->streamHandleType ==
+                                                     STREAM_HANDLE_TYPE_PLATFORM_AHB)) {
+            return VK_SUCCESS;
+        }
+#endif
         if (!dupHandleInfo) {
             GFXSTREAM_ERROR(
                 "Failed to duplicate external memory handle/descriptor for %s object, with "
@@ -748,15 +753,14 @@ VkResult VkMemoryAllocationHelper::selectStrategy(
 
     bool skipHostMapForAndroidAhb = false;
     if (const auto* importCb = std::get_if<ImportColorBufferStrategy>(&outPlan->strategy)) {
-#if defined(__ANDROID__)
-        skipHostMapForAndroidAhb =
-            importCb->mode != ExternalMemory::Mode::HostAllocation &&
-            importCb->supportsExternalMemoryImport;
-#else
-        skipHostMapForAndroidAhb =
-            importCb->mode == ExternalMemory::Mode::AndroidAHB &&
-            importCb->supportsExternalMemoryImport;
-#endif
+        const bool isAndroidHardwareBuffer =
+            inputs.importedColorBufferInfo.has_value() &&
+            inputs.importedColorBufferInfo->isAndroidHardwareBuffer;
+        // Only AHardwareBuffer-backed imports skip eager host vkMapMemory(); FD/DMA-BUF-backed
+        // ColorBuffers on Android still need host mapping when HOST_VISIBLE.
+        skipHostMapForAndroidAhb = isAndroidHardwareBuffer &&
+                                   importCb->mode != ExternalMemory::Mode::HostAllocation &&
+                                   importCb->supportsExternalMemoryImport;
     }
 
     outPlan->shouldMapAfterAlloc =

@@ -1771,6 +1771,7 @@ TEST_F(VkMemoryAllocationHelperTest, ImportColorBufferAndroidAhbSkipsHostMapAfte
         .allocationSize = 65536,
         .hostMemoryTypeIndex = 2,  // Host-visible type
         .dedicatedAllocation = true,
+        .isAndroidHardwareBuffer = true,
         .mappedPtr = nullptr,
     };
 
@@ -1779,6 +1780,15 @@ TEST_F(VkMemoryAllocationHelperTest, ImportColorBufferAndroidAhbSkipsHostMapAfte
     EXPECT_THAT(plan.kind(), Eq(MemoryAllocationKind::kImportColorBuffer));
     EXPECT_THAT(plan.isHostVisible(), IsTrue());
     EXPECT_THAT(plan.shouldMapAfterAlloc, IsFalse());
+
+    // Non-AHB (FD / DMA-BUF) ColorBuffer imports on AndroidAHB mode must still map when
+    // HOST_VISIBLE so vkMapMemory() succeeds.
+    mAllocInputs.importedColorBufferInfo->isAndroidHardwareBuffer = false;
+    VkMemoryAllocationPlan nonAhbPlan;
+    ASSERT_THAT(SelectStrategyFor(&cbAllocInfo, &nonAhbPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(nonAhbPlan.kind(), Eq(MemoryAllocationKind::kImportColorBuffer));
+    EXPECT_THAT(nonAhbPlan.isHostVisible(), IsTrue());
+    EXPECT_THAT(nonAhbPlan.shouldMapAfterAlloc, IsTrue());
 }
 
 TEST_F(VkMemoryAllocationHelperTest,
