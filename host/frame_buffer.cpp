@@ -25,7 +25,9 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <future>
 #include <iomanip>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -885,6 +887,33 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     void recordLastPostedColorBufferLocked(HandleType colorBufferHandle,
                                            std::optional<uint32_t> displayId);
     void recordHeadlessComposeLocked(const void* buffer);
+    void enqueueComposeCmdLocked(int composeVersion, uint32_t bufferSize, const void* buffer,
+                                 Post::CompletionCallback callback);
+#ifndef CONFIG_AEMU
+    struct PendingHeadlessCompose {
+        int composeVersion = 0;
+        HandleType targetHandle = 0;
+        std::vector<char> composeBuffer;
+        // Handles in m_colorbuffers whose refcount was incremented (and marked
+        // opened) while deferred so PostWorker::composeImpl() resolves the
+        // exact target and layer buffers even if the guest closes them before
+        // the deferred compose is flushed.
+        std::vector<HandleType> pinnedHandles;
+    };
+    bool hasHostConsumerForDisplayLocked(uint32_t displayId) const;
+    bool tryDeferHeadlessComposeLocked(uint32_t version, HandleType targetHandle,
+                                       uint32_t numLayers, const ComposeLayer* layers,
+                                       uint32_t bufferSize, const void* buffer,
+                                       std::optional<uint32_t> resolvedDisplayId);
+    void releasePendingComposeLocked(PendingHeadlessCompose& pending);
+    void erasePendingHeadlessComposeLocked(uint32_t displayId);
+    void clearAllPendingHeadlessComposesLocked();
+    void drainAndEnqueuePendingHeadlessComposesLocked(bool onlyWithConsumer,
+                                                      std::vector<PendingHeadlessCompose>* drained,
+                                                      std::vector<std::future<void>>* futures);
+    void flushPendingHeadlessComposesLocked(std::optional<AutoLock>& lock, bool onlyWithConsumer,
+                                            std::vector<PendingHeadlessCompose>* drained);
+#endif
     PostResult postImpl(HandleType p_colorbuffer, Post::CompletionCallback callback,
                         bool needLockAndBind = true, bool repaint = false,
                         std::optional<uint32_t> postedDisplayId = std::nullopt);
@@ -962,6 +991,12 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     HandleType m_lastPrimaryColorBuffer = 0;
     HandleType m_lastExternalFoldableColorBuffer = 0;
     bool m_usesPostCallback = false;
+#ifndef CONFIG_AEMU
+    // Latest deferred main-display compose per display ID (0, or
+    // kExternalFoldableDisplayId on Pixel Fold) while no host consumer is
+    // attached for that display. Guarded by m_lock.
+    std::map<uint32_t, PendingHeadlessCompose> m_pendingHeadlessCompose;
+#endif
     float m_zRot = 0;
     float m_px = 0;
     float m_py = 0;
@@ -1734,6 +1769,9 @@ FrameBuffer::Impl::~Impl() {
 
     SyncThread::destroy();
 
+#ifndef CONFIG_AEMU
+    clearAllPendingHeadlessComposesLocked();
+#endif
     sweepColorBuffersLocked();
 
     m_buffers.clear();
@@ -2116,6 +2154,32 @@ bool FrameBuffer::Impl::setupSubWindow(FBNativeWindowType p_window, int wx, int 
         // later, e.g. the viewport command or the post command issued later.
         postWorkerContinueSignal.reset();
 
+#ifndef CONFIG_AEMU
+        std::vector<PendingHeadlessCompose> drainedPending;
+        if (success && redrawSubwindow && !m_pendingHeadlessCompose.empty()) {
+            // Flush deferred headless composes before posting the last frame
+            // onto the newly attached subwindow (and any m_onPost callbacks).
+            // Enqueue under m_lock so m_postThread's FIFO order places them
+            // ahead of any concurrent guest compose, then drop m_lock while
+            // waiting for completion.
+            std::vector<std::future<void>> composeFutures;
+            drainAndEnqueuePendingHeadlessComposesLocked(
+                /*onlyWithConsumer=*/false, &drainedPending, &composeFutures);
+            mutex.unlock();
+            for (std::future<void>& future : composeFutures) {
+                future.wait();
+            }
+            mutex.lock();
+            if (!m_subWin) {
+                GFXSTREAM_WARNING(
+                    "setupSubWindow: subwindow was removed while flushing %zu deferred headless "
+                    "compose(s)",
+                    drainedPending.size());
+                success = false;
+            }
+        }
+#endif
+
         if (success && redrawSubwindow) {
             // Subwin creation or movement was successful,
             // update viewport and z rotation and draw
@@ -2150,6 +2214,11 @@ bool FrameBuffer::Impl::setupSubWindow(FBNativeWindowType p_window, int wx, int 
             m_windowContentFullWidth = fbw;
             m_windowContentFullHeight = fbh;
         }
+#ifndef CONFIG_AEMU
+        for (PendingHeadlessCompose& pending : drainedPending) {
+            releasePendingComposeLocked(pending);
+        }
+#endif
     }
 
     mutex.unlock();
@@ -3026,6 +3095,9 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImplWithLockMode(
     AsyncResult ret = AsyncResult::FAIL_AND_CALLBACK_NOT_SCHEDULED;
 
     if (!repaint) {
+#ifndef CONFIG_AEMU
+        erasePendingHeadlessComposeLocked(effectiveDisplayId.value_or(0));
+#endif
         recordLastPostedColorBufferLocked(p_colorbuffer, effectiveDisplayId);
     }
 
@@ -3454,6 +3526,25 @@ bool FrameBuffer::Impl::repost(bool needLockAndBind) {
             lock.emplace(m_lock);
         }
 
+#ifndef CONFIG_AEMU
+        // Flush deferred headless composes for displays that now have a host
+        // consumer before selecting and posting targets. Enqueueing under
+        // m_lock guarantees m_postThread executes an older deferred frame
+        // before any newer guest compose that arrives once m_lock is dropped,
+        // and never re-enters compose()'s deferral gate. Keep drained pinned
+        // handles alive until postImplWithLockMode() returns so a guest-closed
+        // target survives through delivery.
+        std::vector<PendingHeadlessCompose> drainedPending;
+        if (needLockAndBind) {
+            flushPendingHeadlessComposesLocked(lock, /*onlyWithConsumer=*/true, &drainedPending);
+        } else if (!m_pendingHeadlessCompose.empty()) {
+            GFXSTREAM_WARNING(
+                "repost(needLockAndBind=false) called with %zu deferred headless compose(s) "
+                "pending; skipping flush because m_lock cannot be released by this caller",
+                m_pendingHeadlessCompose.size());
+        }
+#endif
+
         const auto& multiDisplay = get_gfxstream_multi_display_operations();
         const bool isPixelFold =
             multiDisplay.is_pixel_fold != nullptr && multiDisplay.is_pixel_fold();
@@ -3535,6 +3626,11 @@ bool FrameBuffer::Impl::repost(bool needLockAndBind) {
             }
             reposted = reposted || res.asyncResult.Succeeded();
         }
+#ifndef CONFIG_AEMU
+        for (PendingHeadlessCompose& pending : drainedPending) {
+            releasePendingComposeLocked(pending);
+        }
+#endif
     }
 
     for (std::future<void>& future : pendingFutures) {
@@ -3828,7 +3924,222 @@ void FrameBuffer::Impl::recordHeadlessComposeLocked(const void* buffer) {
     recordLastPostedColorBufferLocked(targetHandle, displayId);
 }
 
+void FrameBuffer::Impl::enqueueComposeCmdLocked(int composeVersion, uint32_t bufferSize,
+                                                const void* buffer,
+                                                Post::CompletionCallback callback) {
+    Post composeCmd;
+    composeCmd.cmd = PostCmd::Compose;
+    composeCmd.composeVersion = composeVersion;
+    composeCmd.composeBuffer.resize(bufferSize);
+    memcpy(composeCmd.composeBuffer.data(), buffer, bufferSize);
+    composeCmd.completionCallback = std::make_unique<Post::CompletionCallback>(std::move(callback));
+    sendPostWorkerCmd(std::move(composeCmd));
+}
+
+#ifndef CONFIG_AEMU
+namespace {
+
+struct ParsedComposeHeader {
+    uint32_t version = 0;
+    HandleType targetHandle = 0;
+    uint32_t numLayers = 0;
+    const ComposeLayer* layers = nullptr;
+    std::optional<uint32_t> displayId;
+};
+
+std::optional<ParsedComposeHeader> parseComposeHeader(uint32_t bufferSize, const void* buffer) {
+    if (buffer == nullptr) {
+        GFXSTREAM_ERROR("FrameBuffer::compose: null compose buffer (bufferSize=%u)", bufferSize);
+        return std::nullopt;
+    }
+    if (bufferSize < sizeof(ComposeDevice)) {
+        GFXSTREAM_ERROR(
+            "FrameBuffer::compose: buffer too small for ComposeDevice header (%u < %zu bytes)",
+            bufferSize, sizeof(ComposeDevice));
+        return std::nullopt;
+    }
+    const auto* v1 = static_cast<const ComposeDevice*>(buffer);
+    if (v1->version == 1) {
+        const size_t maxLayers = (bufferSize - sizeof(ComposeDevice)) / sizeof(ComposeLayer);
+        if (v1->numLayers > maxLayers) {
+            GFXSTREAM_ERROR(
+                "FrameBuffer::compose: truncated v1 packet (numLayers=%u exceeds max %zu for %u "
+                "bytes)",
+                v1->numLayers, maxLayers, bufferSize);
+            return std::nullopt;
+        }
+        return ParsedComposeHeader{
+            .version = 1,
+            .targetHandle = v1->targetHandle,
+            .numLayers = v1->numLayers,
+            .layers = v1->layer,
+            .displayId = std::nullopt,
+        };
+    }
+    if (v1->version == 2) {
+        if (bufferSize < sizeof(ComposeDevice_v2)) {
+            GFXSTREAM_ERROR(
+                "FrameBuffer::compose: buffer too small for ComposeDevice_v2 header (%u < %zu "
+                "bytes)",
+                bufferSize, sizeof(ComposeDevice_v2));
+            return std::nullopt;
+        }
+        const auto* v2 = static_cast<const ComposeDevice_v2*>(buffer);
+        const size_t maxLayers = (bufferSize - sizeof(ComposeDevice_v2)) / sizeof(ComposeLayer);
+        if (v2->numLayers > maxLayers) {
+            GFXSTREAM_ERROR(
+                "FrameBuffer::compose: truncated v2 packet (numLayers=%u exceeds max %zu for %u "
+                "bytes)",
+                v2->numLayers, maxLayers, bufferSize);
+            return std::nullopt;
+        }
+        return ParsedComposeHeader{
+            .version = 2,
+            .targetHandle = v2->targetHandle,
+            .numLayers = v2->numLayers,
+            .layers = v2->layer,
+            .displayId = v2->displayId,
+        };
+    }
+    GFXSTREAM_ERROR("yet to handle composition device version: %u", v1->version);
+    return std::nullopt;
+}
+
+}  // namespace
+
+bool FrameBuffer::Impl::hasHostConsumerForDisplayLocked(uint32_t displayId) const {
+    if (m_subWin != (EGLNativeWindowType)0) {
+        return true;
+    }
+    if (m_onPost.empty()) {
+        return false;
+    }
+    const auto& multiDisplay = get_gfxstream_multi_display_operations();
+    const bool isPixelFold = multiDisplay.is_pixel_fold != nullptr && multiDisplay.is_pixel_fold();
+    if (isPixelFold && displayId == kExternalFoldableDisplayId) {
+        return m_onPost.find(kExternalFoldableDisplayId) != m_onPost.end();
+    }
+    // Display 0 posts fan out to all non-foldable-outer callbacks in
+    // dispatchPostCallbacks(), so any such callback consumes display 0.
+    return std::any_of(m_onPost.begin(), m_onPost.end(), [isPixelFold](const auto& entry) {
+        return !isPixelFold || entry.first != kExternalFoldableDisplayId;
+    });
+}
+
+bool FrameBuffer::Impl::tryDeferHeadlessComposeLocked(uint32_t version, HandleType targetHandle,
+                                                      uint32_t numLayers,
+                                                      const ComposeLayer* layers,
+                                                      uint32_t bufferSize, const void* buffer,
+                                                      std::optional<uint32_t> resolvedDisplayId) {
+    if (targetHandle == 0) {
+        return false;
+    }
+    const uint32_t displayId = resolvedDisplayId.value_or(0);
+    PendingHeadlessCompose pending;
+    pending.composeVersion = static_cast<int>(version);
+    pending.targetHandle = targetHandle;
+    pending.pinnedHandles.reserve(static_cast<size_t>(numLayers) + 1);
+    {
+        AutoLock colorBufferMapLock(m_colorBufferMapLock);
+        auto targetIt = m_colorbuffers.find(targetHandle);
+        if (targetIt == m_colorbuffers.end()) {
+            return false;
+        }
+        targetIt->second.refcount++;
+        markOpened(&targetIt->second);
+        pending.pinnedHandles.push_back(targetHandle);
+
+        for (uint32_t i = 0; i < numLayers; ++i) {
+            if (layers[i].composeMode == HWC2_COMPOSITION_SOLID_COLOR) {
+                continue;
+            }
+            const HandleType cbHandle = layers[i].cbHandle;
+            auto layerIt = m_colorbuffers.find(cbHandle);
+            if (layerIt == m_colorbuffers.end()) {
+                continue;
+            }
+            layerIt->second.refcount++;
+            markOpened(&layerIt->second);
+            pending.pinnedHandles.push_back(cbHandle);
+        }
+    }
+    const auto* bytes = static_cast<const char*>(buffer);
+    pending.composeBuffer.assign(bytes, bytes + bufferSize);
+
+    // Pin the new frame's handles before releasing the previous deferred
+    // frame's handles so shared buffers never transiently drop to refcount 0.
+    erasePendingHeadlessComposeLocked(displayId);
+    m_pendingHeadlessCompose.insert_or_assign(displayId, std::move(pending));
+    recordLastPostedColorBufferLocked(targetHandle, resolvedDisplayId);
+    return true;
+}
+
+void FrameBuffer::Impl::releasePendingComposeLocked(PendingHeadlessCompose& pending) {
+    for (HandleType handle : pending.pinnedHandles) {
+        decColorBufferRefCountLocked(handle);
+    }
+    pending.pinnedHandles.clear();
+}
+
+void FrameBuffer::Impl::erasePendingHeadlessComposeLocked(uint32_t displayId) {
+    auto it = m_pendingHeadlessCompose.find(displayId);
+    if (it == m_pendingHeadlessCompose.end()) {
+        return;
+    }
+    PendingHeadlessCompose old = std::move(it->second);
+    m_pendingHeadlessCompose.erase(it);
+    releasePendingComposeLocked(old);
+}
+
+void FrameBuffer::Impl::clearAllPendingHeadlessComposesLocked() {
+    std::map<uint32_t, PendingHeadlessCompose> old;
+    old.swap(m_pendingHeadlessCompose);
+    for (auto& [_, pending] : old) {
+        releasePendingComposeLocked(pending);
+    }
+}
+
+void FrameBuffer::Impl::drainAndEnqueuePendingHeadlessComposesLocked(
+    bool onlyWithConsumer, std::vector<PendingHeadlessCompose>* drained,
+    std::vector<std::future<void>>* futures) {
+    for (auto it = m_pendingHeadlessCompose.begin(); it != m_pendingHeadlessCompose.end();) {
+        if (onlyWithConsumer && !hasHostConsumerForDisplayLocked(it->first)) {
+            ++it;
+            continue;
+        }
+        auto promise = std::make_shared<std::promise<void>>();
+        futures->push_back(promise->get_future());
+        enqueueComposeCmdLocked(
+            it->second.composeVersion, static_cast<uint32_t>(it->second.composeBuffer.size()),
+            it->second.composeBuffer.data(), [promise](std::shared_future<void> waitForGpu) {
+                waitForGpu.wait();
+                promise->set_value();
+            });
+        drained->push_back(std::move(it->second));
+        it = m_pendingHeadlessCompose.erase(it);
+    }
+}
+
+void FrameBuffer::Impl::flushPendingHeadlessComposesLocked(
+    std::optional<AutoLock>& lock, bool onlyWithConsumer,
+    std::vector<PendingHeadlessCompose>* drained) {
+    while (true) {
+        std::vector<std::future<void>> composeFutures;
+        drainAndEnqueuePendingHeadlessComposesLocked(onlyWithConsumer, drained, &composeFutures);
+        if (composeFutures.empty()) {
+            break;
+        }
+        lock.reset();
+        for (std::future<void>& future : composeFutures) {
+            future.wait();
+        }
+        lock.emplace(m_lock);
+    }
+}
+#endif
+
 bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost) {
+#ifdef CONFIG_AEMU
     std::promise<void> promise;
     std::future<void> completeFuture = promise.get_future();
     auto composeRes =
@@ -3843,6 +4154,62 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
     if (composeRes.CallbackScheduledOrFired()) {
         completeFuture.wait();
     }
+#else
+    const std::optional<ParsedComposeHeader> header = parseComposeHeader(bufferSize, buffer);
+    if (!header.has_value()) {
+        return false;
+    }
+    if (header->version == 2 && header->displayId.value_or(0) != 0) {
+        setDisplayColorBuffer(header->displayId.value_or(0), header->targetHandle);
+    }
+    std::future<void> completeFuture;
+    {
+        AutoLock lock(m_lock);
+        const std::optional<uint32_t> resolvedDisplayId =
+            (header->version == 2) ? header->displayId
+                                   : resolveColorBufferDisplayId(header->targetHandle);
+        const bool isMainDisplay = shouldPostColorBufferToMainDisplay(resolvedDisplayId);
+        const uint32_t mainDisplayId = resolvedDisplayId.value_or(0);
+
+        // Defer headless main-display composition for post-callback embedders
+        // (e.g. legacy goldfish-gpu on API <= 36 with -no-window) when no host
+        // consumer is watching this display. Only the latest request per main
+        // display is retained; it is flushed on repost(), setupSubWindow(),
+        // setScreenBackground(), or onSave(). Secondary/virtual displays and
+        // needPost=false calls are never deferred.
+        if (needPost && m_usesPostCallback && isMainDisplay &&
+            !hasHostConsumerForDisplayLocked(mainDisplayId)) {
+            if (tryDeferHeadlessComposeLocked(header->version, header->targetHandle,
+                                              header->numLayers, header->layers, bufferSize, buffer,
+                                              resolvedDisplayId)) {
+                return true;
+            }
+            // Unknown/zero targetHandle: fall through without overwriting any
+            // valid pending deferred compose so existing behavior is preserved.
+        } else if (isMainDisplay) {
+            auto pendingIt = m_pendingHeadlessCompose.find(mainDisplayId);
+            if (pendingIt != m_pendingHeadlessCompose.end()) {
+                bool supersedes = (pendingIt->second.targetHandle == header->targetHandle);
+                if (!supersedes && needPost && header->targetHandle != 0) {
+                    AutoLock colorBufferMapLock(m_colorBufferMapLock);
+                    supersedes =
+                        (m_colorbuffers.find(header->targetHandle) != m_colorbuffers.end());
+                }
+                if (supersedes) {
+                    erasePendingHeadlessComposeLocked(mainDisplayId);
+                }
+            }
+        }
+        auto promise = std::make_shared<std::promise<void>>();
+        completeFuture = promise->get_future();
+        enqueueComposeCmdLocked(static_cast<int>(header->version), bufferSize, buffer,
+                                [promise](std::shared_future<void> waitForGpu) {
+                                    waitForGpu.wait();
+                                    promise->set_value();
+                                });
+    }
+    completeFuture.wait();
+#endif
 
     // Posting after compose is needed when the host presents composed frames
     // via a subwindow (m_subWin), a registered post callback (m_onPost, used by
@@ -3902,13 +4269,7 @@ AsyncResult FrameBuffer::Impl::composeWithCallback(uint32_t bufferSize, void* bu
 
     switch (p->version) {
         case 1: {
-            Post composeCmd;
-            composeCmd.composeVersion = 1;
-            composeCmd.composeBuffer.resize(bufferSize);
-            memcpy(composeCmd.composeBuffer.data(), buffer, bufferSize);
-            composeCmd.completionCallback = std::make_unique<Post::CompletionCallback>(callback);
-            composeCmd.cmd = PostCmd::Compose;
-            sendPostWorkerCmd(std::move(composeCmd));
+            enqueueComposeCmdLocked(1, bufferSize, buffer, std::move(callback));
             return AsyncResult::OK_AND_CALLBACK_SCHEDULED;
         }
 
@@ -3920,13 +4281,7 @@ AsyncResult FrameBuffer::Impl::composeWithCallback(uint32_t bufferSize, void* bu
                 setDisplayColorBuffer(p2->displayId, p2->targetHandle);
                 mutex.lock();
             }
-            Post composeCmd;
-            composeCmd.composeVersion = 2;
-            composeCmd.composeBuffer.resize(bufferSize);
-            memcpy(composeCmd.composeBuffer.data(), buffer, bufferSize);
-            composeCmd.completionCallback = std::make_unique<Post::CompletionCallback>(callback);
-            composeCmd.cmd = PostCmd::Compose;
-            sendPostWorkerCmd(std::move(composeCmd));
+            enqueueComposeCmdLocked(2, bufferSize, buffer, std::move(callback));
             return AsyncResult::OK_AND_CALLBACK_SCHEDULED;
         }
 
@@ -3938,6 +4293,30 @@ AsyncResult FrameBuffer::Impl::composeWithCallback(uint32_t bufferSize, void* bu
 
 bool FrameBuffer::Impl::onSave(Stream* stream,
                                const ITextureSaverPtr& textureSaver) NO_THREAD_SAFETY_ANALYSIS {
+#ifndef CONFIG_AEMU
+    // Flush deferred headless composes before process cleanup and before saving
+    // m_colorbuffers so target textures hold the latest frame and pinned
+    // refcounts are dropped before serialization. Render threads are already
+    // paused by RendererImpl::save().
+    {
+        std::vector<PendingHeadlessCompose> drained;
+        std::vector<std::future<void>> composeFutures;
+        {
+            AutoLock lock(m_lock);
+            drainAndEnqueuePendingHeadlessComposesLocked(
+                /*onlyWithConsumer=*/false, &drained, &composeFutures);
+        }
+        for (std::future<void>& future : composeFutures) {
+            future.wait();
+        }
+        if (!drained.empty()) {
+            AutoLock lock(m_lock);
+            for (PendingHeadlessCompose& pending : drained) {
+                releasePendingComposeLocked(pending);
+            }
+        }
+    }
+#endif
     waitForAllPendingCleanups();
 
     AutoLock mutex(m_lock);
@@ -4131,6 +4510,9 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
 
     // cleanups
     {
+#ifndef CONFIG_AEMU
+        clearAllPendingHeadlessComposesLocked();
+#endif
         sweepColorBuffersLocked();
 
         bool cleanupComplete = false;
@@ -4584,7 +4966,14 @@ int FrameBuffer::Impl::createDisplay(uint32_t displayId) {
 }
 
 int FrameBuffer::Impl::destroyDisplay(uint32_t displayId) {
-    return get_gfxstream_multi_display_operations().destroy_display(displayId);
+    const int rc = get_gfxstream_multi_display_operations().destroy_display(displayId);
+#ifndef CONFIG_AEMU
+    if (rc == 0) {
+        AutoLock lock(m_lock);
+        erasePendingHeadlessComposeLocked(displayId);
+    }
+#endif
+    return rc;
 }
 
 int FrameBuffer::Impl::setDisplayColorBuffer(uint32_t displayId, uint32_t colorBuffer) {
@@ -4886,7 +5275,12 @@ void FrameBuffer::Impl::setScreenBackground(int width, int height, const uint8_t
 
     //  Try to update the display at least 30 times a second, in case the guest is not
     //  updating the display
-    if (m_lastPostedColorBuffer) {
+    HandleType lastPosted = 0;
+    {
+        AutoLock lock(m_lock);
+        lastPosted = m_lastPostedColorBuffer;
+    }
+    if (lastPosted) {
         const std::chrono::milliseconds maxUpdateLatency(1000 / 30);
         const auto nowTime = std::chrono::steady_clock::now();
         bool shouldRepost = !m_guestPostedAFrameTime ||
@@ -4897,7 +5291,39 @@ void FrameBuffer::Impl::setScreenBackground(int width, int height, const uint8_t
         }
         if (shouldRepost) {
             // This is same as calling repost(), but without redundant checks and logging
-            postImplSync(m_lastPostedColorBuffer, true, true);
+#ifndef CONFIG_AEMU
+            std::vector<PendingHeadlessCompose> drainedPending;
+            std::future<void> completeFuture;
+            bool waitForPost = false;
+            {
+                std::optional<AutoLock> lock;
+                lock.emplace(m_lock);
+                flushPendingHeadlessComposesLocked(lock, /*onlyWithConsumer=*/true,
+                                                   &drainedPending);
+                lastPosted = m_lastPostedColorBuffer;
+                if (lastPosted) {
+                    auto promise = std::make_shared<std::promise<void>>();
+                    completeFuture = promise->get_future();
+                    PostResult res = postImplWithLockMode(
+                        lastPosted,
+                        [promise](std::shared_future<void> waitForGpu) {
+                            waitForGpu.wait();
+                            promise->set_value();
+                        },
+                        /*needLock=*/false, /*needBind=*/true, /*repaint=*/true,
+                        m_lastPostedDisplayId, /*postToSubWin=*/true);
+                    waitForPost = res.asyncResult.CallbackScheduledOrFired();
+                }
+                for (PendingHeadlessCompose& pending : drainedPending) {
+                    releasePendingComposeLocked(pending);
+                }
+            }
+            if (waitForPost) {
+                completeFuture.wait();
+            }
+#else
+            postImplSync(lastPosted, true, true);
+#endif
             m_guestPostedAFrameTime = nowTime;
             m_framebuffer->fireEvent({FrameBufferChange::FrameReady, mFrameNumber++});
         }

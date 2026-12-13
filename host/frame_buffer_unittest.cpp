@@ -17,6 +17,8 @@
 
 #include "frame_buffer.h"
 
+#include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -4116,6 +4118,736 @@ TEST_F(FrameBufferTest, NonFoldRepostDeliversToDisplay6Callback) {
     mFb->setPostCallback(nullptr, nullptr, /*displayId=*/6);
     mFb->closeColorBuffer(secondaryHandle);
     mFb->closeColorBuffer(primaryHandle);
+}
+
+namespace {
+
+std::vector<uint8_t> makeSolidComposeV1(HandleType targetHandle, int width, int height,
+                                        hwc_color_t color) {
+    std::vector<uint8_t> buf(sizeof(ComposeDevice) + sizeof(ComposeLayer), 0);
+    auto* dev = reinterpret_cast<ComposeDevice*>(buf.data());
+    dev->version = 1;
+    dev->targetHandle = targetHandle;
+    dev->numLayers = 1;
+    dev->layer[0].cbHandle = 0;
+    dev->layer[0].composeMode = HWC2_COMPOSITION_SOLID_COLOR;
+    dev->layer[0].displayFrame = {0, 0, width, height};
+    dev->layer[0].crop = {0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)};
+    dev->layer[0].blendMode = HWC2_BLEND_MODE_NONE;
+    dev->layer[0].alpha = 1.0f;
+    dev->layer[0].color = color;
+    dev->layer[0].transform = HWC_TRANSFORM_NONE;
+    return buf;
+}
+
+std::vector<uint8_t> makeSolidComposeV2(uint32_t displayId, HandleType targetHandle, int width,
+                                        int height, hwc_color_t color) {
+    std::vector<uint8_t> buf(sizeof(ComposeDevice_v2) + sizeof(ComposeLayer), 0);
+    auto* dev = reinterpret_cast<ComposeDevice_v2*>(buf.data());
+    dev->version = 2;
+    dev->displayId = displayId;
+    dev->targetHandle = targetHandle;
+    dev->numLayers = 1;
+    dev->layer[0].cbHandle = 0;
+    dev->layer[0].composeMode = HWC2_COMPOSITION_SOLID_COLOR;
+    dev->layer[0].displayFrame = {0, 0, width, height};
+    dev->layer[0].crop = {0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)};
+    dev->layer[0].blendMode = HWC2_BLEND_MODE_NONE;
+    dev->layer[0].alpha = 1.0f;
+    dev->layer[0].color = color;
+    dev->layer[0].transform = HWC_TRANSFORM_NONE;
+    return buf;
+}
+
+std::vector<uint8_t> makeLayerComposeV2(uint32_t displayId, HandleType targetHandle,
+                                        HandleType layerHandle, int width, int height) {
+    std::vector<uint8_t> buf(sizeof(ComposeDevice_v2) + sizeof(ComposeLayer), 0);
+    auto* dev = reinterpret_cast<ComposeDevice_v2*>(buf.data());
+    dev->version = 2;
+    dev->displayId = displayId;
+    dev->targetHandle = targetHandle;
+    dev->numLayers = 1;
+    dev->layer[0].cbHandle = layerHandle;
+    dev->layer[0].composeMode = HWC2_COMPOSITION_DEVICE;
+    dev->layer[0].displayFrame = {0, 0, width, height};
+    dev->layer[0].crop = {0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)};
+    dev->layer[0].blendMode = HWC2_BLEND_MODE_NONE;
+    dev->layer[0].alpha = 1.0f;
+    dev->layer[0].color = {0, 0, 0, 255};
+    dev->layer[0].transform = HWC_TRANSFORM_NONE;
+    return buf;
+}
+
+void fillColorBufferRgba(FrameBuffer* fb, HandleType handle, int width, int height,
+                         hwc_color_t color) {
+    std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
+    for (size_t i = 0; i < pixels.size(); i += 4) {
+        pixels[i] = color.r;
+        pixels[i + 1] = color.g;
+        pixels[i + 2] = color.b;
+        pixels[i + 3] = color.a;
+    }
+    fb->updateColorBuffer(handle, 0, 0, width, height, GfxstreamFormat::R8G8B8A8_UNORM,
+                          pixels.data());
+}
+
+std::array<uint8_t, 4> readFirstPixelRgba(FrameBuffer* fb, HandleType handle, int width,
+                                          int height) {
+    std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 0);
+    fb->readColorBuffer(handle, 0, 0, width, height, GfxstreamFormat::R8G8B8A8_UNORM, pixels.data(),
+                        pixels.size());
+    return {pixels[0], pixels[1], pixels[2], pixels[3]};
+}
+
+struct ScopedPixelFoldOps {
+    gfxstream_multi_display_ops saved = get_gfxstream_multi_display_operations();
+    explicit ScopedPixelFoldOps(bool isFold) {
+        gfxstream_multi_display_ops ops = saved;
+        ops.is_pixel_fold = isFold ? +[]() { return true; } : +[]() { return false; };
+        set_gfxstream_multi_display_operations(ops);
+    }
+    ~ScopedPixelFoldOps() { set_gfxstream_multi_display_operations(saved); }
+};
+
+struct PixelCaptureContext {
+    FrameBuffer* fb = nullptr;
+    std::mutex mu;
+    int count = 0;
+    std::array<uint8_t, 4> lastPixel = {0, 0, 0, 0};
+    bool hasPixel = false;
+
+    static void onPost(void* context, uint32_t displayId, int width, int height, int /*ydir*/,
+                       int /*format*/, int /*type*/, unsigned char* pixels) {
+        auto* ctx = static_cast<PixelCaptureContext*>(context);
+        std::array<uint8_t, 4> px = {0, 0, 0, 0};
+        bool got = false;
+        if (width > 0 && height > 0) {
+            const size_t bytes = static_cast<size_t>(width) * height * 4;
+            if (ctx->fb->asyncReadbackSupported()) {
+                std::vector<uint8_t> buf(bytes, 0);
+                ctx->fb->getPixels(buf.data(), static_cast<uint32_t>(bytes), displayId);
+                px = {buf[0], buf[1], buf[2], buf[3]};
+                got = true;
+            } else if (pixels != nullptr) {
+                px = {pixels[0], pixels[1], pixels[2], pixels[3]};
+                got = true;
+            }
+        }
+        std::lock_guard<std::mutex> lock(ctx->mu);
+        ++ctx->count;
+        if (got) {
+            ctx->lastPixel = px;
+            ctx->hasPixel = true;
+        }
+    }
+};
+
+}  // namespace
+
+TEST_F(FrameBufferTest, HeadlessComposeDefersUntilConsumerAttachesAndReposts) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const HandleType target =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, target);
+    ASSERT_EQ(0, mFb->openColorBuffer(target));
+    fillColorBufferRgba(mFb, target, mWidth, mHeight, {0, 0, 0, 255});
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+    mFb->resetGuestPostedAFrame();
+
+    // Deferred while no consumer is attached: target stays black.
+    auto green = makeSolidComposeV2(0, target, mWidth, mHeight, {0, 255, 0, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(green.size()), green.data(), /*post=*/true));
+    EXPECT_FALSE(mFb->hasGuestPostedAFrame());
+    EXPECT_EQ(target, mFb->getLastPostedColorBuffer());
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, target, mWidth, mHeight));
+
+    // repost() without any attached consumer keeps the compose deferred.
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, target, mWidth, mHeight));
+
+    // A newer headless compose supersedes the earlier deferred frame.
+    auto blue = makeSolidComposeV2(0, target, mWidth, mHeight, {0, 0, 255, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(blue.size()), blue.data(), /*post=*/true));
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, target, mWidth, mHeight));
+
+    // Attaching a consumer and calling repost() flushes the latest deferred compose.
+    PixelCaptureContext ctx{mFb};
+    mFb->setPostCallback(&PixelCaptureContext::onPost, &ctx, /*displayId=*/0,
+                         /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_GE(ctx.count, 1);
+    EXPECT_TRUE(ctx.hasPixel);
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 255, 255}), ctx.lastPixel);
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 255, 255}),
+              readFirstPixelRgba(mFb, target, mWidth, mHeight));
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(target);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeWithoutPostSupersedesSameTargetOnly) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const HandleType target1 =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    const HandleType target2 =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, target1);
+    ASSERT_NE((HandleType)0, target2);
+    ASSERT_EQ(0, mFb->openColorBuffer(target1));
+    ASSERT_EQ(0, mFb->openColorBuffer(target2));
+    fillColorBufferRgba(mFb, target1, mWidth, mHeight, {0, 0, 0, 255});
+    fillColorBufferRgba(mFb, target2, mWidth, mHeight, {0, 0, 0, 255});
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    // Defer blue onto target1.
+    auto blue = makeSolidComposeV2(0, target1, mWidth, mHeight, {0, 0, 255, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(blue.size()), blue.data(), /*post=*/true));
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, target1, mWidth, mHeight));
+
+    // compose(post=false) onto a different target runs immediately and does not
+    // discard target1's pending deferred compose.
+    auto green = makeSolidComposeV2(0, target2, mWidth, mHeight, {0, 255, 0, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(green.size()), green.data(), /*post=*/false));
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 255, 0, 255}),
+              readFirstPixelRgba(mFb, target2, mWidth, mHeight));
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, target1, mWidth, mHeight));
+
+    // compose(post=false) onto the same target supersedes the pending blue frame.
+    auto red = makeSolidComposeV2(0, target1, mWidth, mHeight, {255, 0, 0, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(red.size()), red.data(), /*post=*/false));
+    EXPECT_EQ((std::array<uint8_t, 4>{255, 0, 0, 255}),
+              readFirstPixelRgba(mFb, target1, mWidth, mHeight));
+
+    PixelCaptureContext ctx{mFb};
+    mFb->setPostCallback(&PixelCaptureContext::onPost, &ctx, /*displayId=*/0,
+                         /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_EQ((std::array<uint8_t, 4>{255, 0, 0, 255}), ctx.lastPixel);
+    EXPECT_EQ((std::array<uint8_t, 4>{255, 0, 0, 255}),
+              readFirstPixelRgba(mFb, target1, mWidth, mHeight));
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(target2);
+    mFb->closeColorBuffer(target1);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeDirectPostSupersedesPendingCompose) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const HandleType target1 =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    const HandleType target2 =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, target1);
+    ASSERT_NE((HandleType)0, target2);
+    ASSERT_EQ(0, mFb->openColorBuffer(target1));
+    ASSERT_EQ(0, mFb->openColorBuffer(target2));
+    fillColorBufferRgba(mFb, target1, mWidth, mHeight, {0, 0, 0, 255});
+    fillColorBufferRgba(mFb, target2, mWidth, mHeight, {255, 0, 0, 255});
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    auto blue = makeSolidComposeV2(0, target1, mWidth, mHeight, {0, 0, 255, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(blue.size()), blue.data(), /*post=*/true));
+    ASSERT_TRUE(mFb->post(target2));
+
+    PixelCaptureContext ctx{mFb};
+    mFb->setPostCallback(&PixelCaptureContext::onPost, &ctx, /*displayId=*/0,
+                         /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_EQ((std::array<uint8_t, 4>{255, 0, 0, 255}), ctx.lastPixel);
+    // Deferred blue compose for target1 was discarded when target2 was posted.
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, target1, mWidth, mHeight));
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(target2);
+    mFb->closeColorBuffer(target1);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeDefersPerFoldableDisplayAndNotSecondary) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    constexpr int kOtherW = 128;
+    constexpr int kOtherH = 128;
+    const HandleType inner =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    const HandleType outer =
+        mFb->createColorBuffer(kOtherW, kOtherH, GfxstreamFormat::R8G8B8A8_UNORM);
+    const HandleType secondary =
+        mFb->createColorBuffer(kOtherW, kOtherH, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, inner);
+    ASSERT_NE((HandleType)0, outer);
+    ASSERT_NE((HandleType)0, secondary);
+    ASSERT_EQ(0, mFb->openColorBuffer(inner));
+    ASSERT_EQ(0, mFb->openColorBuffer(outer));
+    ASSERT_EQ(0, mFb->openColorBuffer(secondary));
+    fillColorBufferRgba(mFb, inner, mWidth, mHeight, {0, 0, 0, 255});
+    fillColorBufferRgba(mFb, outer, kOtherW, kOtherH, {0, 0, 0, 255});
+    fillColorBufferRgba(mFb, secondary, kOtherW, kOtherH, {0, 0, 0, 255});
+
+    uint32_t outerId = 6;
+    ASSERT_EQ(0, mFb->createDisplay(&outerId));
+    ASSERT_EQ(0, mFb->setDisplayPose(6, 0, 0, kOtherW, kOtherH, 420));
+    uint32_t secId = 1;
+    ASSERT_EQ(0, mFb->createDisplay(&secId));
+    ASSERT_EQ(0, mFb->setDisplayPose(1, 0, 0, kOtherW, kOtherH, 420));
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    {
+        ScopedPixelFoldOps fold(/*isFold=*/true);
+        auto innerGreen = makeSolidComposeV2(0, inner, mWidth, mHeight, {0, 255, 0, 255});
+        auto outerBlue = makeSolidComposeV2(6, outer, kOtherW, kOtherH, {0, 0, 255, 255});
+        auto secYellow = makeSolidComposeV2(1, secondary, kOtherW, kOtherH, {255, 255, 0, 255});
+        ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(innerGreen.size()), innerGreen.data(),
+                                 /*post=*/true));
+        ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(outerBlue.size()), outerBlue.data(),
+                                 /*post=*/true));
+        ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(secYellow.size()), secYellow.data(),
+                                 /*post=*/true));
+
+        // Primary (0) and foldable outer (6) are deferred; secondary (1) runs eagerly.
+        EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+                  readFirstPixelRgba(mFb, inner, mWidth, mHeight));
+        EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+                  readFirstPixelRgba(mFb, outer, kOtherW, kOtherH));
+        EXPECT_EQ((std::array<uint8_t, 4>{255, 255, 0, 255}),
+                  readFirstPixelRgba(mFb, secondary, kOtherW, kOtherH));
+
+        // Attaching only display 0 flushes display 0 and leaves display 6 deferred.
+        PixelCaptureContext innerCtx{mFb};
+        mFb->setPostCallback(&PixelCaptureContext::onPost, &innerCtx, /*displayId=*/0,
+                             /*useBgraReadback=*/false);
+        EXPECT_TRUE(mFb->repost());
+        EXPECT_EQ((std::array<uint8_t, 4>{0, 255, 0, 255}), innerCtx.lastPixel);
+        EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+                  readFirstPixelRgba(mFb, outer, kOtherW, kOtherH));
+
+        // A new outer compose while display 0 is attached stays deferred.
+        auto outerRed = makeSolidComposeV2(6, outer, kOtherW, kOtherH, {255, 0, 0, 255});
+        ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(outerRed.size()), outerRed.data(),
+                                 /*post=*/true));
+        EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+                  readFirstPixelRgba(mFb, outer, kOtherW, kOtherH));
+
+        PixelCaptureContext outerCtx{mFb};
+        mFb->setPostCallback(&PixelCaptureContext::onPost, &outerCtx, /*displayId=*/6,
+                             /*useBgraReadback=*/false);
+        EXPECT_TRUE(mFb->repost());
+        EXPECT_EQ((std::array<uint8_t, 4>{255, 0, 0, 255}), outerCtx.lastPixel);
+
+        mFb->setPostCallback(nullptr, nullptr, /*displayId=*/6);
+        mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    }
+
+    // On a non-fold device, display 6 is a normal secondary display and must not be deferred.
+    {
+        ScopedPixelFoldOps nonFold(/*isFold=*/false);
+        fillColorBufferRgba(mFb, outer, kOtherW, kOtherH, {0, 0, 0, 255});
+        auto cyan = makeSolidComposeV2(6, outer, kOtherW, kOtherH, {0, 255, 255, 255});
+        ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(cyan.size()), cyan.data(), /*post=*/true));
+        EXPECT_EQ((std::array<uint8_t, 4>{0, 255, 255, 255}),
+                  readFirstPixelRgba(mFb, outer, kOtherW, kOtherH));
+    }
+
+    mFb->destroyDisplay(1);
+    mFb->destroyDisplay(6);
+    mFb->closeColorBuffer(secondary);
+    mFb->closeColorBuffer(outer);
+    mFb->closeColorBuffer(inner);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeOnSaveFlushesAndOnLoadClears) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const HandleType target =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, target);
+    ASSERT_EQ(0, mFb->openColorBuffer(target));
+    fillColorBufferRgba(mFb, target, mWidth, mHeight, {0, 0, 0, 255});
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    auto green = makeSolidComposeV2(0, target, mWidth, mHeight, {0, 255, 0, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(green.size()), green.data(), /*post=*/true));
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, target, mWidth, mHeight));
+
+    // onSave() must flush deferred composes before serializing textures.
+    saveSnapshot();
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 255, 0, 255}),
+              readFirstPixelRgba(mFb, target, mWidth, mHeight));
+
+    // Defer a newer red frame after saving; onLoad() must discard it and restore green.
+    auto red = makeSolidComposeV2(0, target, mWidth, mHeight, {255, 0, 0, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(red.size()), red.data(), /*post=*/true));
+    loadSnapshot();
+
+    PixelCaptureContext ctx{mFb};
+    mFb->setPostCallback(&PixelCaptureContext::onPost, &ctx, /*displayId=*/0,
+                         /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 255, 0, 255}), ctx.lastPixel);
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(target);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeDestroyDisplayClearsPending) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    constexpr int kOuterW = 128;
+    constexpr int kOuterH = 128;
+    const HandleType outer =
+        mFb->createColorBuffer(kOuterW, kOuterH, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, outer);
+    ASSERT_EQ(0, mFb->openColorBuffer(outer));
+    fillColorBufferRgba(mFb, outer, kOuterW, kOuterH, {0, 0, 0, 255});
+
+    uint32_t outerId = 6;
+    ASSERT_EQ(0, mFb->createDisplay(&outerId));
+    ASSERT_EQ(0, mFb->setDisplayPose(6, 0, 0, kOuterW, kOuterH, 420));
+
+    ScopedPixelFoldOps fold(/*isFold=*/true);
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    auto blue = makeSolidComposeV2(6, outer, kOuterW, kOuterH, {0, 0, 255, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(blue.size()), blue.data(), /*post=*/true));
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, outer, kOuterW, kOuterH));
+
+    ASSERT_EQ(0, mFb->destroyDisplay(6));
+    // Saving must not replay the destroyed display's stale deferred compose.
+    saveSnapshot();
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, outer, kOuterW, kOuterH));
+
+    mFb->closeColorBuffer(outer);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeV1DefersUntilConsumerAttachesAndReposts) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const HandleType primary =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    const HandleType secondary =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, primary);
+    ASSERT_NE((HandleType)0, secondary);
+    ASSERT_EQ(0, mFb->openColorBuffer(primary));
+    ASSERT_EQ(0, mFb->openColorBuffer(secondary));
+    fillColorBufferRgba(mFb, primary, mWidth, mHeight, {0, 0, 0, 255});
+    fillColorBufferRgba(mFb, secondary, mWidth, mHeight, {0, 0, 0, 255});
+
+    uint32_t secDisplayId = 1;
+    ASSERT_EQ(0, mFb->createDisplay(&secDisplayId));
+    ASSERT_EQ(0, mFb->setDisplayColorBuffer(secDisplayId, secondary));
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    // v1 primary compose defers until a consumer attaches and reposts.
+    auto green = makeSolidComposeV1(primary, mWidth, mHeight, {0, 255, 0, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(green.size()), green.data(), /*post=*/true));
+    EXPECT_EQ(primary, mFb->getLastPostedColorBuffer());
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, primary, mWidth, mHeight));
+
+    // v1 secondary compose resolves to display 1 and runs eagerly without clobbering display 0.
+    auto yellow = makeSolidComposeV1(secondary, mWidth, mHeight, {255, 255, 0, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(yellow.size()), yellow.data(), /*post=*/true));
+    EXPECT_EQ((std::array<uint8_t, 4>{255, 255, 0, 255}),
+              readFirstPixelRgba(mFb, secondary, mWidth, mHeight));
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, primary, mWidth, mHeight));
+    EXPECT_EQ(primary, mFb->getLastPostedColorBuffer());
+
+    PixelCaptureContext ctx{mFb};
+    mFb->setPostCallback(&PixelCaptureContext::onPost, &ctx, /*displayId=*/0,
+                         /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_TRUE(ctx.hasPixel);
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 255, 0, 255}), ctx.lastPixel);
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 255, 0, 255}),
+              readFirstPixelRgba(mFb, primary, mWidth, mHeight));
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->destroyDisplay(secDisplayId);
+    mFb->closeColorBuffer(secondary);
+    mFb->closeColorBuffer(primary);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeRejectsTruncatedBufferAndPreservesValidPending) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const HandleType target =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, target);
+    ASSERT_EQ(0, mFb->openColorBuffer(target));
+    fillColorBufferRgba(mFb, target, mWidth, mHeight, {0, 0, 0, 255});
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    auto green = makeSolidComposeV2(0, target, mWidth, mHeight, {0, 255, 0, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(green.size()), green.data(), /*post=*/true));
+
+    // Null buffer and short headers must be rejected.
+    EXPECT_FALSE(mFb->compose(0, nullptr, /*post=*/true));
+    EXPECT_FALSE(
+        mFb->compose(static_cast<uint32_t>(sizeof(ComposeDevice)), nullptr, /*post=*/true));
+
+    std::vector<uint8_t> shortHeader(sizeof(ComposeDevice) - 1, 0);
+    EXPECT_FALSE(
+        mFb->compose(static_cast<uint32_t>(shortHeader.size()), shortHeader.data(), /*post=*/true));
+
+    // v2 version tag with buffer smaller than ComposeDevice_v2 header must be rejected.
+    std::vector<uint8_t> shortV2Header(sizeof(ComposeDevice), 0);
+    reinterpret_cast<ComposeDevice*>(shortV2Header.data())->version = 2;
+    EXPECT_FALSE(mFb->compose(static_cast<uint32_t>(shortV2Header.size()), shortV2Header.data(),
+                              /*post=*/true));
+
+    // Truncated v1 packet claiming more layers than fit in bufferSize must be rejected.
+    std::vector<uint8_t> truncatedV1(sizeof(ComposeDevice), 0);
+    auto* badV1 = reinterpret_cast<ComposeDevice*>(truncatedV1.data());
+    badV1->version = 1;
+    badV1->targetHandle = target;
+    badV1->numLayers = 1;
+    EXPECT_FALSE(
+        mFb->compose(static_cast<uint32_t>(truncatedV1.size()), truncatedV1.data(), /*post=*/true));
+
+    // Truncated v2 packet claiming more layers than fit in bufferSize must be rejected.
+    std::vector<uint8_t> truncated(sizeof(ComposeDevice_v2), 0);
+    auto* bad = reinterpret_cast<ComposeDevice_v2*>(truncated.data());
+    bad->version = 2;
+    bad->displayId = 0;
+    bad->targetHandle = target;
+    bad->numLayers = 10;
+    EXPECT_FALSE(
+        mFb->compose(static_cast<uint32_t>(truncated.size()), truncated.data(), /*post=*/true));
+
+    // Unknown compose device version must be rejected.
+    std::vector<uint8_t> unknownVersion(sizeof(ComposeDevice_v2), 0);
+    reinterpret_cast<ComposeDevice_v2*>(unknownVersion.data())->version = 99;
+    EXPECT_FALSE(mFb->compose(static_cast<uint32_t>(unknownVersion.size()), unknownVersion.data(),
+                              /*post=*/true));
+
+    // Unknown targetHandle preserves the prior valid pending compose and returns true.
+    auto unknown = makeSolidComposeV2(0, 0xdeadbeef, mWidth, mHeight, {255, 0, 0, 255});
+    EXPECT_TRUE(mFb->compose(static_cast<uint32_t>(unknown.size()), unknown.data(), /*post=*/true));
+
+    PixelCaptureContext ctx{mFb};
+    mFb->setPostCallback(&PixelCaptureContext::onPost, &ctx, /*displayId=*/0,
+                         /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 255, 0, 255}), ctx.lastPixel);
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(target);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeFlushesOnSetScreenBackground) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const HandleType target =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, target);
+    ASSERT_EQ(0, mFb->openColorBuffer(target));
+    fillColorBufferRgba(mFb, target, mWidth, mHeight, {0, 0, 0, 255});
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    auto green = makeSolidComposeV2(0, target, mWidth, mHeight, {0, 255, 0, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(green.size()), green.data(), /*post=*/true));
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, target, mWidth, mHeight));
+
+    // Without an attached host consumer, setScreenBackground() must keep the compose deferred.
+    const std::array<uint8_t, 4> bgPixel = {10, 20, 30, 255};
+    mFb->setScreenBackground(1, 1, bgPixel.data());
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, target, mWidth, mHeight));
+
+    // With a consumer attached (even without an explicit repost()), setScreenBackground() must
+    // flush the deferred compose before reposting m_lastPostedColorBuffer.
+    PixelCaptureContext ctx{mFb};
+    mFb->setPostCallback(&PixelCaptureContext::onPost, &ctx, /*displayId=*/0,
+                         /*useBgraReadback=*/false);
+    mFb->setScreenBackground(0, 0, nullptr);
+    EXPECT_GE(ctx.count, 1);
+    EXPECT_TRUE(ctx.hasPixel);
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 255, 0, 255}), ctx.lastPixel);
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 255, 0, 255}),
+              readFirstPixelRgba(mFb, target, mWidth, mHeight));
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(target);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeFlushesOnSetupSubWindow) {
+    if (!mUseSubWindow || mWindow == nullptr) {
+        GTEST_SKIP() << "Requires a native subwindow";
+    }
+    const HandleType target =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, target);
+    ASSERT_EQ(0, mFb->openColorBuffer(target));
+    fillColorBufferRgba(mFb, target, mWidth, mHeight, {0, 0, 0, 255});
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+    ASSERT_TRUE(mFb->removeSubWindow());
+
+    auto green = makeSolidComposeV2(0, target, mWidth, mHeight, {0, 255, 0, 255});
+    ASSERT_TRUE(mFb->compose(static_cast<uint32_t>(green.size()), green.data(), /*post=*/true));
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}),
+              readFirstPixelRgba(mFb, target, mWidth, mHeight));
+
+    ASSERT_TRUE(mFb->setupSubWindow(
+        (FBNativeWindowType)(uintptr_t)mWindow->getFramebufferNativeWindow(), 0, 0, mWidth, mHeight,
+        mWidth, mHeight, mWindow->getDevicePixelRatio(), 0, /*deleteExisting=*/false,
+        /*hideWindow=*/false));
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 255, 0, 255}),
+              readFirstPixelRgba(mFb, target, mWidth, mHeight));
+
+    mFb->closeColorBuffer(target);
+}
+
+TEST_F(FrameBufferTest, HeadlessComposeConcurrentAttachDetachAndCompose) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const HandleType target =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, target);
+    ASSERT_EQ(0, mFb->openColorBuffer(target));
+    fillColorBufferRgba(mFb, target, mWidth, mHeight, {0, 0, 0, 255});
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    constexpr uint8_t kNumFrames = 40;
+    constexpr int kMaxViewerCycles = 30;
+    std::atomic<bool> start{false};
+    std::atomic<bool> writerDone{false};
+    PixelCaptureContext ctx{mFb};
+
+    std::thread writer([&]() {
+        RenderThreadInfo rti;
+        rti.initGl(mFb->getEmulationGl());
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        for (uint8_t i = 1; i <= kNumFrames; ++i) {
+            auto buf = makeSolidComposeV2(0, target, mWidth, mHeight, {i, 0, 0, 255});
+            EXPECT_TRUE(mFb->compose(static_cast<uint32_t>(buf.size()), buf.data(), /*post=*/true));
+            std::this_thread::yield();
+        }
+        writerDone.store(true, std::memory_order_release);
+    });
+
+    std::thread viewer([&]() {
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        for (int cycle = 0; cycle < kMaxViewerCycles && !writerDone.load(std::memory_order_acquire);
+             ++cycle) {
+            mFb->setPostCallback(&PixelCaptureContext::onPost, &ctx, /*displayId=*/0,
+                                 /*useBgraReadback=*/false);
+            std::this_thread::yield();
+            mFb->repost();
+            std::this_thread::yield();
+            mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+            std::this_thread::yield();
+        }
+    });
+
+    start.store(true, std::memory_order_release);
+    writer.join();
+    viewer.join();
+
+    mFb->setPostCallback(&PixelCaptureContext::onPost, &ctx, /*displayId=*/0,
+                         /*useBgraReadback=*/false);
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_EQ((std::array<uint8_t, 4>{kNumFrames, 0, 0, 255}), ctx.lastPixel);
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(target);
+}
+
+TEST(FrameBufferDeferredComposeTest, PinsClosedLayerAndTargetUntilFlushAndReleasesAfter) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment());
+    if (!gfxstream::testing::IsGraphicsTestEnvironmentProvidingGlesDriver()) {
+        GTEST_SKIP() << "Requires a GLES driver.";
+    }
+    constexpr int kSize = 64;
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_HEADLESS", "1");
+    FeatureSet features = {};
+    features.EglOnEgl.setEnabled(!shouldUseHostGpu());
+    features.NoDelayCloseColorBuffer.setEnabled(true);
+
+    const bool initialized =
+        FrameBuffer::initialize(kSize, kSize, features, /*useSubWindow=*/false);
+    struct ScopedFinalize {
+        bool active = false;
+        ~ScopedFinalize() {
+            if (active) {
+                FrameBuffer::finalize();
+            }
+        }
+    } guard{initialized};
+    ASSERT_TRUE(initialized);
+
+    FrameBuffer* fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    auto rti = std::make_unique<RenderThreadInfo>();
+    rti->initGl(fb->getEmulationGl());
+
+    const HandleType target = fb->createColorBuffer(kSize, kSize, GfxstreamFormat::R8G8B8A8_UNORM);
+    const HandleType layer = fb->createColorBuffer(kSize, kSize, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, target);
+    ASSERT_NE((HandleType)0, layer);
+    ASSERT_EQ(0, fb->openColorBuffer(target));
+    ASSERT_EQ(0, fb->openColorBuffer(layer));
+    fillColorBufferRgba(fb, target, kSize, kSize, {0, 0, 0, 255});
+    fillColorBufferRgba(fb, layer, kSize, kSize, {255, 0, 255, 255});
+
+    fb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    auto req = makeLayerComposeV2(0, target, layer, kSize, kSize);
+    ASSERT_TRUE(fb->compose(static_cast<uint32_t>(req.size()), req.data(), /*post=*/true));
+    EXPECT_EQ((std::array<uint8_t, 4>{0, 0, 0, 255}), readFirstPixelRgba(fb, target, kSize, kSize));
+
+    // Close both layer and target while deferred; NoDelayCloseColorBuffer would
+    // destroy them immediately unless the deferred compose pinned their refcounts.
+    fb->closeColorBuffer(layer);
+    fb->closeColorBuffer(target);
+
+    PixelCaptureContext ctx{fb};
+    fb->setPostCallback(&PixelCaptureContext::onPost, &ctx, /*displayId=*/0,
+                        /*useBgraReadback=*/false);
+    EXPECT_TRUE(fb->repost());
+    EXPECT_TRUE(ctx.hasPixel);
+    EXPECT_EQ((std::array<uint8_t, 4>{255, 0, 255, 255}), ctx.lastPixel);
+
+    // Pinned refs must have been released after repost() finished delivering.
+    EXPECT_EQ(-1, fb->openColorBuffer(layer));
+    EXPECT_EQ(-1, fb->openColorBuffer(target));
+
+    fb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
 }
 #endif
 
