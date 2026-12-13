@@ -57,6 +57,9 @@
 #include "host/vulkan/trivial_stream.h"
 #include "goldfish_vk_marshaling.h"
 #include "host/renderControl_dec/renderControl_opcodes.h"
+#include "host/vulkan/vk_common_operations.h"
+#include "host/vulkan/vk_decoder_global_state.h"
+#include "host/vulkan/vulkan_dispatch.h"
 #undef OP_last
 #include "render_channel_impl.h"
 #include "render_control.h"
@@ -7840,6 +7843,177 @@ TEST_F(FrameBufferTest, ConcurrentCreateAndSpeculativeDestroyDoesNotRace) {
     EXPECT_TRUE(mFb->bindContext(0, 0, 0));
     mFb->destroyEmulatedEglContext(ctx);
     mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
+TEST_F(FrameBufferTest, OnSaveAbortsBeforeGlPreSaveWhenNonSnapshottableVulkanAppActiveAndRetries) {
+    // Create an active GL context (and ShareGroup) so that calling m_emulationGl->preSave()
+    // without postSave() would leave ShareGroup::m_saveStage == Saved and abort on retry.
+    const HandleType ctx = mFb->createEmulatedEglContext(0, 0, GLESApi_3_0);
+    const HandleType surf = mFb->createEmulatedEglWindowSurface(0, 16, 16);
+    ASSERT_NE(0u, ctx);
+    ASSERT_NE(0u, surf);
+    ASSERT_TRUE(mFb->bindContext(ctx, surf, surf));
+
+    vk::VulkanDispatch* vk =
+        vk::vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(nullptr, vk);
+
+    FeatureSet vkFeatures;
+    vkFeatures.GlDirectMem.setEnabled(true);
+    vkFeatures.VulkanSnapshots.setEnabled(false);
+    auto vkEmu = vk::VkEmulation::create(vk, {}, vkFeatures);
+    ASSERT_NE(nullptr, vkEmu);
+    vk::VkDecoderGlobalState::initialize(vkEmu.get());
+    struct VkStateGuard {
+        ~VkStateGuard() { vk::VkDecoderGlobalState::reset(); }
+    } vkStateGuard;
+    vk::VkDecoderGlobalState* vkState = vk::VkDecoderGlobalState::get();
+    ASSERT_NE(nullptr, vkState);
+
+    VkApplicationInfo appInfo = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "com.example.blocking",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .pEngineName = "test",
+        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion = VK_API_VERSION_1_1,
+    };
+    VkInstanceCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &appInfo,
+    };
+    gfxstream::base::BumpPool pool;
+    VkInstance boxedInst = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, vkState->on_vkCreateInstance(&pool, vk::kInvalidSnapshotApiCallHandle,
+                                                       &ci, nullptr, &boxedInst));
+    ASSERT_NE(VK_NULL_HANDLE, boxedInst);
+
+    // First onSave() must fail BEFORE mutating GL preSave state or writing stream bytes.
+    {
+        MemStream failedStream;
+        auto saver = std::make_shared<InMemoryTextureSaverLoader>();
+        EXPECT_FALSE(mFb->onSave(&failedStream, saver));
+        EXPECT_EQ(0u, failedStream.writtenSize());
+    }
+
+    // Close the blocking Vulkan instance and retry onSave(); ShareGroup::preSave() must
+    // still observe m_saveStage == Empty and succeed cleanly.
+    vkState->on_vkDestroyInstance(&pool, vk::kInvalidSnapshotApiCallHandle, boxedInst, nullptr);
+    {
+        MemStream retryStream;
+        auto saver = std::make_shared<InMemoryTextureSaverLoader>();
+        EXPECT_TRUE(mFb->onSave(&retryStream, saver));
+        EXPECT_GT(retryStream.writtenSize(), 0u);
+    }
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surf);
+}
+
+TEST_F(FrameBufferTest, SetProcessResourcesRoutesPendingNameThroughVkDecoderGlobalState) {
+    vk::VulkanDispatch* vk =
+        vk::vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(nullptr, vk);
+
+    FeatureSet vkFeatures;
+    vkFeatures.GlDirectMem.setEnabled(true);
+    vkFeatures.VulkanSnapshots.setEnabled(true);
+    auto vkEmu = vk::VkEmulation::create(vk, {}, vkFeatures);
+    ASSERT_NE(nullptr, vkEmu);
+    vk::VkDecoderGlobalState::initialize(vkEmu.get());
+    struct VkStateGuard {
+        ~VkStateGuard() { vk::VkDecoderGlobalState::reset(); }
+    } vkStateGuard;
+    vk::VkDecoderGlobalState* vkState = vk::VkDecoderGlobalState::get();
+    ASSERT_NE(nullptr, vkState);
+
+    RenderThreadInfo* tInfo = RenderThreadInfo::get();
+    ASSERT_NE(nullptr, tInfo);
+    tInfo->m_vkInfo.emplace();
+    struct ResetThreadInfoGuard {
+        RenderThreadInfo* info;
+        ~ResetThreadInfoGuard() {
+            info->setProcessResources(nullptr);
+            info->m_processName.reset();
+            info->setPuid(0);
+            info->m_vkInfo.reset();
+        }
+    } resetThreadInfoGuard{tInfo};
+
+    gfxstream::base::BumpPool pool;
+
+    // 1. Pending protected name ("surfaceflinger") must NOT overwrite a non-snapshottable
+    //    pApplicationName fallback when attaching ProcessResources.
+    std::shared_ptr<ProcessResources> procFallback = ProcessResources::create();
+    tInfo->setPuid(101);
+    tInfo->m_processName.reset();
+    tInfo->setProcessResources(procFallback);
+    VkApplicationInfo deqpAppInfo = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "com.drawelements.deqp",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .pEngineName = "test",
+        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion = VK_API_VERSION_1_1,
+    };
+    VkInstanceCreateInfo deqpCi = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &deqpAppInfo,
+    };
+    VkInstance instFallback = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, vkState->on_vkCreateInstance(&pool, vk::kInvalidSnapshotApiCallHandle,
+                                                       &deqpCi, nullptr, &instFallback));
+    ASSERT_FALSE(procFallback->isSnapshottable());
+    ASSERT_EQ(std::optional<std::string>("com.drawelements.deqp"), procFallback->getProcessName());
+
+    // Simulate another thread (with pending protected m_processName) attaching procFallback.
+    tInfo->setProcessResources(nullptr);
+    tInfo->m_processName = "surfaceflinger";
+    tInfo->setProcessResources(procFallback);
+    EXPECT_EQ(std::optional<std::string>("com.drawelements.deqp"), procFallback->getProcessName());
+    {
+        auto unsupported = vkState->getNonSnapshottableVulkanApps();
+        ASSERT_EQ(1u, unsupported.size());
+        EXPECT_EQ("com.drawelements.deqp", unsupported[0].packageName);
+    }
+    vkState->on_vkDestroyInstance(&pool, vk::kInvalidSnapshotApiCallHandle, instFallback, nullptr);
+
+    // 2. Pending deny-listed name attaching to a ProcessResources that already has a
+    //    snapshottable VkInstance must retroactively mark it non-snapshottable.
+    std::shared_ptr<ProcessResources> procLateDeny = ProcessResources::create();
+    tInfo->setPuid(102);
+    tInfo->m_processName.reset();
+    tInfo->setProcessResources(procLateDeny);
+    VkApplicationInfo benignAppInfo = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "BenignApp",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .pEngineName = "test",
+        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion = VK_API_VERSION_1_1,
+    };
+    VkInstanceCreateInfo benignCi = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &benignAppInfo,
+    };
+    VkInstance instLateDeny = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, vkState->on_vkCreateInstance(&pool, vk::kInvalidSnapshotApiCallHandle,
+                                                       &benignCi, nullptr, &instLateDeny));
+    ASSERT_TRUE(procLateDeny->isSnapshottable());
+    ASSERT_TRUE(vkState->getNonSnapshottableVulkanApps().empty());
+
+    tInfo->setProcessResources(nullptr);
+    tInfo->m_processName = "com.drawelements.deqp";
+    tInfo->setProcessResources(procLateDeny);
+    EXPECT_FALSE(procLateDeny->isSnapshottable());
+    {
+        auto unsupported = vkState->getNonSnapshottableVulkanApps();
+        ASSERT_EQ(1u, unsupported.size());
+        EXPECT_EQ(102u, unsupported[0].contextId);
+        EXPECT_EQ("com.drawelements.deqp", unsupported[0].packageName);
+    }
+    vkState->on_vkDestroyInstance(&pool, vk::kInvalidSnapshotApiCallHandle, instLateDeny, nullptr);
 }
 
 }  // namespace

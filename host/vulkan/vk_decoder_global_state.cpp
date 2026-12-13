@@ -76,6 +76,7 @@
 #include "vk_emulated_physical_device_queue.h"
 #include "vk_format_utils.h"
 #include "vk_memory_allocation_helper.h"
+#include "vk_snapshot_app_filter.h"
 #include "vk_utils.h"
 #include "vulkan_boxed_handles.h"
 #include "vulkan_dispatch.h"
@@ -394,6 +395,8 @@ class VkDecoderGlobalState::Impl {
     // Assumes that the heavyweight cleanup operations have already happened.
     void clearLocked() REQUIRES(mMutex) {
         mInstanceInfo.clear();
+        mContextProcessNames.clear();
+        mContextGuestPids.clear();
         mPhysdevInfo.clear();
         mDeviceInfo.clear();
         mImageInfo.clear();
@@ -446,6 +449,257 @@ class VkDecoderGlobalState::Impl {
     }
 
     bool snapshotsEnabled() const { return mSnapshotsEnabled; }
+
+    bool isDeviceSnapshottableLocked(VkDevice device) const REQUIRES(mMutex) {
+        if (!mSnapshotsEnabled) {
+            return false;
+        }
+        const auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+        return deviceInfo && deviceInfo->snapshottable;
+    }
+
+    bool isDeviceSnapshottable(VkDevice device) const EXCLUDES(mMutex) {
+        if (!mSnapshotsEnabled) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mMutex);
+        return isDeviceSnapshottableLocked(device);
+    }
+
+    static bool hasProcessResourcesOwner(const std::weak_ptr<const ProcessResources>& wp) {
+        const std::weak_ptr<const ProcessResources> empty;
+        return wp.owner_before(empty) || empty.owner_before(wp);
+    }
+
+    static bool instanceMatchesProcess(
+        const InstanceInfo& instInfo, uint32_t contextId,
+        const std::shared_ptr<const ProcessResources>& processResources) {
+        if (processResources) {
+            if (hasProcessResourcesOwner(instInfo.processResources)) {
+                return instInfo.processResources.lock() == processResources;
+            }
+            // Snapshot-loaded instances do not have a ProcessResources owner yet.
+            return contextId != 0 && instInfo.contextId == contextId;
+        }
+        return contextId != 0 && instInfo.contextId == contextId;
+    }
+
+    bool isContextNonSnapshottableLocked(
+        uint32_t contextId, const std::shared_ptr<const ProcessResources>& processResources) const
+        REQUIRES(mMutex) {
+        if (processResources && !processResources->isSnapshottable()) {
+            return true;
+        }
+        if (processResources || contextId != 0) {
+            for (const auto& [inst, instInfo] : mInstanceInfo) {
+                if (instanceMatchesProcess(instInfo, contextId, processResources) &&
+                    !instInfo.snapshottable) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool shouldFreezeProcessNameLocked(
+        uint32_t contextId, const std::shared_ptr<const ProcessResources>& processResources,
+        std::string_view existingName, bool existingIsAuthoritative,
+        std::string_view candidateName) const REQUIRES(mMutex) {
+        if (existingName.empty() || !isContextNonSnapshottableLocked(contextId, processResources)) {
+            return false;
+        }
+        if (isSystemOrProtectedProcess(normalizeVulkanAppPackageName(existingName))) {
+            return false;
+        }
+        if (existingIsAuthoritative) {
+            return true;
+        }
+        // Allow an authoritative process name to replace a heuristic pApplicationName
+        // fallback, unless it tries to rename to a protected/system process name.
+        return isSystemOrProtectedProcess(normalizeVulkanAppPackageName(candidateName));
+    }
+
+    void markContextNonSnapshottableLocked(
+        uint32_t contextId, VkInstance triggerInstance,
+        const std::shared_ptr<const ProcessResources>& processResources, const std::string& reason)
+        REQUIRES(mMutex) {
+        if (processResources != nullptr) {
+            processResources->setSnapshottable(false);
+        }
+
+        std::unordered_set<VkInstance> affectedInstances;
+        std::vector<uint64_t> boxedInstancesToPurge;
+        for (auto& [inst, instInfo] : mInstanceInfo) {
+            const bool matches = instanceMatchesProcess(instInfo, contextId, processResources) ||
+                                 (triggerInstance != VK_NULL_HANDLE && inst == triggerInstance);
+            if (!matches) {
+                continue;
+            }
+            if (instInfo.snapshottable) {
+                GFXSTREAM_INFO(
+                    "Marking VkInstance:%p (ctx_id:%u, process:'%s', app:'%s') non-snapshottable: "
+                    "%s",
+                    inst, instInfo.contextId, instInfo.processName.c_str(),
+                    instInfo.applicationName.c_str(), reason.c_str());
+            }
+            instInfo.snapshottable = false;
+            if (instInfo.nonSnapshottableReason.empty()) {
+                instInfo.nonSnapshottableReason = reason;
+            }
+            affectedInstances.insert(inst);
+            if (mSnapshotsEnabled && instInfo.boxed.value() != VK_NULL_HANDLE) {
+                boxedInstancesToPurge.push_back(instInfo.boxed.toRaw());
+            }
+        }
+
+        if (mSnapshotsEnabled) {
+            mSnapshot.purgeNonSnapshottableContext(contextId, processResources,
+                                                   boxedInstancesToPurge.data(),
+                                                   boxedInstancesToPurge.size());
+        }
+
+        for (auto& [dev, devInfo] : mDeviceInfo) {
+            bool matches = false;
+            if (const auto* physDevInfo =
+                    gfxstream::base::find(mPhysdevInfo, devInfo.physicalDevice)) {
+                matches = affectedInstances.count(physDevInfo->instance) > 0;
+            }
+            if (!matches && !processResources && contextId != 0 && devInfo.virtioGpuContextId &&
+                *devInfo.virtioGpuContextId == contextId) {
+                matches = true;
+            }
+            if (matches) {
+                devInfo.snapshottable = false;
+            }
+        }
+    }
+
+    static bool isDerivedNonSnapshottableReason(std::string_view reason) {
+        return reason == "process was previously marked non-snapshottable" ||
+               reason == "process has another non-snapshottable VkInstance" ||
+               reason == "non-snapshottable Vulkan instance";
+    }
+
+    static void mergeNonSnapshottableAppInfo(NonSnapshottableVulkanAppInfo* existing,
+                                             const NonSnapshottableVulkanAppInfo& candidate) {
+        if (candidate.guestPid != 0 &&
+            (existing->guestPid == 0 || candidate.guestPid < existing->guestPid)) {
+            existing->guestPid = candidate.guestPid;
+        }
+        if (candidate.contextId != 0 &&
+            (existing->contextId == 0 || candidate.contextId < existing->contextId)) {
+            existing->contextId = candidate.contextId;
+        }
+        if (!candidate.applicationName.empty() &&
+            (existing->applicationName.empty() ||
+             candidate.applicationName < existing->applicationName)) {
+            existing->applicationName = candidate.applicationName;
+        }
+        const bool existingDerived = isDerivedNonSnapshottableReason(existing->reason);
+        const bool candidateDerived = isDerivedNonSnapshottableReason(candidate.reason);
+        if ((existingDerived && !candidateDerived) ||
+            (existingDerived == candidateDerived && candidate.reason < existing->reason)) {
+            existing->reason = candidate.reason;
+        }
+    }
+
+    std::vector<NonSnapshottableVulkanAppInfo> getNonSnapshottableVulkanAppsLocked() const
+        REQUIRES(mMutex) {
+        std::vector<NonSnapshottableVulkanAppInfo> apps;
+        std::unordered_map<std::string, size_t> keyToIndex;
+
+        for (const auto& [inst, instInfo] : mInstanceInfo) {
+            if (mSnapshotsEnabled && instInfo.snapshottable) {
+                continue;
+            }
+
+            std::string processName = instInfo.processName;
+            uint64_t guestPid = instInfo.guestPid;
+            if (auto proc = instInfo.processResources.lock()) {
+                if (processName.empty()) {
+                    if (auto procName = proc->getProcessName()) {
+                        processName = std::move(*procName);
+                    }
+                }
+                if (guestPid == 0) {
+                    if (auto procPid = proc->getGuestPid()) {
+                        guestPid = *procPid;
+                    }
+                }
+            } else if (!hasProcessResourcesOwner(instInfo.processResources) &&
+                       instInfo.contextId != 0) {
+                if (processName.empty()) {
+                    if (const auto* ctxName =
+                            gfxstream::base::find(mContextProcessNames, instInfo.contextId)) {
+                        processName = *ctxName;
+                    }
+                }
+                if (guestPid == 0) {
+                    if (const auto* ctxPid =
+                            gfxstream::base::find(mContextGuestPids, instInfo.contextId)) {
+                        guestPid = *ctxPid;
+                    }
+                }
+            }
+
+            std::string packageName = normalizeVulkanAppPackageName(processName);
+            if (packageName.empty()) {
+                packageName = normalizeVulkanAppPackageName(instInfo.applicationName);
+            }
+
+            std::string reason = instInfo.nonSnapshottableReason;
+            if (reason.empty()) {
+                reason = mSnapshotsEnabled ? "non-snapshottable Vulkan instance"
+                                           : "VulkanSnapshots disabled";
+            }
+
+            const bool isDataBinaryPath = processName.rfind("/data/", 0) == 0;
+            std::string dedupKey;
+            if (!isDataBinaryPath && isLikelyAndroidPackageName(packageName)) {
+                // Android package name: am force-stop closes all processes in the package.
+                dedupKey = "pkg:" + packageName;
+            } else if (!packageName.empty() && guestPid != 0) {
+                // Native binary with known guest PID: close each distinct PID.
+                dedupKey = "bin:" + packageName + ":" + std::to_string(guestPid);
+            } else if (!packageName.empty()) {
+                dedupKey = "name:" + packageName + ":ctx:" + std::to_string(instInfo.contextId);
+            } else if (instInfo.contextId != 0) {
+                dedupKey = "ctx:" + std::to_string(instInfo.contextId);
+            } else {
+                dedupKey = "inst:" + std::to_string(reinterpret_cast<uintptr_t>(inst));
+            }
+
+            NonSnapshottableVulkanAppInfo candidate{
+                .contextId = instInfo.contextId,
+                .guestPid = guestPid,
+                .packageName = std::move(packageName),
+                .applicationName = instInfo.applicationName,
+                .reason = std::move(reason),
+            };
+
+            auto [it, inserted] = keyToIndex.emplace(std::move(dedupKey), apps.size());
+            if (inserted) {
+                apps.push_back(std::move(candidate));
+            } else {
+                mergeNonSnapshottableAppInfo(&apps[it->second], candidate);
+            }
+        }
+
+        std::sort(
+            apps.begin(), apps.end(),
+            [](const NonSnapshottableVulkanAppInfo& a, const NonSnapshottableVulkanAppInfo& b) {
+                if (a.packageName != b.packageName) return a.packageName < b.packageName;
+                if (a.guestPid != b.guestPid) return a.guestPid < b.guestPid;
+                if (a.contextId != b.contextId) return a.contextId < b.contextId;
+                return a.reason < b.reason;
+            });
+        return apps;
+    }
+
+    std::vector<NonSnapshottableVulkanAppInfo> getNonSnapshottableVulkanApps() const {
+        std::lock_guard<std::mutex> lock(mMutex);
+        return getNonSnapshottableVulkanAppsLocked();
+    }
 
     bool batchedDescriptorSetUpdateEnabled() const { return mBatchedDescriptorSetUpdateEnabled; }
 
@@ -648,6 +902,16 @@ class VkDecoderGlobalState::Impl {
     bool save(gfxstream::Stream* stream) {
         GFXSTREAM_DEBUG("VulkanSnapshots save (begin)");
         std::lock_guard<std::mutex> lock(mMutex);
+
+        auto nonSnapshottableApps = getNonSnapshottableVulkanAppsLocked();
+        if (!nonSnapshottableApps.empty()) {
+            GFXSTREAM_ERROR(
+                "VulkanSnapshots save failed: %zu non-snapshottable Vulkan app(s) are still "
+                "active: %s. Close the listed Vulkan app(s) before retrying snapshot save.",
+                nonSnapshottableApps.size(),
+                formatNonSnapshottableVulkanApps(nonSnapshottableApps).c_str());
+            return false;
+        }
 
         struct ScopedSnapshotSaveState {
             Impl* self;
@@ -1069,7 +1333,7 @@ class VkDecoderGlobalState::Impl {
             TrivialStream trivialStream;
 
             // TODO: This needs to be the puid seqno ptr
-            auto resources = ProcessResources::create();
+            std::shared_ptr<ProcessResources> resources = ProcessResources::create();
             VkDecoderContext context = {
                 .processName = nullptr,
                 .gfxApiLogger = &gfxLogger,
@@ -1627,11 +1891,16 @@ class VkDecoderGlobalState::Impl {
         std::vector<const char*> finalExts = filteredInstanceExtensionNames(
             pCreateInfo->enabledExtensionCount, pCreateInfo->ppEnabledExtensionNames);
 
+        // Capture the guest-requested API version before promoting to the host instance version.
+        // Per the Vulkan spec, apiVersion == 0 in VkApplicationInfo is equivalent to 1.0.
+        const uint32_t rawClientApiVersion =
+            pCreateInfo->pApplicationInfo ? pCreateInfo->pApplicationInfo->apiVersion : 0;
+        const uint32_t clientApiVersion =
+            rawClientApiVersion != 0 ? rawClientApiVersion : VK_API_VERSION_1_0;
         // Create higher version instance whenever it is possible.
-        uint32_t apiVersion = VK_MAKE_VERSION(1, 0, 0);
-        if (pCreateInfo->pApplicationInfo) {
-            apiVersion = pCreateInfo->pApplicationInfo->apiVersion;
-        }
+        uint32_t apiVersion = pCreateInfo->pApplicationInfo
+                                  ? pCreateInfo->pApplicationInfo->apiVersion
+                                  : VK_MAKE_VERSION(1, 0, 0);
         if (m_vk->vkEnumerateInstanceVersion) {
             uint32_t instanceVersion;
             VkResult result = m_vk->vkEnumerateInstanceVersion(&instanceVersion);
@@ -1700,6 +1969,9 @@ class VkDecoderGlobalState::Impl {
         }
 #endif
 
+        std::shared_ptr<const ProcessResources> currentProcessResources =
+            getCurrentProcessResources();
+
         const bool swiftshader =
             (gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ICD").compare("swiftshader") ==
              0);
@@ -1719,12 +1991,15 @@ class VkDecoderGlobalState::Impl {
 
         InstanceInfo info;
         info.apiVersion = apiVersion;
+        info.clientApiVersion = clientApiVersion;
         if (pCreateInfo->pApplicationInfo) {
             if (pCreateInfo->pApplicationInfo->pApplicationName) {
-                info.applicationName = pCreateInfo->pApplicationInfo->pApplicationName;
+                info.applicationName =
+                    sanitizeVulkanMetadataString(pCreateInfo->pApplicationInfo->pApplicationName);
             }
             if (pCreateInfo->pApplicationInfo->pEngineName) {
-                info.engineName = pCreateInfo->pApplicationInfo->pEngineName;
+                info.engineName =
+                    sanitizeVulkanMetadataString(pCreateInfo->pApplicationInfo->pEngineName);
             }
         }
         for (uint32_t i = 0; i < createInfoFiltered.enabledExtensionCount; ++i) {
@@ -1735,9 +2010,6 @@ class VkDecoderGlobalState::Impl {
         if (guestCapabilities != nullptr) {
             info.guestCapabilities = guestCapabilities->capabilities;
         }
-
-        GFXSTREAM_INFO("Created VkInstance:%p for application:'%s' engine:'%s'.", *pInstance,
-                       info.applicationName.c_str(), info.engineName.c_str());
 
 #ifdef CONFIG_AEMU
         if (m_vkEmulation->getGlobalState()) {
@@ -1757,8 +2029,72 @@ class VkDecoderGlobalState::Impl {
             info.contextId = mSnapshotLoadBoxedInstance2ContextId[boxed];
         } else {
             auto* renderThreadInfo = RenderThreadInfoVk::get();
-            info.contextId = renderThreadInfo->ctx_id;
+            info.contextId = renderThreadInfo ? renderThreadInfo->ctx_id : 0;
         }
+
+        if (mSnapshotState != SnapshotState::Loading) {
+            info.processResources = currentProcessResources;
+            // Read ProcessResources metadata under mMutex (preserving mMutex ->
+            // mMetadataMutex lock order) so concurrent vkSetDebugMetadataAsyncGOOGLE
+            // updates cannot be overwritten by pre-vkCreateInstance snapshots.
+            // When ProcessResources is present, treat it as the authoritative store
+            // so a reused numeric contextId cannot inherit metadata from a prior
+            // process awaiting asynchronous cleanup.
+            if (currentProcessResources) {
+                const std::optional<std::string> processResourcesName =
+                    currentProcessResources->getProcessName();
+                const std::optional<uint64_t> processResourcesPid =
+                    currentProcessResources->getGuestPid();
+
+                if (processResourcesName && !processResourcesName->empty()) {
+                    info.processName = *processResourcesName;
+                } else if (isLikelyAndroidPackageName(info.applicationName)) {
+                    // Older guest ICDs (e.g., API 34) do not send
+                    // vkSetDebugMetadataAsyncGOOGLE. Cache a package-like
+                    // pApplicationName as a non-authoritative fallback so sibling
+                    // instances (such as HWUI's "android framework") retain the
+                    // package identity without blocking later authoritative metadata.
+                    info.processName = info.applicationName;
+                    currentProcessResources->setFallbackProcessName(info.processName);
+                    for (auto& [existingInst, existingInfo] : mInstanceInfo) {
+                        if (instanceMatchesProcess(existingInfo, info.contextId,
+                                                   currentProcessResources) &&
+                            existingInfo.processName.empty()) {
+                            existingInfo.processName = info.processName;
+                        }
+                    }
+                }
+
+                if (processResourcesPid && isValidGuestPidForSnapshotClose(*processResourcesPid)) {
+                    info.guestPid = *processResourcesPid;
+                }
+            } else if (info.contextId != 0) {
+                if (const auto* ctxName =
+                        gfxstream::base::find(mContextProcessNames, info.contextId)) {
+                    info.processName = *ctxName;
+                } else if (isLikelyAndroidPackageName(info.applicationName)) {
+                    info.processName = info.applicationName;
+                    mContextProcessNames[info.contextId] = info.processName;
+                    for (auto& [existingInst, existingInfo] : mInstanceInfo) {
+                        if (existingInfo.contextId == info.contextId &&
+                            existingInfo.processName.empty()) {
+                            existingInfo.processName = info.processName;
+                        }
+                    }
+                }
+                if (const auto* pid = gfxstream::base::find(mContextGuestPids, info.contextId)) {
+                    info.guestPid = *pid;
+                }
+            }
+        }
+
+        GFXSTREAM_INFO(
+            "Created VkInstance:%p for application:'%s' engine:'%s' process:'%s' "
+            "clientApiVersion:%u.%u.%u.",
+            *pInstance, info.applicationName.c_str(), info.engineName.c_str(),
+            info.processName.c_str(), VK_API_VERSION_MAJOR(info.clientApiVersion),
+            VK_API_VERSION_MINOR(info.clientApiVersion),
+            VK_API_VERSION_PATCH(info.clientApiVersion));
 
         if (debugContext) {
             auto vk = dispatch_VkInstance(boxed);
@@ -1773,11 +2109,42 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
+        const VkInstance unboxedInstance = *pInstance;
         uint64_t contextId = info.contextId;
         info.debugContext = std::move(debugContext);
 
-        VALIDATE_NEW_HANDLE_INFO_ENTRY(mInstanceInfo, *pInstance);
-        mInstanceInfo[*pInstance] = std::move(info);
+        VALIDATE_NEW_HANDLE_INFO_ENTRY(mInstanceInfo, unboxedInstance);
+        mInstanceInfo[unboxedInstance] = std::move(info);
+
+        if (mSnapshotState != SnapshotState::Loading) {
+            const auto& insertedInfo = mInstanceInfo[unboxedInstance];
+            std::optional<std::string> nonSnapshottableReason =
+                evaluateVulkanInstanceSnapshottability(mSnapshotsEnabled, insertedInfo.processName,
+                                                       insertedInfo.applicationName,
+                                                       insertedInfo.clientApiVersion);
+            if (!nonSnapshottableReason && currentProcessResources &&
+                !currentProcessResources->isSnapshottable()) {
+                nonSnapshottableReason = "process was previously marked non-snapshottable";
+            }
+            if (!nonSnapshottableReason && (currentProcessResources || contextId != 0)) {
+                for (const auto& [otherInst, otherInfo] : mInstanceInfo) {
+                    if (otherInst != unboxedInstance &&
+                        instanceMatchesProcess(otherInfo, static_cast<uint32_t>(contextId),
+                                               currentProcessResources) &&
+                        !otherInfo.snapshottable) {
+                        nonSnapshottableReason =
+                            otherInfo.nonSnapshottableReason.empty()
+                                ? "process has another non-snapshottable VkInstance"
+                                : otherInfo.nonSnapshottableReason;
+                        break;
+                    }
+                }
+            }
+            if (nonSnapshottableReason) {
+                markContextNonSnapshottableLocked(static_cast<uint32_t>(contextId), unboxedInstance,
+                                                  currentProcessResources, *nonSnapshottableReason);
+            }
+        }
 
         *pInstance = boxed.value();
 
@@ -3268,6 +3635,9 @@ class VkDecoderGlobalState::Impl {
              0);
 
         VkResult result = VK_SUCCESS;
+        std::shared_ptr<const ProcessResources> currentProcessResources =
+            getCurrentProcessResources();
+
         if (!swiftshader) {
             result = vk->vkCreateDevice(physicalDevice, &createInfoFiltered, nullptr, pDevice);
         }
@@ -3319,6 +3689,11 @@ class VkDecoderGlobalState::Impl {
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mDeviceInfo, *pDevice);
         auto& deviceInfo = mDeviceInfo[*pDevice];
         deviceInfo.physicalDevice = physicalDevice;
+        const bool processSnapshottable = (mSnapshotState == SnapshotState::Loading) ||
+                                          !currentProcessResources ||
+                                          currentProcessResources->isSnapshottable();
+        deviceInfo.snapshottable =
+            snapshotsEnabled() && instanceInfo.snapshottable && processSnapshottable;
         deviceInfo.maxImageDimension2D = physicalDeviceInfo.props.limits.maxImageDimension2D;
         deviceInfo.emulateTextureEtc2 = emulateTextureEtc2;
         deviceInfo.emulateTextureAstc = emulateTextureAstc;
@@ -3394,7 +3769,7 @@ class VkDecoderGlobalState::Impl {
             deviceInfo.virtioGpuContextId = contextIdIt->second;
         } else {
             auto* renderThreadInfo = RenderThreadInfoVk::get();
-            deviceInfo.virtioGpuContextId = renderThreadInfo->ctx_id;
+            deviceInfo.virtioGpuContextId = renderThreadInfo ? renderThreadInfo->ctx_id : 0;
         }
 
         // Next, get information about the queue families used by this device.
@@ -3492,7 +3867,7 @@ class VkDecoderGlobalState::Impl {
                 }
             }
         }
-        if (snapshotsEnabled() && apiCallHandle != kInvalidSnapshotApiCallHandle) {
+        if (deviceInfo.snapshottable && apiCallHandle != kInvalidSnapshotApiCallHandle) {
             mSnapshot.addOrderedBoxedHandlesCreatedByCall(apiCallHandle,
                                                           extraHandles.data(),
                                                           extraHandles.size());
@@ -3629,7 +4004,7 @@ class VkDecoderGlobalState::Impl {
 
         VkDeviceBufferMemoryRequirements localInfo;
         VkBufferCreateInfo localCreateInfo;
-        if (snapshotsEnabled()) {
+        if (isDeviceSnapshottable(device)) {
             localInfo = *pInfo;
             localCreateInfo = *pInfo->pCreateInfo;
             if (localCreateInfo.usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
@@ -3693,7 +4068,7 @@ class VkDecoderGlobalState::Impl {
 
     bool canAddSnapshotTransferUsageLocked(const DeviceInfo& deviceInfo,
                                            const VkImageCreateInfo* pCreateInfo) REQUIRES(mMutex) {
-        if (!snapshotsEnabled() || !pCreateInfo) {
+        if (!snapshotsEnabled() || !deviceInfo.snapshottable || !pCreateInfo) {
             return false;
         }
         if (vk_find_struct<VkNativeBufferANDROID>(pCreateInfo) != nullptr) {
@@ -4162,7 +4537,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
         VkBufferCreateInfo localCreateInfo;
-        if (snapshotsEnabled()) {
+        if (isDeviceSnapshottable(device)) {
             localCreateInfo = *pCreateInfo;
             // Add transfer src bit for potential device local memories.
             //
@@ -5138,28 +5513,23 @@ class VkDecoderGlobalState::Impl {
                                    VkSnapshotApiCallHandle apiCallHandle, Boxed<VkDevice> boxed_device,
                                    uint32_t bindInfoCount, const VkBindImageMemoryInfo* pBindInfos)
         EXCLUDES(mMutex) {
-#ifdef CONFIG_AEMU
-        if (bindInfoCount > 1 && snapshotsEnabled()) {
-            if (mVerbosePrints) {
-                GFXSTREAM_WARNING(
-                    "vkBindImageMemory2 with more than 1 bindInfoCount not supporting snapshot");
-            }
-            get_gfxstream_vm_operations().set_skip_snapshot_save(true);
-            get_gfxstream_vm_operations().set_skip_snapshot_save_reason(
-                GFXSTREAM_SNAPSHOT_SKIP_REASON_UNSUPPORTED_VK_API);
-        }
-#endif
-
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
         bool needEmulation = false;
+#ifdef CONFIG_AEMU
+        bool skipSnapshotSaveForBind = false;
+#endif
 
         {
             std::lock_guard<std::mutex> lock(mMutex);
 
             auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
             if (!deviceInfo) return VK_ERROR_UNKNOWN;
+#ifdef CONFIG_AEMU
+            skipSnapshotSaveForBind =
+                bindInfoCount > 1 && mSnapshotsEnabled && deviceInfo->snapshottable;
+#endif
 
             for (uint32_t i = 0; i < bindInfoCount; i++) {
                 auto* imageInfo = gfxstream::base::find(mImageInfo, pBindInfos[i].image);
@@ -5185,6 +5555,18 @@ class VkDecoderGlobalState::Impl {
                 }
             }
         }
+
+#ifdef CONFIG_AEMU
+        if (skipSnapshotSaveForBind) {
+            if (mVerbosePrints) {
+                GFXSTREAM_WARNING(
+                    "vkBindImageMemory2 with more than 1 bindInfoCount not supporting snapshot");
+            }
+            get_gfxstream_vm_operations().set_skip_snapshot_save(true);
+            get_gfxstream_vm_operations().set_skip_snapshot_save_reason(
+                GFXSTREAM_SNAPSHOT_SKIP_REASON_UNSUPPORTED_VK_API);
+        }
+#endif
 
         if (needEmulation) {
             VkResult result;
@@ -6837,7 +7219,8 @@ class VkDecoderGlobalState::Impl {
                     info.preallocatedBoxedSets.push_back(
                         new_boxed_non_dispatchable_VkDescriptorSet(VK_NULL_HANDLE));
                 }
-                if (snapshotsEnabled() && apiCallHandle != kInvalidSnapshotApiCallHandle) {
+                if (isDeviceSnapshottableLocked(device) &&
+                    apiCallHandle != kInvalidSnapshotApiCallHandle) {
                     std::vector<VkObjectHandle> rawHandles;
                     rawHandles.reserve(info.preallocatedBoxedSets.size());
                     for (Boxed<VkDescriptorSet> boxedSet : info.preallocatedBoxedSets) {
@@ -7183,6 +7566,7 @@ class VkDecoderGlobalState::Impl {
                                        const VkWriteDescriptorSet* pDescriptorWrites,
                                        uint32_t descriptorCopyCount,
                                        const VkCopyDescriptorSet* pDescriptorCopies) REQUIRES(mMutex) {
+        const bool deviceSnapshottable = isDeviceSnapshottableLocked(device);
         for (uint32_t writeIdx = 0; writeIdx < descriptorWriteCount; writeIdx++) {
             const VkWriteDescriptorSet& descriptorWrite = pDescriptorWrites[writeIdx];
             auto ite = mDescriptorSetInfo.find(descriptorWrite.dstSet);
@@ -7250,7 +7634,7 @@ class VkDecoderGlobalState::Impl {
                     entry->writeType = DescriptorSetInfo::DescriptorWriteType::BufferView;
                     entry->descriptorType = descType;
                     entry->alives.clear();
-                    if (snapshotsEnabled()) {
+                    if (deviceSnapshottable) {
                         auto* bufferViewInfo =
                             gfxstream::base::find(mBufferViewInfo, entry->bufferView);
                         if (bufferViewInfo) {
@@ -7300,7 +7684,7 @@ class VkDecoderGlobalState::Impl {
                 // TODO
                 // Look for pNext inline uniform block or acceleration structure.
                 // Append new DescriptorWrite entry that holds the buffer
-                if (snapshotsEnabled()) {
+                if (deviceSnapshottable) {
                     GFXSTREAM_ERROR(
                         "%s: Ignoring Snapshot for emulated write for descriptor type 0x%x\n",
                         __func__, descType);
@@ -10986,7 +11370,7 @@ class VkDecoderGlobalState::Impl {
                 m_vkEmulation->adjustImageLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR));
         }
 
-        if (snapshotsEnabled()) {
+        if (snapshotsEnabled() && deviceInfo->snapshottable) {
             for (uint32_t j = 0; j < waitSemaphoreCount; j++) {
                 auto unboxed_semaphore = pWaitSemaphores[j];
                 auto semaphoreInfoIt = mSemaphoreInfo.find(unboxed_semaphore);
@@ -11026,23 +11410,30 @@ class VkDecoderGlobalState::Impl {
                                           VkSnapshotApiCallHandle apiCallHandle,
                                           const VkDebugMetadataGOOGLE* pMetadata) {
         std::vector<std::string> trackNameParts;
+        std::string guestProcessName;
+        uint64_t guestPid = 0;
 
         const VkDebugMetadataGuestProcessNameGOOGLE* guestProcessNameInfo =
             vk_find_struct<VkDebugMetadataGuestProcessNameGOOGLE>(pMetadata);
-        if (guestProcessNameInfo != nullptr) {
-            trackNameParts.emplace_back(guestProcessNameInfo->pName);
+        if (guestProcessNameInfo != nullptr && guestProcessNameInfo->pName != nullptr) {
+            guestProcessName = sanitizeVulkanMetadataString(guestProcessNameInfo->pName);
+            trackNameParts.emplace_back(guestProcessName);
         }
 
         const VkDebugMetadataGuestThreadNameGOOGLE* guestThreadNameInfo =
             vk_find_struct<VkDebugMetadataGuestThreadNameGOOGLE>(pMetadata);
-        if (guestThreadNameInfo != nullptr) {
-            trackNameParts.emplace_back(guestThreadNameInfo->pName);
+        if (guestThreadNameInfo != nullptr && guestThreadNameInfo->pName != nullptr) {
+            trackNameParts.emplace_back(sanitizeVulkanMetadataString(guestThreadNameInfo->pName));
         }
 
         const VkDebugMetadataGuestProcessIdGOOGLE* guestProcessIdInfo =
             vk_find_struct<VkDebugMetadataGuestProcessIdGOOGLE>(pMetadata);
         if (guestProcessIdInfo != nullptr) {
-            trackNameParts.emplace_back(std::string("PID:") + std::to_string(guestProcessIdInfo->id));
+            if (isValidGuestPidForSnapshotClose(guestProcessIdInfo->id)) {
+                guestPid = guestProcessIdInfo->id;
+            }
+            trackNameParts.emplace_back(std::string("PID:") +
+                                        std::to_string(guestProcessIdInfo->id));
         }
 
         const VkDebugMetadataGuestThreadIdGOOGLE* guestThreadIdInfo =
@@ -11054,6 +11445,95 @@ class VkDecoderGlobalState::Impl {
         if (!trackNameParts.empty()) {
             const std::string trackName = Join(trackNameParts, " ");
             GFXSTREAM_TRACE_NAME_THREAD(trackName);
+        }
+
+        if (!guestProcessName.empty() || guestPid != 0) {
+            auto* renderThreadInfo = RenderThreadInfoVk::get();
+            const uint32_t contextId = renderThreadInfo ? renderThreadInfo->ctx_id : 0;
+            updateGuestProcessMetadata(contextId, getCurrentProcessResources(), guestProcessName,
+                                       guestPid);
+        }
+    }
+
+    void updateGuestProcessMetadata(uint32_t contextId,
+                                    const std::shared_ptr<const ProcessResources>& processResources,
+                                    std::string_view rawGuestProcessName, uint64_t guestPid)
+        EXCLUDES(mMutex) {
+        const std::string guestProcessName = sanitizeVulkanMetadataString(rawGuestProcessName);
+        const uint64_t validGuestPid = isValidGuestPidForSnapshotClose(guestPid) ? guestPid : 0;
+        if ((guestProcessName.empty() && validGuestPid == 0) ||
+            (contextId == 0 && !processResources)) {
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(mMutex);
+        std::string existingName;
+        bool existingIsAuthoritative = false;
+        if (processResources) {
+            if (auto procName = processResources->getProcessName()) {
+                existingName = std::move(*procName);
+            }
+            existingIsAuthoritative = processResources->hasAuthoritativeProcessName();
+        } else if (contextId != 0) {
+            if (const auto* ctxName = gfxstream::base::find(mContextProcessNames, contextId)) {
+                existingName = *ctxName;
+                existingIsAuthoritative = true;
+            }
+        }
+
+        // Freeze processName once a context is non-snapshottable and already has an
+        // authoritative non-protected identity so untrusted guests cannot rename
+        // themselves to a protected or unrelated package to evade snapshot closure.
+        bool allowNameUpdate =
+            !guestProcessName.empty() &&
+            !shouldFreezeProcessNameLocked(contextId, processResources, existingName,
+                                           existingIsAuthoritative, guestProcessName);
+        if (allowNameUpdate) {
+            if (processResources) {
+                allowNameUpdate = processResources->replaceProcessName(guestProcessName);
+            } else if (contextId != 0) {
+                mContextProcessNames[contextId] = guestProcessName;
+            }
+        }
+
+        uint64_t effectivePid = 0;
+        if (validGuestPid != 0) {
+            if (processResources) {
+                effectivePid = processResources->setGuestPidIfUnset(validGuestPid);
+            } else if (contextId != 0) {
+                effectivePid =
+                    mContextGuestPids.try_emplace(contextId, validGuestPid).first->second;
+            }
+        }
+
+        std::optional<std::string> nonSnapshottableReason;
+        for (auto& [inst, instInfo] : mInstanceInfo) {
+            if (!instanceMatchesProcess(instInfo, contextId, processResources)) {
+                continue;
+            }
+            if (allowNameUpdate) {
+                instInfo.processName = guestProcessName;
+            }
+            if (effectivePid != 0 && instInfo.guestPid == 0) {
+                instInfo.guestPid = effectivePid;
+            }
+            if (instInfo.snapshottable && !nonSnapshottableReason) {
+                nonSnapshottableReason = evaluateVulkanInstanceSnapshottability(
+                    mSnapshotsEnabled, instInfo.processName, instInfo.applicationName,
+                    instInfo.clientApiVersion);
+            }
+        }
+        // Only perform pre-vkCreateInstance deny-list marking when VulkanSnapshots is enabled;
+        // when disabled, on_vkCreateInstance marks actual Vulkan apps without prematurely
+        // marking GLES-only or pre-Vulkan processes non-snapshottable.
+        if (mSnapshotsEnabled && !nonSnapshottableReason && allowNameUpdate) {
+            nonSnapshottableReason = evaluateVulkanInstanceSnapshottability(
+                mSnapshotsEnabled, guestProcessName, /*applicationName=*/"",
+                VK_MAKE_VERSION(1, 0, 0));
+        }
+        if (nonSnapshottableReason) {
+            markContextNonSnapshottableLocked(contextId, VK_NULL_HANDLE, processResources,
+                                              *nonSnapshottableReason);
         }
     }
 
@@ -11270,7 +11750,7 @@ class VkDecoderGlobalState::Impl {
                 }
             }
 
-            if (snapshotsEnabled() && !info->needUnmap) {
+            if (snapshotsEnabled() && deviceInfo->snapshottable && !info->needUnmap) {
                 VkResult mapResult = vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr);
                 if (mapResult != VK_SUCCESS) {
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -12830,6 +13310,7 @@ class VkDecoderGlobalState::Impl {
         }
 
         bool canDispatch = true;
+        bool deviceSnapshottable = false;
         VkResult postSubmitResult = VK_SUCCESS;
         {
             std::unique_lock<std::mutex> lock(mMutex);
@@ -12839,6 +13320,7 @@ class VkDecoderGlobalState::Impl {
                 builder.OnQueueSubmissionAborted(usedFence);
                 return VK_ERROR_DEVICE_LOST;
             }
+            deviceSnapshottable = snapshotsEnabled() && deviceInfo->snapshottable;
             if (isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
                 builder.OnQueueSubmissionAborted(usedFence);
                 return VK_ERROR_DEVICE_LOST;
@@ -13014,14 +13496,14 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
-        // Unsafe to release when snapshot enabled.
+        // Unsafe to release when snapshot enabled for this device.
         // Snapshot load might fail to find the shader modules if we release them here.
-        if (!snapshotsEnabled()) {
+        if (!deviceSnapshottable) {
             processDelayedRemovesForDevice(device);
         }
         deviceOpTracker->PollAndProcessGarbage();
 
-        if (snapshotsEnabled()) {
+        if (deviceSnapshottable) {
             for (uint32_t i = 0; i < submitCount; ++i) {
                 const uint32_t cmdCount = getCommandBufferCount(pSubmits[i]);
                 for (uint32_t j = 0; j < cmdCount; ++j) {
@@ -13620,6 +14102,9 @@ class VkDecoderGlobalState::Impl {
                 GFXSTREAM_ERROR("Failed to find VkCommandBuffer:%p", commandBuffer);
                 return;
             }
+            if (!isDeviceSnapshottableLocked(cmdBufferInfo->device)) {
+                return;
+            }
             auto* eventInfo = gfxstream::base::find(mEventInfo, event);
             if (eventInfo == nullptr) {
                 GFXSTREAM_ERROR("Failed to find VkEvent:%p", event);
@@ -13641,6 +14126,9 @@ class VkDecoderGlobalState::Impl {
             auto* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
             if (cmdBufferInfo == nullptr) {
                 GFXSTREAM_ERROR("Failed to find VkCommandBuffer:%p", commandBuffer);
+                return;
+            }
+            if (!isDeviceSnapshottableLocked(cmdBufferInfo->device)) {
                 return;
             }
             auto* eventInfo = gfxstream::base::find(mEventInfo, event);
@@ -14515,19 +15003,22 @@ class VkDecoderGlobalState::Impl {
 
         if (snapshotsEnabled()) {
             std::lock_guard<std::mutex> lock(mMutex);
-            for (uint32_t j = 0; j < pPresentInfo->waitSemaphoreCount; j++) {
-                auto unboxed_semaphore = pPresentInfo->pWaitSemaphores[j];
-                auto semaphoreInfoIt = mSemaphoreInfo.find(unboxed_semaphore);
-                if (semaphoreInfoIt == mSemaphoreInfo.end()) {
-                    GFXSTREAM_ERROR("Failed to find VkSemaphore:%p", unboxed_semaphore);
-                    return VK_ERROR_VALIDATION_FAILED_EXT;
+            auto* queueInfo = gfxstream::base::find(mQueueInfo, queue);
+            if (queueInfo && isDeviceSnapshottableLocked(queueInfo->device)) {
+                for (uint32_t j = 0; j < pPresentInfo->waitSemaphoreCount; j++) {
+                    auto unboxed_semaphore = pPresentInfo->pWaitSemaphores[j];
+                    auto semaphoreInfoIt = mSemaphoreInfo.find(unboxed_semaphore);
+                    if (semaphoreInfoIt == mSemaphoreInfo.end()) {
+                        GFXSTREAM_ERROR("Failed to find VkSemaphore:%p", unboxed_semaphore);
+                        return VK_ERROR_VALIDATION_FAILED_EXT;
+                    }
+                    auto& semaphoreInfo = semaphoreInfoIt->second;
+                    if (semaphoreInfo.isTimelineSemaphore) {
+                        // timeline semaphore is not handled yet
+                        continue;
+                    }
+                    semaphoreInfo.onQueueSubmissionWait();
                 }
-                auto& semaphoreInfo = semaphoreInfoIt->second;
-                if (semaphoreInfo.isTimelineSemaphore) {
-                    // timeline semaphore is not handled yet
-                    continue;
-                }
-                semaphoreInfo.onQueueSubmissionWait();
             }
         }
 
@@ -15706,6 +16197,9 @@ class VkDecoderGlobalState::Impl {
         std::vector<PendingLifetimeCleanup> cleanups;
         {
             std::lock_guard<std::mutex> lock(mMutex);
+            mContextProcessNames.erase(contextId);
+            mContextGuestPids.erase(contextId);
+            mSnapshot.clearNonSnapshottableContext(contextId);
             for (auto it = mExportedSemaphoreSyncs.begin(); it != mExportedSemaphoreSyncs.end();) {
                 if (it->second.contextId != contextId) {
                     ++it;
@@ -17249,7 +17743,7 @@ class VkDecoderGlobalState::Impl {
     bool mVerbosePrints = false;
     bool mUseOldMemoryCleanupPath = false;
 
-    std::mutex mMutex;
+    mutable std::mutex mMutex;
 
     bool isBindingFeasibleForAlloc(const DescriptorPoolInfo::PoolState& poolState,
                                    const VkDescriptorSetLayoutBinding& binding) {
@@ -17376,6 +17870,8 @@ class VkDecoderGlobalState::Impl {
 
     // Info tracking for vulkan objects
     std::unordered_map<VkInstance, InstanceInfo> mInstanceInfo GUARDED_BY(mMutex);
+    std::unordered_map<uint32_t, std::string> mContextProcessNames GUARDED_BY(mMutex);
+    std::unordered_map<uint32_t, uint64_t> mContextGuestPids GUARDED_BY(mMutex);
     std::unordered_map<VkPhysicalDevice, PhysicalDeviceInfo> mPhysdevInfo GUARDED_BY(mMutex);
     std::unordered_map<VkDevice, DeviceInfo> mDeviceInfo GUARDED_BY(mMutex);
 
@@ -17562,6 +18058,15 @@ void VkDecoderGlobalState::reset() {
 
 // Snapshots
 bool VkDecoderGlobalState::snapshotsEnabled() const { return mImpl->snapshotsEnabled(); }
+std::vector<NonSnapshottableVulkanAppInfo> VkDecoderGlobalState::getNonSnapshottableVulkanApps()
+    const {
+    return mImpl->getNonSnapshottableVulkanApps();
+}
+void VkDecoderGlobalState::updateGuestProcessMetadata(
+    uint32_t contextId, const std::shared_ptr<const ProcessResources>& processResources,
+    std::string_view guestProcessName, uint64_t guestPid) {
+    mImpl->updateGuestProcessMetadata(contextId, processResources, guestProcessName, guestPid);
+}
 bool VkDecoderGlobalState::batchedDescriptorSetUpdateEnabled() const { return mImpl->batchedDescriptorSetUpdateEnabled(); }
 
 uint64_t VkDecoderGlobalState::newGlobalVkGenericHandle(BoxedHandleTypeTag typeTag) {

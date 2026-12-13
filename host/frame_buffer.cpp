@@ -77,6 +77,7 @@
 #include "vulkan/post_worker_vk.h"
 #include "vulkan/vk_common_operations.h"
 #include "vulkan/vk_decoder_global_state.h"
+#include "vulkan/vk_snapshot_app_filter.h"
 
 namespace gfxstream {
 namespace host {
@@ -4320,6 +4321,21 @@ bool FrameBuffer::Impl::onSave(Stream* stream,
     waitForAllPendingCleanups();
 
     AutoLock mutex(m_lock);
+
+    // Refuse snapshot save before mutating GL save stage (preSave) or writing
+    // stream bytes if any non-snapshottable Vulkan app is still active (for both
+    // VulkanSnapshots disabled on legacy and unsupported Vulkan apps on minigbm).
+    if (auto* vkState = vk::VkDecoderGlobalState::tryGet()) {
+        const auto unsupportedApps = vkState->getNonSnapshottableVulkanApps();
+        if (!unsupportedApps.empty()) {
+            GFXSTREAM_ERROR(
+                "snapshot save: aborting because %zu non-snapshottable Vulkan app(s) are still "
+                "running: %s. Close the listed Vulkan app(s) before retrying snapshot save.",
+                unsupportedApps.size(),
+                vk::formatNonSnapshottableVulkanApps(unsupportedApps).c_str());
+            return false;
+        }
+    }
 
     GFXSTREAM_DEBUG("snapshot save: save framebuffer");
     stream->putBe32(kFramebufferSnapshotVersionNumber);

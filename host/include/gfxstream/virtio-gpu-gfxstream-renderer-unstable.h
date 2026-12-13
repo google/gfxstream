@@ -130,6 +130,31 @@ struct GfxstreamMetrics {
 
 VG_EXPORT int stream_renderer_get_metrics(struct GfxstreamMetrics* metrics);
 
+// Describes a live guest Vulkan process whose state cannot be saved into a snapshot
+// (for example, VulkanSnapshots is disabled or the process uses an unsupported Vulkan
+// version or deny-listed package). |package_name| and |reason| are always non-null
+// NUL-terminated strings (empty when unknown), with ASCII control characters replaced
+// by spaces and length capped to 256 bytes (not validated as UTF-8), and are valid
+// only for the duration of the |stream_renderer_vulkan_app_callback| invocation.
+struct stream_renderer_vulkan_app_info {
+    uint32_t ctx_id;
+    uint64_t guest_pid;
+    const char* package_name;
+    const char* reason;
+};
+
+typedef void (*stream_renderer_vulkan_app_callback)(
+    void* user_data, const struct stream_renderer_vulkan_app_info* info);
+
+// Enumerates currently active non-snapshottable guest Vulkan processes and invokes
+// |callback(user_data, &info)| once per deduplicated entry. |callback| is invoked
+// after releasing internal VkDecoderGlobalState locking. Callers must serialize
+// calls against stream_renderer_init() and stream_renderer_teardown(). Returns 0
+// on success (including when Vulkan state has not been initialized yet), or -EINVAL
+// if |callback| is null.
+VG_EXPORT int stream_renderer_enumerate_non_snapshottable_vulkan_apps(
+    void* user_data, stream_renderer_vulkan_app_callback callback);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
