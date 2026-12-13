@@ -2852,6 +2852,93 @@ TEST_F(FrameBufferTest, CrossVersionTranslatorCallRejected) {
     mFb->destroyEmulatedEglWindowSurface(surface);
 }
 
+TEST_F(FrameBufferTest, EglFenceSyncWithGles1Context) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx1 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_CM);
+    ASSERT_NE((HandleType)0, ctx1);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+
+    auto& glDec = mRenderThreadInfo->m_glInfo->m_glDec;
+    auto& gl2Dec = mRenderThreadInfo->m_glInfo->m_gl2Dec;
+    EXPECT_TRUE(mFb->bindContext(ctx1, surface, surface));
+    (void)glDec.glGetError();
+
+    // EGL_KHR_fence_sync / EGL_KHR_wait_sync are valid with a GLES 1.1 context current,
+    // even though the EGL translator routes them through the GLESv2 iface's internal_gl*Sync.
+    constexpr uint64_t kWaitTimeoutNs = 5'000'000'000ULL;
+    uint64_t syncHandle = 0;
+    mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, false, &syncHandle);
+    EXPECT_NE(0u, syncHandle);
+    EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
+
+    if (syncHandle != 0) {
+        auto fenceSync = gl::EmulatedEglFenceSync::acquireFromHandle(syncHandle);
+        ASSERT_NE(nullptr, fenceSync);
+
+        fenceSync->waitAsync();
+        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
+
+        EXPECT_EQ(EGL_CONDITION_SATISFIED_KHR, fenceSync->wait(kWaitTimeoutNs));
+        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
+
+        EXPECT_TRUE(fenceSync->isSignaled());
+        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
+
+        fenceSync->releaseGuestRef();
+        fenceSync.reset();
+        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
+    }
+
+    // Also call eglGetSyncAttribKHR directly since EmulatedEglFenceSync::isSignaled()
+    // returns true on EGL_FALSE.
+    const EGLDispatch* egl = LazyLoadedEGLDispatch::get();
+    EGLDisplay dpy = mFb->getEmulationGl()->getEglDisplay();
+    EGLSyncKHR eglSync = egl->eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, nullptr);
+    EXPECT_NE(EGL_NO_SYNC_KHR, eglSync);
+    EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
+    if (eglSync != EGL_NO_SYNC_KHR) {
+        EXPECT_EQ(EGL_CONDITION_SATISFIED_KHR,
+                  egl->eglClientWaitSyncKHR(dpy, eglSync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR,
+                                            kWaitTimeoutNs));
+        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
+
+        EGLint status = EGL_NONE;
+        EXPECT_EQ((EGLBoolean)EGL_TRUE,
+                  egl->eglGetSyncAttribKHR(dpy, eglSync, EGL_SYNC_STATUS_KHR, &status));
+        EXPECT_EQ(EGL_SIGNALED_KHR, status);
+        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
+
+        EXPECT_EQ((EGLBoolean)EGL_TRUE, egl->eglDestroySyncKHR(dpy, eglSync));
+        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
+    }
+
+    // Guest-facing GLES 3.0 sync entry points must still reject a GLES 1.1 context.
+    EXPECT_EQ(nullptr, gl2Dec.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
+    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, glDec.glGetError());
+
+    EXPECT_EQ((GLenum)GL_WAIT_FAILED, gl2Dec.glClientWaitSync(nullptr, 0, 0));
+    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, glDec.glGetError());
+
+    gl2Dec.glWaitSync(nullptr, 0, GL_TIMEOUT_IGNORED);
+    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, glDec.glGetError());
+
+    gl2Dec.glDeleteSync(nullptr);
+    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, glDec.glGetError());
+
+    GLint syncVal = -1;
+    gl2Dec.glGetSynciv(nullptr, GL_SYNC_STATUS, sizeof(syncVal), nullptr, &syncVal);
+    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, glDec.glGetError());
+    EXPECT_EQ(-1, syncVal);
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx1);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
 TEST_F(FrameBufferTest, DeletedVboInVertexPointerDoesNotUaf) {
     if (!mFb->hasEmulationGl()) {
         GTEST_SKIP() << "GL emulation not enabled.";

@@ -461,8 +461,14 @@ static GuestSyncs* sSyncs() {
     return s;
 }
 
+// These internal helpers are exported via s_glesIface and called by the EGL
+// translator (e.g. eglCreateSyncKHR, eglWaitSyncKHR, eglSetImageFenceANDROID),
+// which may run with any client API context current, including GLES 1.1
+// (GLEScmContext). They only use GLEScontext::dispatcher(), so use GET_CTX
+// instead of GET_CTX_V2; the guest-facing GLES 3.0 gl*Sync entry points below
+// continue to enforce GET_CTX_V2.
 static GLsync internal_glFenceSync(GLenum condition, GLbitfield flags) {
-    GET_CTX_V2_RET(0);
+    GET_CTX_RET(0);
     if (!ctx->dispatcher().glFenceSync) {
         ctx->dispatcher().glFinish();
         return (GLsync)0x42;
@@ -472,7 +478,7 @@ static GLsync internal_glFenceSync(GLenum condition, GLbitfield flags) {
 }
 
 static GLenum internal_glClientWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeout) {
-    GET_CTX_V2_RET(GL_WAIT_FAILED);
+    GET_CTX_RET(GL_WAIT_FAILED);
     if (!ctx->dispatcher().glFenceSync) {
         return GL_ALREADY_SIGNALED;
     }
@@ -481,7 +487,7 @@ static GLenum internal_glClientWaitSync(GLsync wait_on, GLbitfield flags, GLuint
 }
 
 static void internal_glWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeout) {
-    GET_CTX_V2();
+    GET_CTX();
     if (!ctx->dispatcher().glFenceSync) {
         return;
     }
@@ -489,7 +495,7 @@ static void internal_glWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeo
 }
 
 static void internal_glDeleteSync(GLsync to_delete) {
-    GET_CTX_V2();
+    GET_CTX();
     if (!ctx->dispatcher().glFenceSync) {
         return;
     }
@@ -497,7 +503,7 @@ static void internal_glDeleteSync(GLsync to_delete) {
 }
 
 static void internal_glGetSynciv(GLsync sync, GLenum pname, GLsizei bufsize, GLsizei *length, GLint *values) {
-    GET_CTX_V2();
+    GET_CTX();
     if (!ctx->dispatcher().glGetSynciv) {
         if ((long unsigned)bufsize < sizeof(GLint)) return;
         switch (pname) {
