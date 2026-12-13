@@ -18,6 +18,8 @@
 
 #include "gfxstream/synchronization/Lock.h"
 #include "frame_buffer.h"
+#include "render_thread.h"
+#include "vulkan/vk_decoder_global_state.h"
 
 #include <unordered_map>
 #include <unordered_set>
@@ -84,10 +86,30 @@ void RenderThreadInfo::setPuid(uint64_t puid) {
 
 void RenderThreadInfo::setProcessResources(
     std::shared_ptr<const ProcessResources> processResources) {
-    AutoLock lock(sRegistry.lock);
-    m_processResources = std::move(processResources);
-    if (m_vkInfo) {
-        m_vkInfo->m_processResources = m_processResources;
+    std::shared_ptr<const ProcessResources> attached;
+    std::optional<std::string> pendingProcessName;
+    uint32_t contextId = 0;
+    {
+        AutoLock lock(sRegistry.lock);
+        m_processResources = std::move(processResources);
+        if (m_vkInfo) {
+            m_vkInfo->m_processResources = m_processResources;
+        }
+        if (m_processResources && m_processName && !m_processName->empty()) {
+            attached = m_processResources;
+            pendingProcessName = *m_processName;
+            if (m_puid != 0 && m_puid != RenderThread::INVALID_CONTEXT_ID) {
+                contextId = static_cast<uint32_t>(m_puid);
+            }
+        }
+    }
+    if (attached && pendingProcessName) {
+        if (auto* vkState = vk::VkDecoderGlobalState::tryGet()) {
+            vkState->updateGuestProcessMetadata(contextId, attached, *pendingProcessName,
+                                                /*guestPid=*/0);
+        } else {
+            attached->setProcessName(*pendingProcessName);
+        }
     }
 }
 

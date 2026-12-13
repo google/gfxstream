@@ -18,12 +18,14 @@
 
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "vk_decoder_context.h"
 #include "vk_qsri_timeline.h"
+#include "vk_snapshot_app_filter.h"
 #include "vk_snapshot_handles.h"
 #include "vulkan_boxed_handles.h"
 #include "vulkan_dispatch.h"
@@ -49,6 +51,7 @@ class Stream;
 
 namespace gfxstream {
 namespace host {
+class ProcessResources;
 namespace vk {
 
 class VkDecoderSnapshot;
@@ -86,6 +89,10 @@ class VkDecoderGlobalState {
     bool isSnapshotCurrentlyLoading() const;
     void setSnapshotLoadError();
     bool hasSnapshotLoadError() const;
+    std::vector<NonSnapshottableVulkanAppInfo> getNonSnapshottableVulkanApps() const;
+    void updateGuestProcessMetadata(uint32_t contextId,
+                                    const std::shared_ptr<const ProcessResources>& processResources,
+                                    std::string_view guestProcessName, uint64_t guestPid);
 
     bool batchedDescriptorSetUpdateEnabled() const;
 

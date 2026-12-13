@@ -58,6 +58,7 @@
 
 namespace gfxstream {
 namespace host {
+class ProcessResources;
 namespace vk {
 
 template <class TDispatch>
@@ -309,11 +310,17 @@ struct QueryPoolInfo {
 struct InstanceInfo {
     std::vector<std::string> enabledExtensionNames;
     uint32_t apiVersion = VK_MAKE_VERSION(1, 0, 0);
+    uint32_t clientApiVersion = VK_MAKE_VERSION(1, 0, 0);
     Boxed<VkInstance> boxed;
     bool isAngle = false;
     std::string applicationName;
     std::string engineName;
+    std::string processName;
+    uint64_t guestPid = 0;
     uint32_t contextId = 0;
+    std::weak_ptr<const ProcessResources> processResources;
+    bool snapshottable = true;
+    std::string nonSnapshottableReason;
     std::unique_ptr<VVLContext> debugContext;
     VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
     VkGuestCapabilityFlagsGOOGLE guestCapabilities = 0;
@@ -383,6 +390,7 @@ struct DeviceInfo {
     // Keyed by queueFamilyIndex; lazily created on demand when shadowed images are synced.
     std::unordered_map<uint32_t, std::shared_ptr<ShadowSyncCommandPool>> shadowSyncPools;
     std::optional<uint32_t> virtioGpuContextId;
+    bool snapshottable = true;
     uint32_t maxImageDimension2D = 0;  // Physical device limit cached for efficient validation
     // Host-mapped allocations tracked for emulated-coherent cache maintenance.
     std::unordered_set<VkDeviceMemory> emulatedCoherentMemories;

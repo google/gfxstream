@@ -27,6 +27,7 @@
 #include "host/gl/gles_version_detector.h"
 #include "OpenGLESDispatch/DispatchTables.h"
 #include "OpenGLESDispatch/EGLDispatch.h"
+#include "render_thread.h"
 #include "render_thread_info.h"
 #include "host/gl/render_thread_info_gl.h"
 #include "vulkan/render_thread_info_vk.h"
@@ -1694,6 +1695,24 @@ static void rcSetProcessMetadata(char* key, RenderControlByte* valuePtr, uint32_
         } else {
             const char* str = reinterpret_cast<const char*>(valuePtr);
             tInfo->m_processName = std::string(str, strnlen(str, valueSize));
+        }
+
+        auto processResources = tInfo->m_processResources;
+        const bool hasValidPuid =
+            tInfo->m_puid != 0 && tInfo->m_puid != RenderThread::INVALID_CONTEXT_ID;
+        if (!processResources && hasValidPuid) {
+            if (FrameBuffer* fb = FrameBuffer::getFB()) {
+                processResources = fb->getProcessResources(tInfo->m_puid);
+            }
+        }
+        if (processResources) {
+            if (auto* vkState = vk::VkDecoderGlobalState::tryGet()) {
+                vkState->updateGuestProcessMetadata(
+                    hasValidPuid ? static_cast<uint32_t>(tInfo->m_puid) : 0, processResources,
+                    *tInfo->m_processName, /*guestPid=*/0);
+            } else {
+                processResources->setProcessName(*tInfo->m_processName);
+            }
         }
 
         GFXSTREAM_TRACE_NAME_TRACK(GFXSTREAM_TRACE_TRACK_FOR_CURRENT_THREAD(),

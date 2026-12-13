@@ -17,9 +17,11 @@ extern "C" {
 #include "gfxstream/virtio-gpu-gfxstream-renderer.h"
 }  // extern "C"
 
+#include <cinttypes>
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include "frame_buffer.h"
 #include "gfxstream/strings.h"
@@ -36,6 +38,7 @@ extern "C" {
 #include "render-utils/RenderLib.h"
 #include "render_thread.h"
 #include "virtio_gpu_frontend.h"
+#include "vulkan/vk_decoder_global_state.h"
 #include "vulkan/vk_utils.h"
 #include "vulkan/vulkan_dispatch.h"
 
@@ -627,6 +630,38 @@ VG_EXPORT int stream_renderer_get_metrics(struct GfxstreamMetrics* metrics) {
     }
 
     metrics->render_thread_count = gfxstream::host::RenderThread::getActiveRenderThreadsCount();
+    return 0;
+}
+
+VG_EXPORT int stream_renderer_enumerate_non_snapshottable_vulkan_apps(
+    void* user_data, stream_renderer_vulkan_app_callback callback) {
+    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
+                          "stream_renderer_enumerate_non_snapshottable_vulkan_apps()");
+
+    if (!callback) {
+        return -EINVAL;
+    }
+
+    auto* vkState = gfxstream::host::vk::VkDecoderGlobalState::tryGet();
+    if (!vkState) {
+        return 0;
+    }
+
+    const std::vector<gfxstream::host::vk::NonSnapshottableVulkanAppInfo> apps =
+        vkState->getNonSnapshottableVulkanApps();
+    for (const auto& app : apps) {
+        GFXSTREAM_VERBOSE("Non-snapshottable Vulkan app: package='%s' app='%s' ctx=%u pid=%" PRIu64
+                          " reason='%s'",
+                          app.packageName.c_str(), app.applicationName.c_str(), app.contextId,
+                          app.guestPid, app.reason.c_str());
+        const struct stream_renderer_vulkan_app_info info = {
+            .ctx_id = app.contextId,
+            .guest_pid = app.guestPid,
+            .package_name = app.packageName.c_str(),
+            .reason = app.reason.c_str(),
+        };
+        callback(user_data, &info);
+    }
     return 0;
 }
 

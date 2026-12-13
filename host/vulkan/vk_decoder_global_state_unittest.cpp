@@ -39,6 +39,8 @@
 #include <utility>
 #include <vector>
 
+#include "vk_snapshot_app_filter.h"
+
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
@@ -198,6 +200,8 @@ class VkDecoderGlobalStateTest : public ::testing::Test {
             << "Failed to configure graphics test environment";
     }
 
+    virtual bool enableVulkanSnapshots() const { return false; }
+
     void SetUp() override {
         mVk = vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
         ASSERT_NE(mVk, nullptr);
@@ -205,6 +209,7 @@ class VkDecoderGlobalStateTest : public ::testing::Test {
         gfxstream::host::FeatureSet features;
         features.GlDirectMem.setEnabled(true);
         features.VulkanBatchedDescriptorSetUpdate.setEnabled(true);
+        features.VulkanSnapshots.setEnabled(enableVulkanSnapshots());
 
         gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
         mVkEmu = VkEmulation::create(mVk, {}, features);
@@ -6159,6 +6164,8 @@ class RecordingIOStream : public TrivialStream {
 
 class VkDecoderGlobalStateBindlessDescriptorTest : public VkDecoderGlobalStateTest {
    protected:
+    bool enableVulkanSnapshots() const override { return true; }
+
     void SetUp() override {
         mBaselineHandles = sBoxedHandleManager.getHandlesCount();
         VkDecoderGlobalStateTest::SetUp();
@@ -9693,6 +9700,7 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
         gfxstream::host::FeatureSet features;
         features.GlDirectMem.setEnabled(true);
         features.VirtioGpuNext.setEnabled(true);
+        features.VulkanSnapshots.setEnabled(true);
         features.SystemBlob.setEnabled(systemBlobEnabled);
         gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
         auto vkEmu = VkEmulation::create(globalVk, {}, features);
@@ -21043,6 +21051,606 @@ TEST_F(VkDecoderGlobalStateDirectMapTest, UnalignedHostPointerSpansExtraPageAndE
     EXPECT_EQ(1, unalignedUnmapCount);
     EXPECT_EQ(1, adjacentMapCount);
     EXPECT_EQ(1, adjacentUnmapCount);
+}
+
+class ScopedEnvVarGuard {
+   public:
+    ScopedEnvVarGuard(std::string name, std::string value)
+        : mName(std::move(name)), mOldValue(gfxstream::base::getEnvironmentVariable(mName)) {
+        gfxstream::base::setEnvironmentVariable(mName, value);
+    }
+    ~ScopedEnvVarGuard() { gfxstream::base::setEnvironmentVariable(mName, mOldValue); }
+
+   private:
+    std::string mName;
+    std::string mOldValue;
+};
+
+TEST(VkSnapshotAppFilterTest, NormalizePackageAndBinaryNames) {
+    EXPECT_EQ("com.example.game", normalizeVulkanAppPackageName("  com.example.game  "));
+    EXPECT_EQ("com.drawelements.deqp",
+              normalizeVulkanAppPackageName("com.drawelements.deqp:testercore"));
+    EXPECT_EQ("deqp-vk", normalizeVulkanAppPackageName("/data/local/tmp/deqp-vk"));
+    EXPECT_EQ("my_tool", normalizeVulkanAppPackageName("/data/data/pkg/files/my_tool"));
+    EXPECT_EQ("/system/bin/surfaceflinger",
+              normalizeVulkanAppPackageName("/system/bin/surfaceflinger"));
+    // Path traversal under /data/ must NOT be stripped to a bare basename; keep leading '/'.
+    EXPECT_EQ("/data/local/tmp/../../system/bin/foo",
+              normalizeVulkanAppPackageName("/data/local/tmp/../../system/bin/foo"));
+    EXPECT_TRUE(isSystemOrProtectedProcess(
+        normalizeVulkanAppPackageName("/data/local/tmp/../../system/bin/foo")));
+    // Control characters and newlines are stripped/replaced to prevent log injection.
+    EXPECT_EQ("com.example.app", normalizeVulkanAppPackageName("com.example.app\n\r"));
+    EXPECT_EQ("a b c", sanitizeVulkanMetadataString("a\nb\x1b"
+                                                    "c"));
+    EXPECT_EQ(kMaxVulkanMetadataStringLength,
+              sanitizeVulkanMetadataString(std::string(1024, 'x')).size());
+    // Multi-byte UTF-8 characters must be preserved verbatim.
+    EXPECT_EQ("测试_🚀_é", sanitizeVulkanMetadataString("测试_🚀_é"));
+    // "Chromium" is shared by WebView hosts and must NOT be rewritten to com.android.chrome.
+    EXPECT_EQ("Chromium", normalizeVulkanAppPackageName("Chromium"));
+    // Whitespace before a subprocess ':' suffix is trimmed after stripping the suffix.
+    EXPECT_EQ("com.example.app", normalizeVulkanAppPackageName("com.example.app :bg"));
+    EXPECT_EQ("", normalizeVulkanAppPackageName("   "));
+
+    // ProcessResources::setProcessName enforces length cap, control-char scrubbing,
+    // whitespace trimming, and non-snapshottable freeze; setGuestPidIfUnset is first-write-wins.
+    auto proc = ProcessResources::create();
+    EXPECT_FALSE(proc->setProcessName(" \n\r\t "));
+    EXPECT_FALSE(proc->getProcessName().has_value());
+    EXPECT_TRUE(proc->setProcessName("com.example.app\n\r"));
+    EXPECT_EQ("com.example.app", proc->getProcessName().value_or(""));
+    EXPECT_TRUE(proc->setProcessName(std::string(512, 'z')));
+    EXPECT_EQ(ProcessResources::kMaxProcessNameLength, proc->getProcessName()->size());
+    EXPECT_TRUE(proc->setProcessName("com.example.real"));
+    proc->setSnapshottable(false);
+    EXPECT_FALSE(proc->setProcessName("surfaceflinger"));
+    EXPECT_FALSE(proc->setProcessName("com.example.other"));
+    EXPECT_EQ("com.example.real", proc->getProcessName().value_or(""));
+    // Heuristic fallback names do not block a later authoritative setProcessName().
+    auto fallbackProc = ProcessResources::create();
+    EXPECT_TRUE(fallbackProc->setFallbackProcessName("com.example.heuristic"));
+    EXPECT_FALSE(fallbackProc->hasAuthoritativeProcessName());
+    fallbackProc->setSnapshottable(false);
+    EXPECT_TRUE(fallbackProc->setProcessName("com.example.authoritative"));
+    EXPECT_TRUE(fallbackProc->hasAuthoritativeProcessName());
+    EXPECT_EQ("com.example.authoritative", fallbackProc->getProcessName().value_or(""));
+    EXPECT_FALSE(fallbackProc->setProcessName("com.example.spoof"));
+    EXPECT_EQ(1234u, proc->setGuestPidIfUnset(1234u));
+    EXPECT_EQ(1234u, proc->setGuestPidIfUnset(5678u));
+    EXPECT_EQ(1234u, proc->getGuestPid().value_or(0));
+
+    // Valid user-process POSIX PID range [2, INT32_MAX] (reject 0, init PID 1, and > INT32_MAX).
+    EXPECT_FALSE(isValidGuestPidForSnapshotClose(0));
+    EXPECT_FALSE(isValidGuestPidForSnapshotClose(1));
+    EXPECT_TRUE(isValidGuestPidForSnapshotClose(2));
+    EXPECT_TRUE(isValidGuestPidForSnapshotClose(12345));
+    EXPECT_FALSE(isValidGuestPidForSnapshotClose(1ULL << 32));
+}
+
+TEST(VkSnapshotAppFilterTest, ProtectedSystemProcesses) {
+    EXPECT_TRUE(isSystemOrProtectedProcess("surfaceflinger"));
+    EXPECT_TRUE(isSystemOrProtectedProcess("/system/bin/surfaceflinger"));
+    EXPECT_TRUE(isSystemOrProtectedProcess("com.android.systemui"));
+    EXPECT_TRUE(isSystemOrProtectedProcess("android.hardware.graphics.composer3-service.ranchu"));
+    EXPECT_FALSE(isSystemOrProtectedProcess("com.example.game"));
+    EXPECT_FALSE(isSystemOrProtectedProcess("com.drawelements.deqp"));
+    EXPECT_FALSE(isSystemOrProtectedProcess("deqp-vk"));
+}
+
+TEST(VkSnapshotAppFilterTest, LegacyAndMinigbmSnapshottabilityRulesAndEnvOverrides) {
+    ScopedEnvVarGuard clearDisable(kVulkanSnapshotDisableDenylistEnv, "");
+    ScopedEnvVarGuard clearExtra(kVulkanSnapshotExtraDenylistEnv, "");
+
+    // Legacy (VulkanSnapshots disabled): ALL Vulkan instances are non-snapshottable.
+    EXPECT_TRUE(evaluateVulkanInstanceSnapshottability(
+                    /*vulkanSnapshotsEnabled=*/false, "com.example.vk11", "", VK_API_VERSION_1_1)
+                    .has_value());
+    EXPECT_TRUE(
+        evaluateVulkanInstanceSnapshottability(
+            /*vulkanSnapshotsEnabled=*/false, "/system/bin/surfaceflinger", "", VK_API_VERSION_1_1)
+            .has_value());
+
+    // Minigbm (VulkanSnapshots enabled): normal Vulkan 1.0..1.3 app (including apiVersion == 0,
+    // which the Vulkan spec treats as 1.0) is snapshottable.
+    EXPECT_FALSE(evaluateVulkanInstanceSnapshottability(
+                     /*vulkanSnapshotsEnabled=*/true, "com.example.vk10", "", 0)
+                     .has_value());
+    EXPECT_FALSE(evaluateVulkanInstanceSnapshottability(
+                     /*vulkanSnapshotsEnabled=*/true, "com.example.vk13", "", VK_API_VERSION_1_3)
+                     .has_value());
+
+    // Vulkan >= 1.4 (and non-zero API variants) are always non-snapshottable.
+    auto vk14Reason = evaluateVulkanInstanceSnapshottability(
+        /*vulkanSnapshotsEnabled=*/true, "com.example.vk14", "", VK_API_VERSION_1_4);
+    ASSERT_TRUE(vk14Reason.has_value());
+    EXPECT_NE(std::string::npos, vk14Reason->find("1.4"));
+    auto variantReason = evaluateVulkanInstanceSnapshottability(
+        /*vulkanSnapshotsEnabled=*/true, "com.example.vksc", "", VK_MAKE_API_VERSION(1, 1, 0, 0));
+    ASSERT_TRUE(variantReason.has_value());
+    EXPECT_NE(std::string::npos, variantReason->find("variant 1"));
+
+    // Default deny-list blocks dEQP packages and native binaries, including when only
+    // applicationName matches while processName is a non-denylisted wrapper.
+    EXPECT_TRUE(evaluateVulkanInstanceSnapshottability(
+                    /*vulkanSnapshotsEnabled=*/true, "com.drawelements.deqp:testercore", "",
+                    VK_API_VERSION_1_1)
+                    .has_value());
+    EXPECT_TRUE(
+        evaluateVulkanInstanceSnapshottability(
+            /*vulkanSnapshotsEnabled=*/true, "wrapper-launcher", "deqp-vk", VK_API_VERSION_1_1)
+            .has_value());
+    EXPECT_TRUE(
+        evaluateVulkanInstanceSnapshottability(
+            /*vulkanSnapshotsEnabled=*/true, "/data/local/tmp/deqp-vk", "", VK_API_VERSION_1_1)
+            .has_value());
+    EXPECT_TRUE(evaluateVulkanInstanceSnapshottability(
+                    /*vulkanSnapshotsEnabled=*/true, "org.khronos.gl_cts", "", VK_API_VERSION_1_1)
+                    .has_value());
+
+    // Extra env deny-list extends filtering; disable env disables both default and extra.
+    {
+        ScopedEnvVarGuard extra(kVulkanSnapshotExtraDenylistEnv,
+                                "com.example.custom1, com.example.custom2;my-native-bin");
+        EXPECT_TRUE(
+            evaluateVulkanInstanceSnapshottability(
+                /*vulkanSnapshotsEnabled=*/true, "com.example.custom1:bg", "", VK_API_VERSION_1_1)
+                .has_value());
+        EXPECT_TRUE(evaluateVulkanInstanceSnapshottability(
+                        /*vulkanSnapshotsEnabled=*/true, "/data/local/tmp/my-native-bin", "",
+                        VK_API_VERSION_1_1)
+                        .has_value());
+        EXPECT_FALSE(
+            evaluateVulkanInstanceSnapshottability(
+                /*vulkanSnapshotsEnabled=*/true, "com.example.other", "", VK_API_VERSION_1_1)
+                .has_value());
+
+        ScopedEnvVarGuard disable(kVulkanSnapshotDisableDenylistEnv, "1");
+        EXPECT_FALSE(
+            evaluateVulkanInstanceSnapshottability(
+                /*vulkanSnapshotsEnabled=*/true, "com.drawelements.deqp", "", VK_API_VERSION_1_1)
+                .has_value());
+        EXPECT_FALSE(
+            evaluateVulkanInstanceSnapshottability(
+                /*vulkanSnapshotsEnabled=*/true, "com.example.custom1", "", VK_API_VERSION_1_1)
+                .has_value());
+        // Disabling the deny-list must NOT disable the Vulkan >= 1.4 gate.
+        EXPECT_TRUE(evaluateVulkanInstanceSnapshottability(
+                        /*vulkanSnapshotsEnabled=*/true, "com.example.vk14", "", VK_API_VERSION_1_4)
+                        .has_value());
+    }
+}
+
+TEST(VkDecoderGlobalStateSnapshotFilterTest,
+     PerProcessSnapshottabilitySkipsRecordingAndBlocksSaveUntilClosed) {
+    ScopedEnvVarGuard clearDisable(kVulkanSnapshotDisableDenylistEnv, "");
+    ScopedEnvVarGuard clearExtra(kVulkanSnapshotExtraDenylistEnv, "");
+
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+        << "Failed to configure graphics test environment";
+    VulkanDispatch* vk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(vk, nullptr);
+
+    gfxstream::host::FeatureSet features;
+    features.GlDirectMem.setEnabled(true);
+    features.VulkanBatchedDescriptorSetUpdate.setEnabled(true);
+    features.VulkanSnapshots.setEnabled(true);
+    features.VulkanQueueSubmitWithCommands.setEnabled(false);
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+
+    auto vkEmu = VkEmulation::create(vk, {}, features);
+    ASSERT_NE(vkEmu, nullptr);
+    VkDecoderGlobalState::initialize(vkEmu.get());
+    struct StateResetGuard {
+        ~StateResetGuard() { VkDecoderGlobalState::reset(); }
+    } resetGuard;
+    VkDecoderGlobalState* state = VkDecoderGlobalState::get();
+    ASSERT_NE(state, nullptr);
+
+    RenderThreadInfoVk threadInfo;
+    VkDecoder decoder;
+    GfxApiLogger logger;
+    std::atomic<bool> shouldExit{false};
+    VkDecoderContext ctx = {
+        .processName = "snapshot-filter-test",
+        .gfxApiLogger = &logger,
+        .shouldExit = &shouldExit,
+    };
+
+    auto sendPacket =
+        [&](uint32_t ctxId, const std::shared_ptr<ProcessResources>& resources, uint32_t opcode,
+            const std::function<void(VulkanStream&)>& writePayload) -> std::vector<uint8_t> {
+        threadInfo.ctx_id = ctxId;
+        threadInfo.m_processResources = resources;
+        RecordingIOStream payloadIo;
+        VulkanStream payloadStream(&payloadIo, features);
+        writePayload(payloadStream);
+        payloadStream.commitWrite();
+
+        const uint32_t packetLen = static_cast<uint32_t>(8 + payloadIo.bytes().size());
+        std::vector<uint8_t> pkt(packetLen);
+        std::memcpy(pkt.data(), &opcode, 4);
+        std::memcpy(pkt.data() + 4, &packetLen, 4);
+        if (!payloadIo.bytes().empty()) {
+            std::memcpy(pkt.data() + 8, payloadIo.bytes().data(), payloadIo.bytes().size());
+        }
+
+        RecordingIOStream replyIo;
+        const size_t consumed =
+            decoder.decode(pkt.data(), pkt.size(), &replyIo, resources.get(), ctx);
+        EXPECT_EQ(pkt.size(), consumed);
+        return replyIo.bytes();
+    };
+
+    auto setMetadata = [&](uint32_t ctxId, const std::shared_ptr<ProcessResources>& resources,
+                           const char* procName, uint64_t pid) {
+        threadInfo.ctx_id = ctxId;
+        threadInfo.m_processResources = resources;
+        VkDebugMetadataGuestProcessIdGOOGLE pidInfo = {
+            .sType = VK_STRUCTURE_TYPE_DEBUG_METADATA_GUEST_PROCESS_ID_GOOGLE,
+            .pNext = nullptr,
+            .id = pid,
+        };
+        VkDebugMetadataGuestProcessNameGOOGLE nameInfo = {
+            .sType = VK_STRUCTURE_TYPE_DEBUG_METADATA_GUEST_PROCESS_NAME_GOOGLE,
+            .pNext = &pidInfo,
+            .pName = procName,
+        };
+        VkDebugMetadataGOOGLE metadata = {
+            .sType = VK_STRUCTURE_TYPE_DEBUG_METADATA_GOOGLE,
+            .pNext = &nameInfo,
+        };
+        gfxstream::base::BumpPool pool;
+        state->on_vkSetDebugMetadataAsyncGOOGLE(&pool, kInvalidSnapshotApiCallHandle, &metadata);
+    };
+
+    auto createInstancePacket = [&](uint32_t ctxId,
+                                    const std::shared_ptr<ProcessResources>& resources,
+                                    const char* appName, uint32_t apiVersion) -> uint64_t {
+        VkApplicationInfo appInfo = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = appName,
+            .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+            .pEngineName = "test",
+            .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+            .apiVersion = apiVersion,
+        };
+        VkInstanceCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &appInfo,
+        };
+        auto reply = sendPacket(ctxId, resources, OP_vkCreateInstance, [&](VulkanStream& s) {
+            marshal_VkInstanceCreateInfo(&s, VK_STRUCTURE_TYPE_MAX_ENUM, &ci);
+            s.putBe64(0);
+            s.putBe64(0);
+        });
+        EXPECT_GE(reply.size(), sizeof(uint64_t) + sizeof(VkResult));
+        if (reply.size() < sizeof(uint64_t) + sizeof(VkResult)) {
+            return 0;
+        }
+        uint64_t instRaw = 0;
+        VkResult vkRes = VK_ERROR_UNKNOWN;
+        std::memcpy(&instRaw, reply.data(), sizeof(instRaw));
+        std::memcpy(&vkRes, reply.data() + sizeof(instRaw), sizeof(vkRes));
+        EXPECT_EQ(VK_SUCCESS, vkRes);
+        return instRaw;
+    };
+
+    auto destroyInstancePacket =
+        [&](uint32_t ctxId, const std::shared_ptr<ProcessResources>& resources, uint64_t instRaw) {
+            sendPacket(ctxId, resources, OP_vkDestroyInstance, [&](VulkanStream& s) {
+                s.write(&instRaw, sizeof(instRaw));
+                s.putBe64(0);
+            });
+        };
+
+    std::shared_ptr<ProcessResources> procA = ProcessResources::create();
+    std::shared_ptr<ProcessResources> procB = ProcessResources::create();
+    std::shared_ptr<ProcessResources> procC = ProcessResources::create();
+
+    // Process A: Vulkan 1.1 normal app -> snapshottable.
+    setMetadata(10, procA, "com.example.good", 1001);
+    const uint64_t instA = createInstancePacket(10, procA, "GoodApp", VK_API_VERSION_1_1);
+    ASSERT_NE(0u, instA);
+    EXPECT_TRUE(procA->isSnapshottable());
+    EXPECT_TRUE(state->getNonSnapshottableVulkanApps().empty());
+
+    // Process B: Vulkan 1.4 app -> flips procB snapshottable=false mid-vkCreateInstance,
+    // skips snapshot recording, and causes save() to fail.
+    setMetadata(20, procB, "com.example.vk14app", 2002);
+    const uint64_t instB = createInstancePacket(20, procB, "Vk14App\nEvil", VK_API_VERSION_1_4);
+    ASSERT_NE(0u, instB);
+    EXPECT_FALSE(procB->isSnapshottable());
+    EXPECT_TRUE(procA->isSnapshottable());
+    {
+        auto unsupported = state->getNonSnapshottableVulkanApps();
+        ASSERT_EQ(1u, unsupported.size());
+        EXPECT_EQ(20u, unsupported[0].contextId);
+        EXPECT_EQ(2002u, unsupported[0].guestPid);
+        EXPECT_EQ("com.example.vk14app", unsupported[0].packageName);
+        EXPECT_EQ("Vk14App Evil", unsupported[0].applicationName);
+        EXPECT_NE(std::string::npos, unsupported[0].reason.find("1.4"));
+    }
+    {
+        gfxstream::host::MemStream failedStream;
+        EXPECT_FALSE(state->save(&failedStream));
+    }
+
+    // Process C: creates a Vulkan 1.1 instance first (snapshottable), then late metadata
+    // arrives identifying it as deny-listed dEQP -> retroactively flips procC and purges its
+    // previously recorded 1.1 instance from snapshot state.
+    const uint64_t instC = createInstancePacket(30, procC, "DeqpApp", VK_API_VERSION_1_1);
+    ASSERT_NE(0u, instC);
+    EXPECT_TRUE(procC->isSnapshottable());
+    setMetadata(30, procC, "com.drawelements.deqp:testercore", 3003);
+    EXPECT_FALSE(procC->isSnapshottable());
+    {
+        auto unsupported = state->getNonSnapshottableVulkanApps();
+        ASSERT_EQ(2u, unsupported.size());
+        EXPECT_EQ("com.drawelements.deqp", unsupported[0].packageName);
+        EXPECT_EQ(3003u, unsupported[0].guestPid);
+        EXPECT_EQ("com.example.vk14app", unsupported[1].packageName);
+    }
+
+    // Anti-evasion & PID immutability: once Process C is marked non-snapshottable with PID 3003,
+    // subsequent metadata calls attempting to spoof PID 1, rename to "surfaceflinger", or rename
+    // to an unrelated non-protected package name must all be ignored.
+    setMetadata(30, procC, "surfaceflinger", 1);
+    setMetadata(30, procC, "/system/bin/surfaceflinger", 9999);
+    setMetadata(30, procC, "com.unrelated.fakeapp", 9999);
+    {
+        auto unsupported = state->getNonSnapshottableVulkanApps();
+        ASSERT_EQ(2u, unsupported.size());
+        EXPECT_EQ("com.drawelements.deqp", unsupported[0].packageName);
+        EXPECT_EQ(3003u, unsupported[0].guestPid);
+        EXPECT_EQ("com.example.vk14app", unsupported[1].packageName);
+    }
+
+    // Native binaries under /data/ containing dots (including package-shaped basenames like
+    // "my.test") are NOT Android packages and must keep separate entries per distinct PID.
+    std::shared_ptr<ProcessResources> procBin1 = ProcessResources::create();
+    std::shared_ptr<ProcessResources> procBin2 = ProcessResources::create();
+    setMetadata(50, procBin1, "/data/local/tmp/my.test", 5001);
+    setMetadata(51, procBin2, "/data/local/tmp/my.test", 5002);
+    const uint64_t instBin1 = createInstancePacket(50, procBin1, "Foo1", VK_API_VERSION_1_4);
+    const uint64_t instBin2 = createInstancePacket(51, procBin2, "Foo2", VK_API_VERSION_1_4);
+    ASSERT_NE(0u, instBin1);
+    ASSERT_NE(0u, instBin2);
+    {
+        auto unsupported = state->getNonSnapshottableVulkanApps();
+        ASSERT_EQ(4u, unsupported.size());
+        EXPECT_EQ("my.test", unsupported[2].packageName);
+        EXPECT_EQ(5001u, unsupported[2].guestPid);
+        EXPECT_EQ("my.test", unsupported[3].packageName);
+        EXPECT_EQ(5002u, unsupported[3].guestPid);
+    }
+    destroyInstancePacket(50, procBin1, instBin1);
+    destroyInstancePacket(51, procBin2, instBin2);
+    state->cleanupContextExportedSemaphoreSyncs(50);
+    state->cleanupContextExportedSemaphoreSyncs(51);
+
+    // Post-purge reconstruction guard: even if a racing VkDecoderSnapshot::vkCreateInstance
+    // executes on a purged context (e.g. after passing the pre-call decoder check),
+    // VkReconstruction must ignore the insert under mReconstructionMutex.
+    {
+        threadInfo.ctx_id = 30;
+        threadInfo.m_processResources = procC;
+        const VkSnapshotApiCallHandle racingCall = state->snapshot()->createApiCallInfo();
+        VkInstance fakeBoxed = reinterpret_cast<VkInstance>(static_cast<uintptr_t>(0xdeadbeefULL));
+        const uint8_t fakePacket[8] = {1, 0, 0, 0, 8, 0, 0, 0};
+        gfxstream::base::BumpPool pool;
+        state->snapshot()->vkCreateInstance(&pool, racingCall, fakePacket, sizeof(fakePacket),
+                                            VK_SUCCESS, nullptr, nullptr, &fakeBoxed);
+        state->snapshot()->destroyApiCallInfoIfUnused(racingCall);
+        EXPECT_FALSE(state->snapshot()->hasApiCall(racingCall));
+    }
+
+    // Close Process B and Process C: non-snapshottable list empties, and save()+load()
+    // succeeds with Process A cleanly preserved!
+    destroyInstancePacket(20, procB, instB);
+    destroyInstancePacket(30, procC, instC);
+    EXPECT_TRUE(state->getNonSnapshottableVulkanApps().empty());
+
+    // Reusing ctx_id=20 with a fresh ProcessResources BEFORE async cleanup runs must NOT
+    // inherit Process B's non-snapshottable state or metadata.
+    std::shared_ptr<ProcessResources> procB2 = ProcessResources::create();
+    setMetadata(20, procB2, "com.example.reused", 2020);
+    const uint64_t instB2 = createInstancePacket(20, procB2, "ReusedApp", VK_API_VERSION_1_1);
+    ASSERT_NE(0u, instB2);
+    EXPECT_TRUE(procB2->isSnapshottable());
+    EXPECT_TRUE(state->getNonSnapshottableVulkanApps().empty());
+    destroyInstancePacket(20, procB2, instB2);
+
+    // Leave RenderThreadInfoVk pointing at a non-snapshottable process (procC) during load()
+    // and verify a second save()+load() still preserves Process A in VkReconstruction.
+    threadInfo.ctx_id = 30;
+    threadInfo.m_processResources = procC;
+    gfxstream::host::MemStream savedStream;
+    ASSERT_TRUE(state->save(&savedStream));
+    const size_t firstSaveSize = savedStream.writtenSize();
+    ASSERT_TRUE(state->load(&savedStream, logger));
+    gfxstream::host::MemStream resavedStream;
+    ASSERT_TRUE(state->save(&resavedStream));
+    EXPECT_EQ(firstSaveSize, resavedStream.writtenSize());
+    ASSERT_TRUE(state->load(&resavedStream, logger));
+
+    // Process D (API 34 style, no debug metadata): creates a deny-listed VkInstance with package
+    // pApplicationName, then a sibling "android framework" VkInstance on the same context, then
+    // destroys the first VkInstance. The remaining sibling must still report the package name
+    // instead of falling back to "android framework".
+    EXPECT_TRUE(isLikelyAndroidPackageName("com.android.vending"));
+    EXPECT_TRUE(isLikelyAndroidPackageName("com.android.chrome:privileged_process0"));
+    EXPECT_FALSE(isLikelyAndroidPackageName("android framework"));
+    EXPECT_FALSE(isLikelyAndroidPackageName("ACE"));
+    EXPECT_FALSE(isLikelyAndroidPackageName("v1.4"));
+    EXPECT_FALSE(isLikelyAndroidPackageName("App.2.0"));
+
+    std::shared_ptr<ProcessResources> procD = ProcessResources::create();
+    const uint64_t instD1 =
+        createInstancePacket(40, procD, "com.drawelements.deqp", VK_API_VERSION_1_1);
+    ASSERT_NE(0u, instD1);
+    EXPECT_FALSE(procD->isSnapshottable());
+    const uint64_t instD2 =
+        createInstancePacket(40, procD, "android framework", VK_API_VERSION_1_1);
+    ASSERT_NE(0u, instD2);
+    destroyInstancePacket(40, procD, instD1);
+    {
+        auto unsupported = state->getNonSnapshottableVulkanApps();
+        ASSERT_EQ(1u, unsupported.size());
+        EXPECT_EQ(40u, unsupported[0].contextId);
+        EXPECT_EQ("com.drawelements.deqp", unsupported[0].packageName);
+    }
+    // A heuristic pApplicationName fallback can be upgraded by authoritative non-protected
+    // metadata (e.g. late rcSetProcessMetadata), while attempts to rename to a protected
+    // system process remain blocked.
+    state->updateGuestProcessMetadata(40, procD, "surfaceflinger", 0);
+    EXPECT_EQ("com.drawelements.deqp", state->getNonSnapshottableVulkanApps()[0].packageName);
+    state->updateGuestProcessMetadata(40, procD, "com.example.realdeqp", 4004);
+    {
+        auto unsupported = state->getNonSnapshottableVulkanApps();
+        ASSERT_EQ(1u, unsupported.size());
+        EXPECT_EQ("com.example.realdeqp", unsupported[0].packageName);
+        EXPECT_EQ(4004u, unsupported[0].guestPid);
+    }
+    destroyInstancePacket(40, procD, instD2);
+    EXPECT_TRUE(state->getNonSnapshottableVulkanApps().empty());
+
+    // A non-snapshottable process initially carrying a protected/system authoritative name
+    // (e.g. zygote64 before fork specialization) must still be allowed to upgrade both
+    // ProcessResources and InstanceInfo to its real package name, and freeze subsequent renames.
+    std::shared_ptr<ProcessResources> procZygote = ProcessResources::create();
+    setMetadata(60, procZygote, "zygote64", 0);
+    const uint64_t instZygote = createInstancePacket(60, procZygote, "Vk14App", VK_API_VERSION_1_4);
+    ASSERT_NE(0u, instZygote);
+    ASSERT_FALSE(procZygote->isSnapshottable());
+    ASSERT_TRUE(procZygote->hasAuthoritativeProcessName());
+    // Public updateGuestProcessMetadata must ignore invalid PIDs (e.g. PID 1 / out of range).
+    state->updateGuestProcessMetadata(60, procZygote, "", /*guestPid=*/1);
+    state->updateGuestProcessMetadata(60, procZygote, "", /*guestPid=*/UINT64_MAX);
+    EXPECT_FALSE(procZygote->getGuestPid().has_value());
+    state->updateGuestProcessMetadata(60, procZygote, "com.example.forkedvk14", /*guestPid=*/6006);
+    EXPECT_EQ(std::optional<std::string>("com.example.forkedvk14"), procZygote->getProcessName());
+    {
+        auto unsupported = state->getNonSnapshottableVulkanApps();
+        ASSERT_EQ(1u, unsupported.size());
+        EXPECT_EQ(60u, unsupported[0].contextId);
+        EXPECT_EQ("com.example.forkedvk14", unsupported[0].packageName);
+        EXPECT_EQ(6006u, unsupported[0].guestPid);
+    }
+    // Once upgraded to a real package name, subsequent renames must be frozen.
+    state->updateGuestProcessMetadata(60, procZygote, "surfaceflinger", 6007);
+    state->updateGuestProcessMetadata(60, procZygote, "com.example.spoofed", 6008);
+    EXPECT_EQ(std::optional<std::string>("com.example.forkedvk14"), procZygote->getProcessName());
+    EXPECT_EQ("com.example.forkedvk14", state->getNonSnapshottableVulkanApps()[0].packageName);
+    destroyInstancePacket(60, procZygote, instZygote);
+    EXPECT_TRUE(state->getNonSnapshottableVulkanApps().empty());
+
+    destroyInstancePacket(10, procA, instA);
+    state->cleanupContextExportedSemaphoreSyncs(10);
+    state->cleanupContextExportedSemaphoreSyncs(20);
+    state->cleanupContextExportedSemaphoreSyncs(30);
+    state->cleanupContextExportedSemaphoreSyncs(40);
+    state->cleanupContextExportedSemaphoreSyncs(60);
+}
+
+TEST(VkDecoderGlobalStateSnapshotFilterTest,
+     LegacyDisabledSnapshotsMarksAllInstancesNonSnapshottableAndHandlesNullProcessResources) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+        << "Failed to configure graphics test environment";
+    VulkanDispatch* vk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(vk, nullptr);
+
+    gfxstream::host::FeatureSet features;
+    features.GlDirectMem.setEnabled(true);
+    features.VulkanSnapshots.setEnabled(false);
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+
+    auto vkEmu = VkEmulation::create(vk, {}, features);
+    ASSERT_NE(vkEmu, nullptr);
+    VkDecoderGlobalState::initialize(vkEmu.get());
+    struct StateResetGuard {
+        ~StateResetGuard() { VkDecoderGlobalState::reset(); }
+    } resetGuard;
+    VkDecoderGlobalState* state = VkDecoderGlobalState::get();
+    ASSERT_NE(state, nullptr);
+
+    RenderThreadInfoVk threadInfo;
+    threadInfo.ctx_id = 42;
+    std::shared_ptr<ProcessResources> proc = ProcessResources::create();
+    // With VulkanSnapshots disabled, metadata arriving before any VkInstance (including GLES-only
+    // processes) must not prematurely mark ProcessResources non-snapshottable or freeze renames.
+    state->updateGuestProcessMetadata(42, proc, "zygote64", /*guestPid=*/0);
+    EXPECT_TRUE(proc->isSnapshottable());
+    state->updateGuestProcessMetadata(42, proc, "com.example.prelaunch", /*guestPid=*/0);
+    EXPECT_TRUE(proc->isSnapshottable());
+    EXPECT_EQ(std::optional<std::string>("com.example.prelaunch"), proc->getProcessName());
+    state->updateGuestProcessMetadata(42, proc, "com.example.legacyvk", /*guestPid=*/0);
+    EXPECT_TRUE(proc->isSnapshottable());
+    EXPECT_EQ(std::optional<std::string>("com.example.legacyvk"), proc->getProcessName());
+    threadInfo.m_processResources = proc;
+
+    // Decoding with null ProcessResources must still track the non-snapshottable Vulkan process.
+    VkDecoder decoder;
+    GfxApiLogger logger;
+    std::atomic<bool> shouldExit{false};
+    VkDecoderContext ctx = {
+        .processName = "legacy-null-proc",
+        .gfxApiLogger = &logger,
+        .shouldExit = &shouldExit,
+    };
+    {
+        VkApplicationInfo appInfo = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "LegacyApp",
+            .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+            .pEngineName = "test",
+            .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+            .apiVersion = VK_API_VERSION_1_1,
+        };
+        VkInstanceCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &appInfo,
+        };
+        RecordingIOStream payloadIo;
+        VulkanStream payloadStream(&payloadIo, features);
+        marshal_VkInstanceCreateInfo(&payloadStream, VK_STRUCTURE_TYPE_MAX_ENUM, &ci);
+        payloadStream.putBe64(0);
+        payloadStream.putBe64(0);
+        payloadStream.commitWrite();
+
+        const uint32_t opcode = OP_vkCreateInstance;
+        const uint32_t packetLen = static_cast<uint32_t>(8 + payloadIo.bytes().size());
+        std::vector<uint8_t> pkt(packetLen);
+        std::memcpy(pkt.data(), &opcode, 4);
+        std::memcpy(pkt.data() + 4, &packetLen, 4);
+        std::memcpy(pkt.data() + 8, payloadIo.bytes().data(), payloadIo.bytes().size());
+
+        RecordingIOStream replyIo;
+        EXPECT_EQ(pkt.size(), decoder.decode(pkt.data(), pkt.size(), &replyIo,
+                                             /*processResources=*/nullptr, ctx));
+        ASSERT_GE(replyIo.bytes().size(), sizeof(uint64_t) + sizeof(VkResult));
+        uint64_t instRaw = 0;
+        VkResult vkRes = VK_ERROR_UNKNOWN;
+        std::memcpy(&instRaw, replyIo.bytes().data(), sizeof(instRaw));
+        std::memcpy(&vkRes, replyIo.bytes().data() + sizeof(instRaw), sizeof(vkRes));
+        ASSERT_EQ(VK_SUCCESS, vkRes);
+        EXPECT_FALSE(proc->isSnapshottable());
+
+        auto unsupported = state->getNonSnapshottableVulkanApps();
+        ASSERT_EQ(1u, unsupported.size());
+        EXPECT_EQ(42u, unsupported[0].contextId);
+        EXPECT_EQ("com.example.legacyvk", unsupported[0].packageName);
+
+        gfxstream::host::MemStream failedStream;
+        EXPECT_FALSE(state->save(&failedStream));
+
+        gfxstream::base::BumpPool pool;
+        state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle,
+                                    reinterpret_cast<VkInstance>(instRaw), nullptr);
+        EXPECT_TRUE(state->getNonSnapshottableVulkanApps().empty());
+    }
 }
 
 }  // namespace
