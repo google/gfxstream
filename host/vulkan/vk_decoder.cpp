@@ -188,8 +188,10 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
             }
         }
 
+        const bool shouldSnapshot =
+            m_snapshotsEnabled && (!processResources || processResources->isSnapshottable());
         VkSnapshotApiCallHandle snapshotApiCallHandle = kInvalidSnapshotApiCallHandle;
-        if (m_snapshotsEnabled) {
+        if (shouldSnapshot) {
             snapshotApiCallHandle = m_state->snapshot()->createApiCallInfo();
         }
 
@@ -237,7 +239,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((VkInstance*)pInstance, 8 * 1);
                 vkStream->write(&vkCreateInstance_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot && (!processResources || processResources->isSnapshottable())) {
                     m_state->snapshot()->vkCreateInstance(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateInstance_VkResult_return, pCreateInfo, pAllocator, pInstance);
@@ -272,7 +274,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                   pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyInstance(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, instance, pAllocator);
                 }
@@ -345,7 +347,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 vkStream->write(&vkEnumeratePhysicalDevices_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkEnumeratePhysicalDevices(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkEnumeratePhysicalDevices_VkResult_return, instance, pPhysicalDeviceCount,
@@ -382,7 +384,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkPhysicalDeviceFeatures(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                  (VkPhysicalDeviceFeatures*)(pFeatures));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceFeatures(&m_pool, snapshotApiCallHandle,
                                                                      packet, packetLen,
                                                                      physicalDevice, pFeatures);
@@ -421,7 +423,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkFormatProperties(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                            (VkFormatProperties*)(pFormatProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceFormatProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice, format,
                         pFormatProperties);
@@ -481,7 +483,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetPhysicalDeviceImageFormatProperties_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceImageFormatProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetPhysicalDeviceImageFormatProperties_VkResult_return, physicalDevice,
@@ -518,7 +520,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkPhysicalDeviceProperties(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                    (VkPhysicalDeviceProperties*)(pProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pProperties);
@@ -590,7 +592,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceQueueFamilyProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pQueueFamilyPropertyCount, pQueueFamilyProperties);
@@ -629,7 +631,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPhysicalDeviceMemoryProperties*)(pMemoryProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceMemoryProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pMemoryProperties);
@@ -663,7 +665,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetInstanceProcAddr_PFN_vkVoidFunction_return,
                                 sizeof(PFN_vkVoidFunction));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetInstanceProcAddr(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetInstanceProcAddr_PFN_vkVoidFunction_return, instance, pName);
@@ -696,7 +698,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetDeviceProcAddr_PFN_vkVoidFunction_return,
                                 sizeof(PFN_vkVoidFunction));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceProcAddr(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetDeviceProcAddr_PFN_vkVoidFunction_return, device, pName);
@@ -753,7 +755,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((VkDevice*)pDevice, 8 * 1);
                 vkStream->write(&vkCreateDevice_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateDevice(&m_pool, snapshotApiCallHandle, packet,
                                                         packetLen, vkCreateDevice_VkResult_return,
                                                         physicalDevice, pCreateInfo, pAllocator,
@@ -788,7 +790,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     m_state->on_vkDestroyDevice(&m_pool, snapshotApiCallHandle, device, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyDevice(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, device, pAllocator);
                 }
@@ -869,7 +871,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkEnumerateInstanceExtensionProperties_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkEnumerateInstanceExtensionProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkEnumerateInstanceExtensionProperties_VkResult_return, pLayerName,
@@ -959,7 +961,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkEnumerateDeviceExtensionProperties_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkEnumerateDeviceExtensionProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkEnumerateDeviceExtensionProperties_VkResult_return, physicalDevice,
@@ -1025,7 +1027,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkEnumerateInstanceLayerProperties_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkEnumerateInstanceLayerProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkEnumerateInstanceLayerProperties_VkResult_return, pPropertyCount,
@@ -1101,7 +1103,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkEnumerateDeviceLayerProperties_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkEnumerateDeviceLayerProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkEnumerateDeviceLayerProperties_VkResult_return, physicalDevice,
@@ -1145,7 +1147,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->handleMapping()->mapHandles_VkQueue((VkQueue*)pQueue, 1);
                 vkStream->write((VkQueue*)pQueue, 8 * 1);
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceQueue(&m_pool, snapshotApiCallHandle, packet,
                                                           packetLen, device, queueFamilyIndex,
                                                           queueIndex, pQueue);
@@ -1188,7 +1190,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkQueueSubmit_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueSubmit(&m_pool, snapshotApiCallHandle, packet,
                                                        packetLen, vkQueueSubmit_VkResult_return,
                                                        queue, submitCount, pSubmits, fence);
@@ -1221,7 +1223,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkQueueWaitIdle_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueWaitIdle(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, vkQueueWaitIdle_VkResult_return,
                                                          queue);
@@ -1253,7 +1255,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkDeviceWaitIdle_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDeviceWaitIdle(&m_pool, snapshotApiCallHandle, packet,
                                                           packetLen,
                                                           vkDeviceWaitIdle_VkResult_return, device);
@@ -1316,7 +1318,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkAllocateMemory_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkAllocateMemory(&m_pool, snapshotApiCallHandle, packet,
                                                           packetLen,
                                                           vkAllocateMemory_VkResult_return, device,
@@ -1358,7 +1360,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                              pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkFreeMemory(&m_pool, snapshotApiCallHandle, packet,
                                                       packetLen, device, boxed_memory_preserve,
                                                       pAllocator);
@@ -1414,7 +1416,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 vkStream->write(&vkMapMemory_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkMapMemory(&m_pool, snapshotApiCallHandle, packet,
                                                      packetLen, vkMapMemory_VkResult_return, device,
                                                      memory, offset, size, flags, ppData);
@@ -1441,7 +1443,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     m_state->on_vkUnmapMemory(&m_pool, snapshotApiCallHandle, device, memory);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkUnmapMemory(&m_pool, snapshotApiCallHandle, packet,
                                                        packetLen, device, memory);
                 }
@@ -1534,7 +1536,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkFlushMappedMemoryRanges_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkFlushMappedMemoryRanges(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkFlushMappedMemoryRanges_VkResult_return, device, memoryRangeCount,
@@ -1620,7 +1622,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkInvalidateMappedMemoryRanges(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkInvalidateMappedMemoryRanges_VkResult_return, device, memoryRangeCount,
@@ -1661,7 +1663,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write((VkDeviceSize*)pCommittedMemoryInBytes, sizeof(VkDeviceSize));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceMemoryCommitment(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, memory,
                         pCommittedMemoryInBytes);
@@ -1702,7 +1704,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkBindBufferMemory_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkBindBufferMemory(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkBindBufferMemory_VkResult_return, device, buffer, memory, memoryOffset);
@@ -1742,7 +1744,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkBindImageMemory_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkBindImageMemory(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkBindImageMemory_VkResult_return, device, image, memory, memoryOffset);
@@ -1790,7 +1792,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkMemoryRequirements(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                              (VkMemoryRequirements*)(pMemoryRequirements));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetBufferMemoryRequirements(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, buffer,
                         pMemoryRequirements);
@@ -1838,7 +1840,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkMemoryRequirements(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                              (VkMemoryRequirements*)(pMemoryRequirements));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetImageMemoryRequirements(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, image,
                         pMemoryRequirements);
@@ -1917,7 +1919,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetImageSparseMemoryRequirements(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, image,
                         pSparseMemoryRequirementCount, pSparseMemoryRequirements);
@@ -1998,7 +2000,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceSparseImageFormatProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice, format,
                         type, samples, usage, tiling, pPropertyCount, pProperties);
@@ -2050,7 +2052,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkQueueBindSparse_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueBindSparse(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkQueueBindSparse_VkResult_return, queue, bindInfoCount, pBindInfo, fence);
@@ -2110,7 +2112,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateFence_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateFence(&m_pool, snapshotApiCallHandle, packet,
                                                        packetLen, vkCreateFence_VkResult_return,
                                                        device, pCreateInfo, pAllocator, pFence);
@@ -2151,7 +2153,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyFence(&m_pool, snapshotApiCallHandle, packet,
                                                         packetLen, device, boxed_fence_preserve,
                                                         pAllocator);
@@ -2190,7 +2192,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkResetFences_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkResetFences(&m_pool, snapshotApiCallHandle, packet,
                                                        packetLen, vkResetFences_VkResult_return,
                                                        device, fenceCount, pFences);
@@ -2224,7 +2226,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkGetFenceStatus_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetFenceStatus(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetFenceStatus_VkResult_return, device, fence);
@@ -2272,7 +2274,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkWaitForFences_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkWaitForFences(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, vkWaitForFences_VkResult_return,
                                                          device, fenceCount, pFences, waitAll,
@@ -2333,7 +2335,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateSemaphore_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateSemaphore(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateSemaphore_VkResult_return, device, pCreateInfo, pAllocator,
@@ -2376,7 +2378,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                    semaphore, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroySemaphore(&m_pool, snapshotApiCallHandle, packet,
                                                             packetLen, device,
                                                             boxed_semaphore_preserve, pAllocator);
@@ -2439,7 +2441,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateQueryPool_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateQueryPool(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateQueryPool_VkResult_return, device, pCreateInfo, pAllocator,
@@ -2482,7 +2484,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                    queryPool, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyQueryPool(&m_pool, snapshotApiCallHandle, packet,
                                                             packetLen, device,
                                                             boxed_queryPool_preserve, pAllocator);
@@ -2543,7 +2545,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((void*)pData, dataSize * sizeof(uint8_t));
                 vkStream->write(&vkGetQueryPoolResults_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetQueryPoolResults(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetQueryPoolResults_VkResult_return, device, queryPool, firstQuery,
@@ -2608,7 +2610,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateBuffer_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateBuffer(&m_pool, snapshotApiCallHandle, packet,
                                                         packetLen, vkCreateBuffer_VkResult_return,
                                                         device, pCreateInfo, pAllocator, pBuffer);
@@ -2650,7 +2652,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                 pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyBuffer(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, device, boxed_buffer_preserve,
                                                          pAllocator);
@@ -2715,7 +2717,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateImage_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateImage(&m_pool, snapshotApiCallHandle, packet,
                                                        packetLen, vkCreateImage_VkResult_return,
                                                        device, pCreateInfo, pAllocator, pImage);
@@ -2756,7 +2758,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyImage(&m_pool, snapshotApiCallHandle, packet,
                                                         packetLen, device, boxed_image_preserve,
                                                         pAllocator);
@@ -2802,7 +2804,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkSubresourceLayout(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                             (VkSubresourceLayout*)(pLayout));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetImageSubresourceLayout(&m_pool, snapshotApiCallHandle,
                                                                      packet, packetLen, device,
                                                                      image, pSubresource, pLayout);
@@ -2863,7 +2865,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateImageView_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateImageView(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateImageView_VkResult_return, device, pCreateInfo, pAllocator, pView);
@@ -2905,7 +2907,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                    imageView, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyImageView(&m_pool, snapshotApiCallHandle, packet,
                                                             packetLen, device,
                                                             boxed_imageView_preserve, pAllocator);
@@ -2969,7 +2971,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateCommandPool_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateCommandPool(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateCommandPool_VkResult_return, device, pCreateInfo, pAllocator,
@@ -3012,7 +3014,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                      commandPool, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyCommandPool(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_commandPool_preserve, pAllocator);
@@ -3050,7 +3052,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkResetCommandPool_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkResetCommandPool(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkResetCommandPool_VkResult_return, device, commandPool, flags);
@@ -3107,7 +3109,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 vkStream->write(&vkAllocateCommandBuffers_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkAllocateCommandBuffers(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkAllocateCommandBuffers_VkResult_return, device, pAllocateInfo,
@@ -3161,7 +3163,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                      pCommandBuffers);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkFreeCommandBuffers(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, commandPool,
                         commandBufferCount, boxed_pCommandBuffers_preserve);
@@ -3204,7 +3206,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkBeginCommandBuffer_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkBeginCommandBuffer(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkBeginCommandBuffer_VkResult_return, commandBuffer, pBeginInfo);
@@ -3235,7 +3237,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkEndCommandBuffer_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkEndCommandBuffer(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkEndCommandBuffer_VkResult_return, commandBuffer);
@@ -3268,7 +3270,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkResetCommandBuffer_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkResetCommandBuffer(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkResetCommandBuffer_VkResult_return, commandBuffer, flags);
@@ -3314,7 +3316,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                         pRegions);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyBuffer(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, commandBuffer, srcBuffer,
                                                          dstBuffer, regionCount, pRegions);
@@ -3363,7 +3365,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                regionCount, pRegions);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyImage(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, srcImage,
                         srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions);
@@ -3412,7 +3414,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         dstImageLayout, regionCount, pRegions, context);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyBufferToImage(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, srcBuffer,
                         dstImage, dstImageLayout, regionCount, pRegions);
@@ -3461,7 +3463,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                        dstBuffer, regionCount, pRegions);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyImageToBuffer(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, srcImage,
                         srcImageLayout, dstBuffer, regionCount, pRegions);
@@ -3506,7 +3508,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                           pData);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdUpdateBuffer(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, commandBuffer, dstBuffer,
                                                            dstOffset, dataSize, pData);
@@ -3546,7 +3548,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdFillBuffer(unboxed_commandBuffer, dstBuffer, dstOffset, size, data);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdFillBuffer(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, commandBuffer, dstBuffer,
                                                          dstOffset, size, data);
@@ -3620,7 +3622,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         pImageMemoryBarriers);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPipelineBarrier(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         srcStageMask, dstStageMask, dependencyFlags, memoryBarrierCount,
@@ -3659,7 +3661,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdBeginQuery(unboxed_commandBuffer, queryPool, query, flags);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBeginQuery(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, commandBuffer, queryPool, query,
                                                          flags);
@@ -3692,7 +3694,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdEndQuery(unboxed_commandBuffer, queryPool, query);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdEndQuery(&m_pool, snapshotApiCallHandle, packet,
                                                        packetLen, commandBuffer, queryPool, query);
                 }
@@ -3729,7 +3731,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                             queryCount);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdResetQueryPool(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, commandBuffer, queryPool,
                                                              firstQuery, queryCount);
@@ -3767,7 +3769,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdWriteTimestamp(unboxed_commandBuffer, pipelineStage, queryPool, query);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdWriteTimestamp(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, commandBuffer,
                                                              pipelineStage, queryPool, query);
@@ -3817,7 +3819,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                   queryCount, dstBuffer, dstOffset, stride, flags);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyQueryPoolResults(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, queryPool,
                         firstQuery, queryCount, dstBuffer, dstOffset, stride, flags);
@@ -3855,7 +3857,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                      commandBufferCount, pCommandBuffers);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdExecuteCommands(&m_pool, snapshotApiCallHandle,
                                                               packet, packetLen, commandBuffer,
                                                               commandBufferCount, pCommandBuffers);
@@ -3917,7 +3919,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateEvent_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateEvent(&m_pool, snapshotApiCallHandle, packet,
                                                        packetLen, vkCreateEvent_VkResult_return,
                                                        device, pCreateInfo, pAllocator, pEvent);
@@ -3958,7 +3960,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyEvent(&m_pool, snapshotApiCallHandle, packet,
                                                         packetLen, device, boxed_event_preserve,
                                                         pAllocator);
@@ -3994,7 +3996,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkGetEventStatus_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetEventStatus(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetEventStatus_VkResult_return, device, event);
@@ -4026,7 +4028,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkSetEvent_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkSetEvent(&m_pool, snapshotApiCallHandle, packet,
                                                     packetLen, vkSetEvent_VkResult_return, device,
                                                     event);
@@ -4059,7 +4061,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkResetEvent_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkResetEvent(&m_pool, snapshotApiCallHandle, packet,
                                                       packetLen, vkResetEvent_VkResult_return,
                                                       device, event);
@@ -4120,7 +4122,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateBufferView_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateBufferView(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateBufferView_VkResult_return, device, pCreateInfo, pAllocator, pView);
@@ -4162,7 +4164,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                     bufferView, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyBufferView(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, device,
                                                              boxed_bufferView_preserve, pAllocator);
@@ -4226,7 +4228,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateShaderModule_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateShaderModule(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateShaderModule_VkResult_return, device, pCreateInfo, pAllocator,
@@ -4272,7 +4274,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                       shaderModule, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyShaderModule(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_shaderModule_preserve, pAllocator);
@@ -4337,7 +4339,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreatePipelineCache_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreatePipelineCache(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreatePipelineCache_VkResult_return, device, pCreateInfo, pAllocator,
@@ -4383,7 +4385,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                        pipelineCache, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyPipelineCache(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_pipelineCache_preserve, pAllocator);
@@ -4452,7 +4454,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 vkStream->write(&vkGetPipelineCacheData_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPipelineCacheData(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetPipelineCacheData_VkResult_return, device, pipelineCache, pDataSize,
@@ -4501,7 +4503,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkMergePipelineCaches_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkMergePipelineCaches(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkMergePipelineCaches_VkResult_return, device, dstCache, srcCacheCount,
@@ -4554,7 +4556,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         (unsigned long long)createInfoCount, (unsigned long long)pCreateInfos,
                         (unsigned long long)pAllocator, (unsigned long long)pPipelines);
                 }
-                if (m_queueSubmitWithCommandsEnabled && !m_snapshotsEnabled)
+                if (m_queueSubmitWithCommandsEnabled && !shouldSnapshot)
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 VkResult vkCreateComputePipelines_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
@@ -4580,14 +4582,14 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateComputePipelines_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateComputePipelines(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateComputePipelines_VkResult_return, device, pipelineCache,
                         createInfoCount, pCreateInfos, pAllocator, pPipelines);
                 }
                 vkReadStream->clearPool();
-                if (m_queueSubmitWithCommandsEnabled && m_snapshotsEnabled)
+                if (m_queueSubmitWithCommandsEnabled && shouldSnapshot)
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 break;
             }
@@ -4623,7 +4625,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                   pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyPipeline(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, device,
                                                            boxed_pipeline_preserve, pAllocator);
@@ -4687,7 +4689,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreatePipelineLayout_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreatePipelineLayout(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreatePipelineLayout_VkResult_return, device, pCreateInfo, pAllocator,
@@ -4737,7 +4739,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 };
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyPipelineLayout(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_pipelineLayout_preserve, pAllocator);
@@ -4801,7 +4803,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateSampler_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateSampler(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, vkCreateSampler_VkResult_return,
                                                          device, pCreateInfo, pAllocator, pSampler);
@@ -4845,7 +4847,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                  pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroySampler(&m_pool, snapshotApiCallHandle, packet,
                                                           packetLen, device, boxed_sampler_preserve,
                                                           pAllocator);
@@ -4913,7 +4915,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateDescriptorSetLayout_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateDescriptorSetLayout(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateDescriptorSetLayout_VkResult_return, device, pCreateInfo,
@@ -4960,7 +4962,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                              descriptorSetLayout, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyDescriptorSetLayout(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_descriptorSetLayout_preserve, pAllocator);
@@ -5026,7 +5028,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateDescriptorPool_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateDescriptorPool(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateDescriptorPool_VkResult_return, device, pCreateInfo, pAllocator,
@@ -5071,7 +5073,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                         descriptorPool, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyDescriptorPool(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_descriptorPool_preserve, pAllocator);
@@ -5109,7 +5111,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkResetDescriptorPool_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkResetDescriptorPool(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkResetDescriptorPool_VkResult_return, device, descriptorPool, flags);
@@ -5170,7 +5172,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkAllocateDescriptorSets_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkAllocateDescriptorSets(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkAllocateDescriptorSets_VkResult_return, device, pAllocateInfo,
@@ -5229,7 +5231,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkFreeDescriptorSets_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkFreeDescriptorSets(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkFreeDescriptorSets_VkResult_return, device, descriptorPool,
@@ -5284,7 +5286,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                        descriptorCopyCount, pDescriptorCopies);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkUpdateDescriptorSets(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         descriptorWriteCount, pDescriptorWrites, descriptorCopyCount,
@@ -5318,7 +5320,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                   pipelineBindPoint, pipeline);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBindPipeline(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, commandBuffer,
                                                            pipelineBindPoint, pipeline);
@@ -5378,7 +5380,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         pDynamicOffsets);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBindDescriptorSets(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pipelineBindPoint, layout, firstSet, descriptorSetCount, pDescriptorSets,
@@ -5431,7 +5433,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                              rangeCount, pRanges);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdClearColorImage(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, image,
                         imageLayout, pColor, rangeCount, pRanges);
@@ -5466,7 +5468,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdDispatch(unboxed_commandBuffer, groupCountX, groupCountY, groupCountZ);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDispatch(&m_pool, snapshotApiCallHandle, packet,
                                                        packetLen, commandBuffer, groupCountX,
                                                        groupCountY, groupCountZ);
@@ -5500,7 +5502,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdDispatchIndirect(unboxed_commandBuffer, buffer, offset);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDispatchIndirect(&m_pool, snapshotApiCallHandle,
                                                                packet, packetLen, commandBuffer,
                                                                buffer, offset);
@@ -5533,7 +5535,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetEvent(unboxed_commandBuffer, event, stageMask);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetEvent(&m_pool, snapshotApiCallHandle, packet,
                                                        packetLen, commandBuffer, event, stageMask);
                 }
@@ -5566,7 +5568,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdResetEvent(unboxed_commandBuffer, event, stageMask);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdResetEvent(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, commandBuffer, event,
                                                          stageMask);
@@ -5645,7 +5647,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                 imageMemoryBarrierCount, pImageMemoryBarriers);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdWaitEvents(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         eventCount, pEvents, srcStageMask, dstStageMask, memoryBarrierCount,
@@ -5694,7 +5696,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                            pValues);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPushConstants(&m_pool, snapshotApiCallHandle, packet,
                                                             packetLen, commandBuffer, layout,
                                                             stageFlags, offset, size, pValues);
@@ -5748,7 +5750,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         (unsigned long long)createInfoCount, (unsigned long long)pCreateInfos,
                         (unsigned long long)pAllocator, (unsigned long long)pPipelines);
                 }
-                if (m_queueSubmitWithCommandsEnabled && !m_snapshotsEnabled)
+                if (m_queueSubmitWithCommandsEnabled && !shouldSnapshot)
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 VkResult vkCreateGraphicsPipelines_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
@@ -5775,14 +5777,14 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateGraphicsPipelines_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateGraphicsPipelines(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateGraphicsPipelines_VkResult_return, device, pipelineCache,
                         createInfoCount, pCreateInfos, pAllocator, pPipelines);
                 }
                 vkReadStream->clearPool();
-                if (m_queueSubmitWithCommandsEnabled && m_snapshotsEnabled)
+                if (m_queueSubmitWithCommandsEnabled && shouldSnapshot)
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 break;
             }
@@ -5839,7 +5841,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateFramebuffer_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateFramebuffer(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateFramebuffer_VkResult_return, device, pCreateInfo, pAllocator,
@@ -5882,7 +5884,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                      framebuffer, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyFramebuffer(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_framebuffer_preserve, pAllocator);
@@ -5945,7 +5947,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateRenderPass_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateRenderPass(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateRenderPass_VkResult_return, device, pCreateInfo, pAllocator,
@@ -5990,7 +5992,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                     renderPass, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyRenderPass(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, device,
                                                              boxed_renderPass_preserve, pAllocator);
@@ -6033,7 +6035,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkExtent2D(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                    (VkExtent2D*)(pGranularity));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetRenderAreaGranularity(&m_pool, snapshotApiCallHandle,
                                                                     packet, packetLen, device,
                                                                     renderPass, pGranularity);
@@ -6074,7 +6076,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                          pViewports);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetViewport(&m_pool, snapshotApiCallHandle, packet,
                                                           packetLen, commandBuffer, firstViewport,
                                                           viewportCount, pViewports);
@@ -6115,7 +6117,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                         pScissors);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetScissor(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, commandBuffer, firstScissor,
                                                          scissorCount, pScissors);
@@ -6146,7 +6148,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetLineWidth(unboxed_commandBuffer, lineWidth);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetLineWidth(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, commandBuffer, lineWidth);
                 }
@@ -6183,7 +6185,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                           depthBiasClamp, depthBiasSlopeFactor);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDepthBias(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
@@ -6214,7 +6216,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetBlendConstants(unboxed_commandBuffer, blendConstants);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetBlendConstants(&m_pool, snapshotApiCallHandle,
                                                                 packet, packetLen, commandBuffer,
                                                                 blendConstants);
@@ -6248,7 +6250,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetDepthBounds(unboxed_commandBuffer, minDepthBounds, maxDepthBounds);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDepthBounds(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, commandBuffer,
                                                              minDepthBounds, maxDepthBounds);
@@ -6282,7 +6284,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetStencilCompareMask(unboxed_commandBuffer, faceMask, compareMask);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetStencilCompareMask(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, faceMask,
                         compareMask);
@@ -6315,7 +6317,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetStencilWriteMask(unboxed_commandBuffer, faceMask, writeMask);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetStencilWriteMask(&m_pool, snapshotApiCallHandle,
                                                                   packet, packetLen, commandBuffer,
                                                                   faceMask, writeMask);
@@ -6348,7 +6350,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetStencilReference(unboxed_commandBuffer, faceMask, reference);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetStencilReference(&m_pool, snapshotApiCallHandle,
                                                                   packet, packetLen, commandBuffer,
                                                                   faceMask, reference);
@@ -6385,7 +6387,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdBindIndexBuffer(unboxed_commandBuffer, buffer, offset, indexType);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBindIndexBuffer(&m_pool, snapshotApiCallHandle,
                                                               packet, packetLen, commandBuffer,
                                                               buffer, offset, indexType);
@@ -6434,7 +6436,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                pBuffers, pOffsets);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBindVertexBuffers(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         firstBinding, bindingCount, pBuffers, pOffsets);
@@ -6473,7 +6475,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                   firstInstance);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDraw(&m_pool, snapshotApiCallHandle, packet,
                                                    packetLen, commandBuffer, vertexCount,
                                                    instanceCount, firstVertex, firstInstance);
@@ -6516,7 +6518,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                          firstIndex, vertexOffset, firstInstance);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDrawIndexed(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
@@ -6556,7 +6558,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdDrawIndirect(unboxed_commandBuffer, buffer, offset, drawCount, stride);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDrawIndirect(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, commandBuffer, buffer, offset,
                                                            drawCount, stride);
@@ -6598,7 +6600,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                  stride);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDrawIndexedIndirect(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, buffer,
                         offset, drawCount, stride);
@@ -6651,7 +6653,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                        dstImageLayout, regionCount, pRegions, filter);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBlitImage(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, srcImage,
                         srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions, filter);
@@ -6704,7 +6706,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                     pDepthStencil, rangeCount, pRanges);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdClearDepthStencilImage(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, image,
                         imageLayout, pDepthStencil, rangeCount, pRanges);
@@ -6754,7 +6756,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                               rectCount, pRects);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdClearAttachments(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         attachmentCount, pAttachments, rectCount, pRects);
@@ -6807,7 +6809,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                           dstImageLayout, regionCount, pRegions);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdResolveImage(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, srcImage,
                         srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions);
@@ -6842,7 +6844,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                      pRenderPassBegin, contents);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBeginRenderPass(&m_pool, snapshotApiCallHandle,
                                                               packet, packetLen, commandBuffer,
                                                               pRenderPassBegin, contents);
@@ -6872,7 +6874,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdNextSubpass(unboxed_commandBuffer, contents);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdNextSubpass(&m_pool, snapshotApiCallHandle, packet,
                                                           packetLen, commandBuffer, contents);
                 }
@@ -6899,7 +6901,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdEndRenderPass(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdEndRenderPass(&m_pool, snapshotApiCallHandle, packet,
                                                             packetLen, commandBuffer);
                 }
@@ -6931,7 +6933,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((uint32_t*)pApiVersion, sizeof(uint32_t));
                 vkStream->write(&vkEnumerateInstanceVersion_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkEnumerateInstanceVersion(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkEnumerateInstanceVersion_VkResult_return, pApiVersion);
@@ -6980,7 +6982,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkBindBufferMemory2_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkBindBufferMemory2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkBindBufferMemory2_VkResult_return, device, bindInfoCount, pBindInfos);
@@ -7029,7 +7031,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkBindImageMemory2_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkBindImageMemory2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkBindImageMemory2_VkResult_return, device, bindInfoCount, pBindInfos);
@@ -7077,7 +7079,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((VkPeerMemoryFeatureFlags*)pPeerMemoryFeatures,
                                 sizeof(VkPeerMemoryFeatureFlags));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceGroupPeerMemoryFeatures(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, heapIndex,
                         localDeviceIndex, remoteDeviceIndex, pPeerMemoryFeatures);
@@ -7108,7 +7110,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetDeviceMask(unboxed_commandBuffer, deviceMask);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDeviceMask(&m_pool, snapshotApiCallHandle, packet,
                                                             packetLen, commandBuffer, deviceMask);
                 }
@@ -7186,7 +7188,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 vkStream->write(&vkEnumeratePhysicalDeviceGroups_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkEnumeratePhysicalDeviceGroups(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkEnumeratePhysicalDeviceGroups_VkResult_return, instance,
@@ -7237,7 +7239,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkMemoryRequirements2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                               (VkMemoryRequirements2*)(pMemoryRequirements));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetImageMemoryRequirements2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo,
                         pMemoryRequirements);
@@ -7287,7 +7289,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkMemoryRequirements2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                               (VkMemoryRequirements2*)(pMemoryRequirements));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetBufferMemoryRequirements2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo,
                         pMemoryRequirements);
@@ -7369,7 +7371,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetImageSparseMemoryRequirements2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo,
                         pSparseMemoryRequirementCount, pSparseMemoryRequirements);
@@ -7405,7 +7407,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkPhysicalDeviceFeatures2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                   (VkPhysicalDeviceFeatures2*)(pFeatures));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceFeatures2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pFeatures);
@@ -7441,7 +7443,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkPhysicalDeviceProperties2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                     (VkPhysicalDeviceProperties2*)(pProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceProperties2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pProperties);
@@ -7481,7 +7483,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkFormatProperties2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                             (VkFormatProperties2*)(pFormatProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceFormatProperties2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice, format,
                         pFormatProperties);
@@ -7550,7 +7552,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetPhysicalDeviceImageFormatProperties2_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceImageFormatProperties2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetPhysicalDeviceImageFormatProperties2_VkResult_return, physicalDevice,
@@ -7623,7 +7625,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceQueueFamilyProperties2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pQueueFamilyPropertyCount, pQueueFamilyProperties);
@@ -7662,7 +7664,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPhysicalDeviceMemoryProperties2*)(pMemoryProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceMemoryProperties2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pMemoryProperties);
@@ -7738,7 +7740,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceSparseImageFormatProperties2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pFormatInfo, pPropertyCount, pProperties);
@@ -7771,7 +7773,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkTrimCommandPool(unboxed_device, commandPool, flags);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkTrimCommandPool(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, device, commandPool, flags);
                 }
@@ -7813,7 +7815,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->handleMapping()->mapHandles_VkQueue((VkQueue*)pQueue, 1);
                 vkStream->write((VkQueue*)pQueue, 8 * 1);
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceQueue2(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, device, pQueueInfo, pQueue);
                 }
@@ -7881,7 +7883,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkExternalBufferProperties*)(pExternalBufferProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceExternalBufferProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pExternalBufferInfo, pExternalBufferProperties);
@@ -7932,7 +7934,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkExternalFenceProperties*)(pExternalFenceProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceExternalFenceProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pExternalFenceInfo, pExternalFenceProperties);
@@ -7982,7 +7984,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkExternalSemaphoreProperties*)(pExternalSemaphoreProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceExternalSemaphoreProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pExternalSemaphoreInfo, pExternalSemaphoreProperties);
@@ -8030,7 +8032,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                           groupCountX, groupCountY, groupCountZ);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDispatchBase(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY, groupCountZ);
@@ -8102,7 +8104,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkCreateDescriptorUpdateTemplate_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateDescriptorUpdateTemplate(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateDescriptorUpdateTemplate_VkResult_return, device, pCreateInfo,
@@ -8151,7 +8153,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                                   pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyDescriptorUpdateTemplate(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_descriptorUpdateTemplate_preserve, pAllocator);
@@ -8197,7 +8199,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                           descriptorUpdateTemplate, pData);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkUpdateDescriptorSetWithTemplate(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, descriptorSet,
                         descriptorUpdateTemplate, pData);
@@ -8241,7 +8243,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkDescriptorSetLayoutSupport(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                      (VkDescriptorSetLayoutSupport*)(pSupport));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDescriptorSetLayoutSupport(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pCreateInfo,
                         pSupport);
@@ -8309,7 +8311,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateSamplerYcbcrConversion_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateSamplerYcbcrConversion(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateSamplerYcbcrConversion_VkResult_return, device, pCreateInfo,
@@ -8356,7 +8358,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         &m_pool, snapshotApiCallHandle, device, ycbcrConversion, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroySamplerYcbcrConversion(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_ycbcrConversion_preserve, pAllocator);
@@ -8397,7 +8399,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkResetQueryPool(unboxed_device, queryPool, firstQuery, queryCount);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkResetQueryPool(&m_pool, snapshotApiCallHandle, packet,
                                                           packetLen, device, queryPool, firstQuery,
                                                           queryCount);
@@ -8441,7 +8443,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((uint64_t*)pValue, sizeof(uint64_t));
                 vkStream->write(&vkGetSemaphoreCounterValue_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetSemaphoreCounterValue(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetSemaphoreCounterValue_VkResult_return, device, semaphore, pValue);
@@ -8482,7 +8484,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkWaitSemaphores_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkWaitSemaphores(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkWaitSemaphores_VkResult_return, device, pWaitInfo, timeout);
@@ -8516,7 +8518,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkSignalSemaphore_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkSignalSemaphore(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkSignalSemaphore_VkResult_return, device, pSignalInfo);
@@ -8554,7 +8556,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetBufferDeviceAddress_VkDeviceAddress_return,
                                 sizeof(VkDeviceAddress));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetBufferDeviceAddress(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetBufferDeviceAddress_VkDeviceAddress_return, device, pInfo);
@@ -8590,7 +8592,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkGetBufferOpaqueCaptureAddress_uint64_t_return, sizeof(uint64_t));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetBufferOpaqueCaptureAddress(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetBufferOpaqueCaptureAddress_uint64_t_return, device, pInfo);
@@ -8633,7 +8635,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetDeviceMemoryOpaqueCaptureAddress_uint64_t_return,
                                 sizeof(uint64_t));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceMemoryOpaqueCaptureAddress(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetDeviceMemoryOpaqueCaptureAddress_uint64_t_return, device, pInfo);
@@ -8683,7 +8685,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                countBufferOffset, maxDrawCount, stride);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDrawIndirectCount(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, buffer,
                         offset, countBuffer, countBufferOffset, maxDrawCount, stride);
@@ -8732,7 +8734,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                       stride);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDrawIndexedIndirectCount(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, buffer,
                         offset, countBuffer, countBufferOffset, maxDrawCount, stride);
@@ -8794,7 +8796,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateRenderPass2_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateRenderPass2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateRenderPass2_VkResult_return, device, pCreateInfo, pAllocator,
@@ -8833,7 +8835,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                       pRenderPassBegin, pSubpassBeginInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBeginRenderPass2(&m_pool, snapshotApiCallHandle,
                                                                packet, packetLen, commandBuffer,
                                                                pRenderPassBegin, pSubpassBeginInfo);
@@ -8874,7 +8876,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                           pSubpassEndInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdNextSubpass2(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, commandBuffer,
                                                            pSubpassBeginInfo, pSubpassEndInfo);
@@ -8908,7 +8910,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdEndRenderPass2(unboxed_commandBuffer, pSubpassEndInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdEndRenderPass2(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, commandBuffer,
                                                              pSubpassEndInfo);
@@ -8987,7 +8989,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetPhysicalDeviceToolProperties_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceToolProperties(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetPhysicalDeviceToolProperties_VkResult_return, physicalDevice,
@@ -9052,7 +9054,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreatePrivateDataSlot_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreatePrivateDataSlot(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreatePrivateDataSlot_VkResult_return, device, pCreateInfo, pAllocator,
@@ -9097,7 +9099,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                          privateDataSlot, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyPrivateDataSlot(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_privateDataSlot_preserve, pAllocator);
@@ -9142,7 +9144,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkSetPrivateData_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkSetPrivateData(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkSetPrivateData_VkResult_return, device, objectType, objectHandle,
@@ -9186,7 +9188,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write((uint64_t*)pData, sizeof(uint64_t));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPrivateData(&m_pool, snapshotApiCallHandle, packet,
                                                           packetLen, device, objectType,
                                                           objectHandle, privateDataSlot, pData);
@@ -9218,7 +9220,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                       pDependencyInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPipelineBarrier2(&m_pool, snapshotApiCallHandle,
                                                                packet, packetLen, commandBuffer,
                                                                pDependencyInfo);
@@ -9255,7 +9257,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdWriteTimestamp2(unboxed_commandBuffer, stage, queryPool, query);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdWriteTimestamp2(&m_pool, snapshotApiCallHandle,
                                                               packet, packetLen, commandBuffer,
                                                               stage, queryPool, query);
@@ -9299,7 +9301,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkQueueSubmit2_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueSubmit2(&m_pool, snapshotApiCallHandle, packet,
                                                         packetLen, vkQueueSubmit2_VkResult_return,
                                                         queue, submitCount, pSubmits, fence);
@@ -9333,7 +9335,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdCopyBuffer2(unboxed_commandBuffer, pCopyBufferInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyBuffer2(&m_pool, snapshotApiCallHandle, packet,
                                                           packetLen, commandBuffer,
                                                           pCopyBufferInfo);
@@ -9365,7 +9367,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                 pCopyImageInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyImage2(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, commandBuffer, pCopyImageInfo);
                 }
@@ -9398,7 +9400,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                         context);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyBufferToImage2(&m_pool, snapshotApiCallHandle,
                                                                  packet, packetLen, commandBuffer,
                                                                  pCopyBufferToImageInfo);
@@ -9431,7 +9433,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                         commandBuffer, pCopyImageToBufferInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyImageToBuffer2(&m_pool, snapshotApiCallHandle,
                                                                  packet, packetLen, commandBuffer,
                                                                  pCopyImageToBufferInfo);
@@ -9485,7 +9487,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkMemoryRequirements2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                               (VkMemoryRequirements2*)(pMemoryRequirements));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceBufferMemoryRequirements(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo,
                         pMemoryRequirements);
@@ -9539,7 +9541,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkMemoryRequirements2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                               (VkMemoryRequirements2*)(pMemoryRequirements));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceImageMemoryRequirements(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo,
                         pMemoryRequirements);
@@ -9624,7 +9626,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceImageSparseMemoryRequirements(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo,
                         pSparseMemoryRequirementCount, pSparseMemoryRequirements);
@@ -9662,7 +9664,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetEvent2(unboxed_commandBuffer, event, pDependencyInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetEvent2(&m_pool, snapshotApiCallHandle, packet,
                                                         packetLen, commandBuffer, event,
                                                         pDependencyInfo);
@@ -9696,7 +9698,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdResetEvent2(unboxed_commandBuffer, event, stageMask);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdResetEvent2(&m_pool, snapshotApiCallHandle, packet,
                                                           packetLen, commandBuffer, event,
                                                           stageMask);
@@ -9739,7 +9741,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                  eventCount, pEvents, pDependencyInfos);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdWaitEvents2(&m_pool, snapshotApiCallHandle, packet,
                                                           packetLen, commandBuffer, eventCount,
                                                           pEvents, pDependencyInfos);
@@ -9775,7 +9777,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdBlitImage2(unboxed_commandBuffer, pBlitImageInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBlitImage2(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, commandBuffer, pBlitImageInfo);
                 }
@@ -9808,7 +9810,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdResolveImage2(unboxed_commandBuffer, pResolveImageInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdResolveImage2(&m_pool, snapshotApiCallHandle, packet,
                                                             packetLen, commandBuffer,
                                                             pResolveImageInfo);
@@ -9840,7 +9842,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                     pRenderingInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBeginRendering(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, commandBuffer,
                                                              pRenderingInfo);
@@ -9868,7 +9870,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdEndRendering(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdEndRendering(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, commandBuffer);
                 }
@@ -9897,7 +9899,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetCullMode(unboxed_commandBuffer, cullMode);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetCullMode(&m_pool, snapshotApiCallHandle, packet,
                                                           packetLen, commandBuffer, cullMode);
                 }
@@ -9927,7 +9929,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetFrontFace(unboxed_commandBuffer, frontFace);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetFrontFace(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, commandBuffer, frontFace);
                 }
@@ -9957,7 +9959,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetPrimitiveTopology(unboxed_commandBuffer, primitiveTopology);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetPrimitiveTopology(&m_pool, snapshotApiCallHandle,
                                                                    packet, packetLen, commandBuffer,
                                                                    primitiveTopology);
@@ -9995,7 +9997,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetViewportWithCount(unboxed_commandBuffer, viewportCount, pViewports);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetViewportWithCount(&m_pool, snapshotApiCallHandle,
                                                                    packet, packetLen, commandBuffer,
                                                                    viewportCount, pViewports);
@@ -10032,7 +10034,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetScissorWithCount(unboxed_commandBuffer, scissorCount, pScissors);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetScissorWithCount(&m_pool, snapshotApiCallHandle,
                                                                   packet, packetLen, commandBuffer,
                                                                   scissorCount, pScissors);
@@ -10104,7 +10106,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                 pBuffers, pOffsets, pSizes, pStrides);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBindVertexBuffers2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides);
@@ -10135,7 +10137,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetDepthTestEnable(unboxed_commandBuffer, depthTestEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDepthTestEnable(&m_pool, snapshotApiCallHandle,
                                                                  packet, packetLen, commandBuffer,
                                                                  depthTestEnable);
@@ -10166,7 +10168,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetDepthWriteEnable(unboxed_commandBuffer, depthWriteEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDepthWriteEnable(&m_pool, snapshotApiCallHandle,
                                                                   packet, packetLen, commandBuffer,
                                                                   depthWriteEnable);
@@ -10197,7 +10199,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetDepthCompareOp(unboxed_commandBuffer, depthCompareOp);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDepthCompareOp(&m_pool, snapshotApiCallHandle,
                                                                 packet, packetLen, commandBuffer,
                                                                 depthCompareOp);
@@ -10228,7 +10230,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetDepthBoundsTestEnable(unboxed_commandBuffer, depthBoundsTestEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDepthBoundsTestEnable(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         depthBoundsTestEnable);
@@ -10259,7 +10261,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetStencilTestEnable(unboxed_commandBuffer, stencilTestEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetStencilTestEnable(&m_pool, snapshotApiCallHandle,
                                                                    packet, packetLen, commandBuffer,
                                                                    stencilTestEnable);
@@ -10302,7 +10304,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                           depthFailOp, compareOp);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetStencilOp(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, commandBuffer, faceMask,
                                                            failOp, passOp, depthFailOp, compareOp);
@@ -10334,7 +10336,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                         rasterizerDiscardEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetRasterizerDiscardEnable(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         rasterizerDiscardEnable);
@@ -10365,7 +10367,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetDepthBiasEnable(unboxed_commandBuffer, depthBiasEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDepthBiasEnable(&m_pool, snapshotApiCallHandle,
                                                                  packet, packetLen, commandBuffer,
                                                                  depthBiasEnable);
@@ -10397,7 +10399,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                        primitiveRestartEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetPrimitiveRestartEnable(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         primitiveRestartEnable);
@@ -10448,7 +10450,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 vkStream->write(&vkMapMemory2_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkMapMemory2(&m_pool, snapshotApiCallHandle, packet,
                                                       packetLen, vkMapMemory2_VkResult_return,
                                                       device, pMemoryMapInfo, ppData);
@@ -10484,7 +10486,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkUnmapMemory2_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkUnmapMemory2(&m_pool, snapshotApiCallHandle, packet,
                                                         packetLen, vkUnmapMemory2_VkResult_return,
                                                         device, pMemoryUnmapInfo);
@@ -10531,7 +10533,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkSubresourceLayout2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                              (VkSubresourceLayout2*)(pLayout));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceImageSubresourceLayout(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo, pLayout);
                 }
@@ -10575,7 +10577,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkSubresourceLayout2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                              (VkSubresourceLayout2*)(pLayout));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetImageSubresourceLayout2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, image,
                         pSubresource, pLayout);
@@ -10617,7 +10619,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkCopyMemoryToImage_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCopyMemoryToImage(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCopyMemoryToImage_VkResult_return, device, pCopyMemoryToImageInfo);
@@ -10668,7 +10670,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     (const VkCopyImageToMemoryInfo*)(pCopyImageToMemoryInfo));
                 vkStream->write(&vkCopyImageToMemory_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCopyImageToMemory(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCopyImageToMemory_VkResult_return, device, pCopyImageToMemoryInfo);
@@ -10706,7 +10708,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkCopyImageToImage_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCopyImageToImage(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCopyImageToImage_VkResult_return, device, pCopyImageToImageInfo);
@@ -10750,7 +10752,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkTransitionImageLayout_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkTransitionImageLayout(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkTransitionImageLayout_VkResult_return, device, transitionCount,
@@ -10804,7 +10806,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                set, descriptorWriteCount, pDescriptorWrites);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPushDescriptorSet(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pipelineBindPoint, layout, set, descriptorWriteCount, pDescriptorWrites);
@@ -10852,7 +10854,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         unboxed_commandBuffer, descriptorUpdateTemplate, layout, set, pData);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPushDescriptorSetWithTemplate(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         descriptorUpdateTemplate, layout, set, pData);
@@ -10887,7 +10889,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdBindDescriptorSets2(unboxed_commandBuffer, pBindDescriptorSetsInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBindDescriptorSets2(&m_pool, snapshotApiCallHandle,
                                                                   packet, packetLen, commandBuffer,
                                                                   pBindDescriptorSetsInfo);
@@ -10921,7 +10923,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdPushConstants2(unboxed_commandBuffer, pPushConstantsInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPushConstants2(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, commandBuffer,
                                                              pPushConstantsInfo);
@@ -10956,7 +10958,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdPushDescriptorSet2(unboxed_commandBuffer, pPushDescriptorSetInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPushDescriptorSet2(&m_pool, snapshotApiCallHandle,
                                                                  packet, packetLen, commandBuffer,
                                                                  pPushDescriptorSetInfo);
@@ -10994,7 +10996,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                             pPushDescriptorSetWithTemplateInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPushDescriptorSetWithTemplate2(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pPushDescriptorSetWithTemplateInfo);
@@ -11031,7 +11033,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                             lineStipplePattern);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetLineStipple(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, commandBuffer,
                                                              lineStippleFactor, lineStipplePattern);
@@ -11072,7 +11074,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                               indexType);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBindIndexBuffer2(&m_pool, snapshotApiCallHandle,
                                                                packet, packetLen, commandBuffer,
                                                                buffer, offset, size, indexType);
@@ -11116,7 +11118,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkExtent2D(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                    (VkExtent2D*)(pGranularity));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetRenderingAreaGranularity(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         pRenderingAreaInfo, pGranularity);
@@ -11152,7 +11154,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetRenderingAttachmentLocations(unboxed_commandBuffer, pLocationInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetRenderingAttachmentLocations(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pLocationInfo);
@@ -11190,7 +11192,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                                 pInputAttachmentIndexInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetRenderingInputAttachmentIndices(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pInputAttachmentIndexInfo);
@@ -11257,7 +11259,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateSwapchainKHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateSwapchainKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateSwapchainKHR_VkResult_return, device, pCreateInfo, pAllocator,
@@ -11301,7 +11303,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkDestroySwapchainKHR(unboxed_device, swapchain, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroySwapchainKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_swapchain_preserve, pAllocator);
@@ -11374,7 +11376,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 vkStream->write(&vkGetSwapchainImagesKHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetSwapchainImagesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetSwapchainImagesKHR_VkResult_return, device, swapchain,
@@ -11429,7 +11431,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((uint32_t*)pImageIndex, sizeof(uint32_t));
                 vkStream->write(&vkAcquireNextImageKHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkAcquireNextImageKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkAcquireNextImageKHR_VkResult_return, device, swapchain, timeout,
@@ -11466,7 +11468,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkQueuePresentKHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueuePresentKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkQueuePresentKHR_VkResult_return, queue, pPresentInfo);
@@ -11516,7 +11518,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetDeviceGroupPresentCapabilitiesKHR_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceGroupPresentCapabilitiesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetDeviceGroupPresentCapabilitiesKHR_VkResult_return, device,
@@ -11575,7 +11577,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetDeviceGroupSurfacePresentModesKHR_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceGroupSurfacePresentModesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetDeviceGroupSurfacePresentModesKHR_VkResult_return, device, surface,
@@ -11654,7 +11656,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetPhysicalDevicePresentRectanglesKHR_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDevicePresentRectanglesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetPhysicalDevicePresentRectanglesKHR_VkResult_return, physicalDevice,
@@ -11701,7 +11703,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((uint32_t*)pImageIndex, sizeof(uint32_t));
                 vkStream->write(&vkAcquireNextImage2KHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkAcquireNextImage2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkAcquireNextImage2KHR_VkResult_return, device, pAcquireInfo, pImageIndex);
@@ -11735,7 +11737,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                        commandBuffer, pRenderingInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBeginRenderingKHR(&m_pool, snapshotApiCallHandle,
                                                                 packet, packetLen, commandBuffer,
                                                                 pRenderingInfo);
@@ -11763,7 +11765,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdEndRenderingKHR(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdEndRenderingKHR(&m_pool, snapshotApiCallHandle,
                                                               packet, packetLen, commandBuffer);
                 }
@@ -11800,7 +11802,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkPhysicalDeviceFeatures2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                   (VkPhysicalDeviceFeatures2*)(pFeatures));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceFeatures2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pFeatures);
@@ -11837,7 +11839,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkPhysicalDeviceProperties2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                     (VkPhysicalDeviceProperties2*)(pProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceProperties2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pProperties);
@@ -11877,7 +11879,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkFormatProperties2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                             (VkFormatProperties2*)(pFormatProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceFormatProperties2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice, format,
                         pFormatProperties);
@@ -11946,7 +11948,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetPhysicalDeviceImageFormatProperties2KHR_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceImageFormatProperties2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetPhysicalDeviceImageFormatProperties2KHR_VkResult_return,
@@ -12021,7 +12023,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceQueueFamilyProperties2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pQueueFamilyPropertyCount, pQueueFamilyProperties);
@@ -12060,7 +12062,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkPhysicalDeviceMemoryProperties2*)(pMemoryProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceMemoryProperties2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pMemoryProperties);
@@ -12137,7 +12139,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceSparseImageFormatProperties2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pFormatInfo, pPropertyCount, pProperties);
@@ -12187,7 +12189,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((VkPeerMemoryFeatureFlags*)pPeerMemoryFeatures,
                                 sizeof(VkPeerMemoryFeatureFlags));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceGroupPeerMemoryFeaturesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, heapIndex,
                         localDeviceIndex, remoteDeviceIndex, pPeerMemoryFeatures);
@@ -12218,7 +12220,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetDeviceMaskKHR(unboxed_commandBuffer, deviceMask);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDeviceMaskKHR(&m_pool, snapshotApiCallHandle,
                                                                packet, packetLen, commandBuffer,
                                                                deviceMask);
@@ -12264,7 +12266,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                              baseGroupZ, groupCountX, groupCountY, groupCountZ);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDispatchBaseKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY, groupCountZ);
@@ -12299,7 +12301,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkTrimCommandPoolKHR(unboxed_device, commandPool, flags);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkTrimCommandPoolKHR(&m_pool, snapshotApiCallHandle,
                                                               packet, packetLen, device,
                                                               commandPool, flags);
@@ -12381,7 +12383,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkEnumeratePhysicalDeviceGroupsKHR_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkEnumeratePhysicalDeviceGroupsKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkEnumeratePhysicalDeviceGroupsKHR_VkResult_return, instance,
@@ -12453,7 +12455,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkExternalBufferProperties*)(pExternalBufferProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceExternalBufferPropertiesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pExternalBufferInfo, pExternalBufferProperties);
@@ -12506,7 +12508,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkExternalSemaphoreProperties*)(pExternalSemaphoreProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pExternalSemaphoreInfo, pExternalSemaphoreProperties);
@@ -12546,7 +12548,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkImportSemaphoreFdKHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkImportSemaphoreFdKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkImportSemaphoreFdKHR_VkResult_return, device, pImportSemaphoreFdInfo);
@@ -12589,7 +12591,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((int*)pFd, sizeof(int));
                 vkStream->write(&vkGetSemaphoreFdKHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetSemaphoreFdKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetSemaphoreFdKHR_VkResult_return, device, pGetFdInfo, pFd);
@@ -12642,7 +12644,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                   set, descriptorWriteCount, pDescriptorWrites);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPushDescriptorSetKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pipelineBindPoint, layout, set, descriptorWriteCount, pDescriptorWrites);
@@ -12690,7 +12692,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         unboxed_commandBuffer, descriptorUpdateTemplate, layout, set, pData);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPushDescriptorSetWithTemplateKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         descriptorUpdateTemplate, layout, set, pData);
@@ -12764,7 +12766,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkCreateDescriptorUpdateTemplateKHR_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateDescriptorUpdateTemplateKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateDescriptorUpdateTemplateKHR_VkResult_return, device, pCreateInfo,
@@ -12814,7 +12816,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyDescriptorUpdateTemplateKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_descriptorUpdateTemplate_preserve, pAllocator);
@@ -12860,7 +12862,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                              descriptorUpdateTemplate, pData);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkUpdateDescriptorSetWithTemplateKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, descriptorSet,
                         descriptorUpdateTemplate, pData);
@@ -12924,7 +12926,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateRenderPass2KHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateRenderPass2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateRenderPass2KHR_VkResult_return, device, pCreateInfo, pAllocator,
@@ -12964,7 +12966,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                          pSubpassBeginInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBeginRenderPass2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pRenderPassBegin, pSubpassBeginInfo);
@@ -13005,7 +13007,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                              pSubpassEndInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdNextSubpass2KHR(&m_pool, snapshotApiCallHandle,
                                                               packet, packetLen, commandBuffer,
                                                               pSubpassBeginInfo, pSubpassEndInfo);
@@ -13039,7 +13041,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdEndRenderPass2KHR(unboxed_commandBuffer, pSubpassEndInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdEndRenderPass2KHR(&m_pool, snapshotApiCallHandle,
                                                                 packet, packetLen, commandBuffer,
                                                                 pSubpassEndInfo);
@@ -13092,7 +13094,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                     (VkExternalFenceProperties*)(pExternalFenceProperties));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceExternalFencePropertiesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, physicalDevice,
                         pExternalFenceInfo, pExternalFenceProperties);
@@ -13134,7 +13136,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkImportFenceFdKHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkImportFenceFdKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkImportFenceFdKHR_VkResult_return, device, pImportFenceFdInfo);
@@ -13179,7 +13181,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((int*)pFd, sizeof(int));
                 vkStream->write(&vkGetFenceFdKHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetFenceFdKHR(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, vkGetFenceFdKHR_VkResult_return,
                                                          device, pGetFdInfo, pFd);
@@ -13231,7 +13233,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkMemoryRequirements2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                               (VkMemoryRequirements2*)(pMemoryRequirements));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetImageMemoryRequirements2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo,
                         pMemoryRequirements);
@@ -13281,7 +13283,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkMemoryRequirements2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                               (VkMemoryRequirements2*)(pMemoryRequirements));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetBufferMemoryRequirements2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo,
                         pMemoryRequirements);
@@ -13363,7 +13365,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetImageSparseMemoryRequirements2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo,
                         pSparseMemoryRequirementCount, pSparseMemoryRequirements);
@@ -13434,7 +13436,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkCreateSamplerYcbcrConversionKHR_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateSamplerYcbcrConversionKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateSamplerYcbcrConversionKHR_VkResult_return, device, pCreateInfo,
@@ -13481,7 +13483,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         &m_pool, snapshotApiCallHandle, device, ycbcrConversion, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroySamplerYcbcrConversionKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_ycbcrConversion_preserve, pAllocator);
@@ -13535,7 +13537,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkBindBufferMemory2KHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkBindBufferMemory2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkBindBufferMemory2KHR_VkResult_return, device, bindInfoCount, pBindInfos);
@@ -13584,7 +13586,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkBindImageMemory2KHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkBindImageMemory2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkBindImageMemory2KHR_VkResult_return, device, bindInfoCount, pBindInfos);
@@ -13630,7 +13632,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkDescriptorSetLayoutSupport(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                      (VkDescriptorSetLayoutSupport*)(pSupport));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDescriptorSetLayoutSupportKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pCreateInfo,
                         pSupport);
@@ -13681,7 +13683,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                   stride);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDrawIndirectCountKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, buffer,
                         offset, countBuffer, countBufferOffset, maxDrawCount, stride);
@@ -13730,7 +13732,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                          maxDrawCount, stride);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDrawIndexedIndirectCountKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, buffer,
                         offset, countBuffer, countBufferOffset, maxDrawCount, stride);
@@ -13777,7 +13779,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((uint64_t*)pValue, sizeof(uint64_t));
                 vkStream->write(&vkGetSemaphoreCounterValueKHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetSemaphoreCounterValueKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetSemaphoreCounterValueKHR_VkResult_return, device, semaphore, pValue);
@@ -13820,7 +13822,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkWaitSemaphoresKHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkWaitSemaphoresKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkWaitSemaphoresKHR_VkResult_return, device, pWaitInfo, timeout);
@@ -13856,7 +13858,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkSignalSemaphoreKHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkSignalSemaphoreKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkSignalSemaphoreKHR_VkResult_return, device, pSignalInfo);
@@ -13895,7 +13897,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                                 pLocationInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetRenderingAttachmentLocationsKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pLocationInfo);
@@ -13933,7 +13935,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                                    pInputAttachmentIndexInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetRenderingInputAttachmentIndicesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pInputAttachmentIndexInfo);
@@ -13973,7 +13975,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetBufferDeviceAddressKHR_VkDeviceAddress_return,
                                 sizeof(VkDeviceAddress));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetBufferDeviceAddressKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetBufferDeviceAddressKHR_VkDeviceAddress_return, device, pInfo);
@@ -14011,7 +14013,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetBufferOpaqueCaptureAddressKHR_uint64_t_return,
                                 sizeof(uint64_t));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetBufferOpaqueCaptureAddressKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetBufferOpaqueCaptureAddressKHR_uint64_t_return, device, pInfo);
@@ -14054,7 +14056,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetDeviceMemoryOpaqueCaptureAddressKHR_uint64_t_return,
                                 sizeof(uint64_t));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceMemoryOpaqueCaptureAddressKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetDeviceMemoryOpaqueCaptureAddressKHR_uint64_t_return, device, pInfo);
@@ -14139,7 +14141,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetPipelineExecutablePropertiesKHR_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPipelineExecutablePropertiesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetPipelineExecutablePropertiesKHR_VkResult_return, device, pPipelineInfo,
@@ -14224,7 +14226,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetPipelineExecutableStatisticsKHR_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPipelineExecutableStatisticsKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetPipelineExecutableStatisticsKHR_VkResult_return, device,
@@ -14317,7 +14319,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetPipelineExecutableInternalRepresentationsKHR_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPipelineExecutableInternalRepresentationsKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetPipelineExecutableInternalRepresentationsKHR_VkResult_return, device,
@@ -14370,7 +14372,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 vkStream->write(&vkMapMemory2KHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkMapMemory2KHR(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, vkMapMemory2KHR_VkResult_return,
                                                          device, pMemoryMapInfo, ppData);
@@ -14407,7 +14409,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkUnmapMemory2KHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkUnmapMemory2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkUnmapMemory2KHR_VkResult_return, device, pMemoryUnmapInfo);
@@ -14446,7 +14448,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetEvent2KHR(unboxed_commandBuffer, event, pDependencyInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetEvent2KHR(&m_pool, snapshotApiCallHandle, packet,
                                                            packetLen, commandBuffer, event,
                                                            pDependencyInfo);
@@ -14480,7 +14482,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdResetEvent2KHR(unboxed_commandBuffer, event, stageMask);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdResetEvent2KHR(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, commandBuffer, event,
                                                              stageMask);
@@ -14523,7 +14525,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                     eventCount, pEvents, pDependencyInfos);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdWaitEvents2KHR(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, commandBuffer, eventCount,
                                                              pEvents, pDependencyInfos);
@@ -14555,7 +14557,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                          commandBuffer, pDependencyInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPipelineBarrier2KHR(&m_pool, snapshotApiCallHandle,
                                                                   packet, packetLen, commandBuffer,
                                                                   pDependencyInfo);
@@ -14592,7 +14594,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdWriteTimestamp2KHR(unboxed_commandBuffer, stage, queryPool, query);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdWriteTimestamp2KHR(&m_pool, snapshotApiCallHandle,
                                                                  packet, packetLen, commandBuffer,
                                                                  stage, queryPool, query);
@@ -14637,7 +14639,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkQueueSubmit2KHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueSubmit2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkQueueSubmit2KHR_VkResult_return, queue, submitCount, pSubmits, fence);
@@ -14673,7 +14675,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdCopyBuffer2KHR(unboxed_commandBuffer, pCopyBufferInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyBuffer2KHR(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, commandBuffer,
                                                              pCopyBufferInfo);
@@ -14705,7 +14707,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                    pCopyImageInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyImage2KHR(&m_pool, snapshotApiCallHandle, packet,
                                                             packetLen, commandBuffer,
                                                             pCopyImageInfo);
@@ -14739,7 +14741,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                            context);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyBufferToImage2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pCopyBufferToImageInfo);
@@ -14772,7 +14774,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                            commandBuffer, pCopyImageToBufferInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdCopyImageToBuffer2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pCopyImageToBufferInfo);
@@ -14806,7 +14808,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdBlitImage2KHR(unboxed_commandBuffer, pBlitImageInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBlitImage2KHR(&m_pool, snapshotApiCallHandle, packet,
                                                             packetLen, commandBuffer,
                                                             pBlitImageInfo);
@@ -14840,7 +14842,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdResolveImage2KHR(unboxed_commandBuffer, pResolveImageInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdResolveImage2KHR(&m_pool, snapshotApiCallHandle,
                                                                packet, packetLen, commandBuffer,
                                                                pResolveImageInfo);
@@ -14897,7 +14899,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkMemoryRequirements2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                               (VkMemoryRequirements2*)(pMemoryRequirements));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceBufferMemoryRequirementsKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo,
                         pMemoryRequirements);
@@ -14952,7 +14954,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkMemoryRequirements2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                               (VkMemoryRequirements2*)(pMemoryRequirements));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceImageMemoryRequirementsKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo,
                         pMemoryRequirements);
@@ -15037,7 +15039,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceImageSparseMemoryRequirementsKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo,
                         pSparseMemoryRequirementCount, pSparseMemoryRequirements);
@@ -15081,7 +15083,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                  indexType);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBindIndexBuffer2KHR(&m_pool, snapshotApiCallHandle,
                                                                   packet, packetLen, commandBuffer,
                                                                   buffer, offset, size, indexType);
@@ -15125,7 +15127,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkExtent2D(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                    (VkExtent2D*)(pGranularity));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetRenderingAreaGranularityKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         pRenderingAreaInfo, pGranularity);
@@ -15173,7 +15175,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkSubresourceLayout2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                              (VkSubresourceLayout2*)(pLayout));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetDeviceImageSubresourceLayoutKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pInfo, pLayout);
                 }
@@ -15218,7 +15220,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkSubresourceLayout2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                              (VkSubresourceLayout2*)(pLayout));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetImageSubresourceLayout2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, image,
                         pSubresource, pLayout);
@@ -15260,7 +15262,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkReleaseSwapchainImagesKHR_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkReleaseSwapchainImagesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkReleaseSwapchainImagesKHR_VkResult_return, device, pReleaseInfo);
@@ -15343,7 +15345,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_VkResult_return,
@@ -15381,7 +15383,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                lineStipplePattern);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetLineStippleKHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         lineStippleFactor, lineStipplePattern);
@@ -15418,7 +15420,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdBindDescriptorSets2KHR(unboxed_commandBuffer, pBindDescriptorSetsInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBindDescriptorSets2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pBindDescriptorSetsInfo);
@@ -15452,7 +15454,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdPushConstants2KHR(unboxed_commandBuffer, pPushConstantsInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPushConstants2KHR(&m_pool, snapshotApiCallHandle,
                                                                 packet, packetLen, commandBuffer,
                                                                 pPushConstantsInfo);
@@ -15487,7 +15489,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdPushDescriptorSet2KHR(unboxed_commandBuffer, pPushDescriptorSetInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPushDescriptorSet2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pPushDescriptorSetInfo);
@@ -15525,7 +15527,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                                pPushDescriptorSetWithTemplateInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdPushDescriptorSetWithTemplate2KHR(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pPushDescriptorSetWithTemplateInfo);
@@ -15563,7 +15565,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                             pSetDescriptorBufferOffsetsInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDescriptorBufferOffsets2EXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pSetDescriptorBufferOffsetsInfo);
@@ -15603,7 +15605,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         unboxed_commandBuffer, pBindDescriptorBufferEmbeddedSamplersInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pBindDescriptorBufferEmbeddedSamplersInfo);
@@ -15653,7 +15655,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetSwapchainGrallocUsageANDROID_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetSwapchainGrallocUsageANDROID(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetSwapchainGrallocUsageANDROID_VkResult_return, device, format,
@@ -15700,7 +15702,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkAcquireImageANDROID_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkAcquireImageANDROID(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkAcquireImageANDROID_VkResult_return, device, image, nativeFenceFd,
@@ -15762,7 +15764,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkQueueSignalReleaseImageANDROID_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueSignalReleaseImageANDROID(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkQueueSignalReleaseImageANDROID_VkResult_return, queue, waitSemaphoreCount,
@@ -15822,7 +15824,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetSwapchainGrallocUsage2ANDROID_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetSwapchainGrallocUsage2ANDROID(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetSwapchainGrallocUsage2ANDROID_VkResult_return, device, format,
@@ -15896,7 +15898,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateDebugReportCallbackEXT_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateDebugReportCallbackEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateDebugReportCallbackEXT_VkResult_return, instance, pCreateInfo,
@@ -15942,7 +15944,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkDestroyDebugReportCallbackEXT(unboxed_instance, callback, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyDebugReportCallbackEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, instance,
                         boxed_callback_preserve, pAllocator);
@@ -15992,7 +15994,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                 location, messageCode, pLayerPrefix, pMessage);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDebugReportMessageEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, instance, flags,
                         objectType, object, location, messageCode, pLayerPrefix, pMessage);
@@ -16054,7 +16056,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                              pSizes);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBindTransformFeedbackBuffersEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         firstBinding, bindingCount, pBuffers, pOffsets, pSizes);
@@ -16114,7 +16116,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                        pCounterBufferOffsets);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBeginTransformFeedbackEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         firstCounterBuffer, counterBufferCount, pCounterBuffers,
@@ -16175,7 +16177,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                      pCounterBufferOffsets);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdEndTransformFeedbackEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         firstCounterBuffer, counterBufferCount, pCounterBuffers,
@@ -16218,7 +16220,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                   index);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBeginQueryIndexedEXT(&m_pool, snapshotApiCallHandle,
                                                                    packet, packetLen, commandBuffer,
                                                                    queryPool, query, flags, index);
@@ -16255,7 +16257,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdEndQueryIndexedEXT(unboxed_commandBuffer, queryPool, query, index);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdEndQueryIndexedEXT(&m_pool, snapshotApiCallHandle,
                                                                  packet, packetLen, commandBuffer,
                                                                  queryPool, query, index);
@@ -16303,7 +16305,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         counterBufferOffset, counterOffset, vertexStride);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdDrawIndirectByteCountEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         instanceCount, firstInstance, counterBuffer, counterBufferOffset,
@@ -16345,7 +16347,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkSetDebugUtilsObjectNameEXT_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkSetDebugUtilsObjectNameEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkSetDebugUtilsObjectNameEXT_VkResult_return, device, pNameInfo);
@@ -16383,7 +16385,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkSetDebugUtilsObjectTagEXT_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkSetDebugUtilsObjectTagEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkSetDebugUtilsObjectTagEXT_VkResult_return, device, pTagInfo);
@@ -16416,7 +16418,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkQueueBeginDebugUtilsLabelEXT(unboxed_queue, pLabelInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueBeginDebugUtilsLabelEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, queue, pLabelInfo);
                 }
@@ -16442,7 +16444,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkQueueEndDebugUtilsLabelEXT(unboxed_queue);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueEndDebugUtilsLabelEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, queue);
                 }
@@ -16474,7 +16476,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkQueueInsertDebugUtilsLabelEXT(unboxed_queue, pLabelInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueInsertDebugUtilsLabelEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, queue, pLabelInfo);
                 }
@@ -16507,7 +16509,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdBeginDebugUtilsLabelEXT(unboxed_commandBuffer, pLabelInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBeginDebugUtilsLabelEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pLabelInfo);
@@ -16535,7 +16537,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdEndDebugUtilsLabelEXT(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdEndDebugUtilsLabelEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer);
                 }
@@ -16568,7 +16570,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdInsertDebugUtilsLabelEXT(unboxed_commandBuffer, pLabelInfo);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdInsertDebugUtilsLabelEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pLabelInfo);
@@ -16638,7 +16640,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreateDebugUtilsMessengerEXT_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateDebugUtilsMessengerEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateDebugUtilsMessengerEXT_VkResult_return, instance, pCreateInfo,
@@ -16684,7 +16686,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkDestroyDebugUtilsMessengerEXT(unboxed_instance, messenger, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyDebugUtilsMessengerEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, instance,
                         boxed_messenger_preserve, pAllocator);
@@ -16728,7 +16730,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                      messageTypes, pCallbackData);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkSubmitDebugUtilsMessageEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, instance,
                         messageSeverity, messageTypes, pCallbackData);
@@ -16783,7 +16785,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetImageDrmFormatModifierPropertiesEXT_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetImageDrmFormatModifierPropertiesEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetImageDrmFormatModifierPropertiesEXT_VkResult_return, device, image,
@@ -16851,7 +16853,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetMemoryHostPointerPropertiesEXT_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetMemoryHostPointerPropertiesEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetMemoryHostPointerPropertiesEXT_VkResult_return, device, handleType,
@@ -16932,7 +16934,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetPhysicalDeviceToolPropertiesEXT_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPhysicalDeviceToolPropertiesEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetPhysicalDeviceToolPropertiesEXT_VkResult_return, physicalDevice,
@@ -16970,7 +16972,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                lineStipplePattern);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetLineStippleEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         lineStippleFactor, lineStipplePattern);
@@ -17008,7 +17010,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkResetQueryPoolEXT(unboxed_device, queryPool, firstQuery, queryCount);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkResetQueryPoolEXT(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, device, queryPool,
                                                              firstQuery, queryCount);
@@ -17040,7 +17042,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetCullModeEXT(unboxed_commandBuffer, cullMode);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetCullModeEXT(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, commandBuffer, cullMode);
                 }
@@ -17070,7 +17072,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetFrontFaceEXT(unboxed_commandBuffer, frontFace);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetFrontFaceEXT(&m_pool, snapshotApiCallHandle,
                                                               packet, packetLen, commandBuffer,
                                                               frontFace);
@@ -17101,7 +17103,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetPrimitiveTopologyEXT(unboxed_commandBuffer, primitiveTopology);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetPrimitiveTopologyEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         primitiveTopology);
@@ -17140,7 +17142,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                      pViewports);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetViewportWithCountEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         viewportCount, pViewports);
@@ -17178,7 +17180,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetScissorWithCountEXT(unboxed_commandBuffer, scissorCount, pScissors);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetScissorWithCountEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         scissorCount, pScissors);
@@ -17251,7 +17253,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                    pStrides);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdBindVertexBuffers2EXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides);
@@ -17282,7 +17284,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetDepthTestEnableEXT(unboxed_commandBuffer, depthTestEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDepthTestEnableEXT(&m_pool, snapshotApiCallHandle,
                                                                     packet, packetLen,
                                                                     commandBuffer, depthTestEnable);
@@ -17313,7 +17315,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetDepthWriteEnableEXT(unboxed_commandBuffer, depthWriteEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDepthWriteEnableEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         depthWriteEnable);
@@ -17344,7 +17346,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetDepthCompareOpEXT(unboxed_commandBuffer, depthCompareOp);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDepthCompareOpEXT(&m_pool, snapshotApiCallHandle,
                                                                    packet, packetLen, commandBuffer,
                                                                    depthCompareOp);
@@ -17377,7 +17379,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                          depthBoundsTestEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDepthBoundsTestEnableEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         depthBoundsTestEnable);
@@ -17408,7 +17410,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetStencilTestEnableEXT(unboxed_commandBuffer, stencilTestEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetStencilTestEnableEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         stencilTestEnable);
@@ -17451,7 +17453,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                              depthFailOp, compareOp);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetStencilOpEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, faceMask,
                         failOp, passOp, depthFailOp, compareOp);
@@ -17495,7 +17497,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkCopyMemoryToImageEXT_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCopyMemoryToImageEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCopyMemoryToImageEXT_VkResult_return, device, pCopyMemoryToImageInfo);
@@ -17546,7 +17548,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     (const VkCopyImageToMemoryInfo*)(pCopyImageToMemoryInfo));
                 vkStream->write(&vkCopyImageToMemoryEXT_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCopyImageToMemoryEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCopyImageToMemoryEXT_VkResult_return, device, pCopyImageToMemoryInfo);
@@ -17584,7 +17586,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkCopyImageToImageEXT_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCopyImageToImageEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCopyImageToImageEXT_VkResult_return, device, pCopyImageToImageInfo);
@@ -17629,7 +17631,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkTransitionImageLayoutEXT_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkTransitionImageLayoutEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkTransitionImageLayoutEXT_VkResult_return, device, transitionCount,
@@ -17676,7 +17678,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 marshal_VkSubresourceLayout2(vkStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                              (VkSubresourceLayout2*)(pLayout));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetImageSubresourceLayout2EXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, image,
                         pSubresource, pLayout);
@@ -17718,7 +17720,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkReleaseSwapchainImagesEXT_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkReleaseSwapchainImagesEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkReleaseSwapchainImagesEXT_VkResult_return, device, pReleaseInfo);
@@ -17785,7 +17787,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreatePrivateDataSlotEXT_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreatePrivateDataSlotEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreatePrivateDataSlotEXT_VkResult_return, device, pCreateInfo, pAllocator,
@@ -17830,7 +17832,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                             privateDataSlot, pAllocator);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkDestroyPrivateDataSlotEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device,
                         boxed_privateDataSlot_preserve, pAllocator);
@@ -17875,7 +17877,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkSetPrivateDataEXT_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkSetPrivateDataEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkSetPrivateDataEXT_VkResult_return, device, objectType, objectHandle,
@@ -17920,7 +17922,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write((uint64_t*)pData, sizeof(uint64_t));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetPrivateDataEXT(&m_pool, snapshotApiCallHandle, packet,
                                                              packetLen, device, objectType,
                                                              objectHandle, privateDataSlot, pData);
@@ -17953,7 +17955,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetPatchControlPointsEXT(unboxed_commandBuffer, patchControlPoints);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetPatchControlPointsEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         patchControlPoints);
@@ -17986,7 +17988,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                            rasterizerDiscardEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetRasterizerDiscardEnableEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         rasterizerDiscardEnable);
@@ -18017,7 +18019,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetDepthBiasEnableEXT(unboxed_commandBuffer, depthBiasEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetDepthBiasEnableEXT(&m_pool, snapshotApiCallHandle,
                                                                     packet, packetLen,
                                                                     commandBuffer, depthBiasEnable);
@@ -18047,7 +18049,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdSetLogicOpEXT(unboxed_commandBuffer, logicOp);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetLogicOpEXT(&m_pool, snapshotApiCallHandle, packet,
                                                             packetLen, commandBuffer, logicOp);
                 }
@@ -18079,7 +18081,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                           primitiveRestartEnable);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetPrimitiveRestartEnableEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         primitiveRestartEnable);
@@ -18122,7 +18124,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                     pColorWriteEnables);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCmdSetColorWriteEnableEXT(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         attachmentCount, pColorWriteEnables);
@@ -18176,7 +18178,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkMapMemoryIntoAddressSpaceGOOGLE_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkMapMemoryIntoAddressSpaceGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkMapMemoryIntoAddressSpaceGOOGLE_VkResult_return, device, memory,
@@ -18298,7 +18300,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         pImageInfos, pBufferInfos, pBufferViews);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkUpdateDescriptorSetWithTemplateSizedGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, descriptorSet,
                         descriptorUpdateTemplate, imageInfoCount, bufferInfoCount, bufferViewCount,
@@ -18332,7 +18334,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                                 commandBuffer, pBeginInfo, context);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkBeginCommandBufferAsyncGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         pBeginInfo);
@@ -18358,7 +18360,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                               commandBuffer, context);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkEndCommandBufferAsyncGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer);
                 }
@@ -18386,7 +18388,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                                 commandBuffer, flags);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkResetCommandBufferAsyncGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer, flags);
                 }
@@ -18418,7 +18420,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                               sequenceNumber);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCommandBufferHostSyncGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, commandBuffer,
                         needHostSync, sequenceNumber);
@@ -18505,7 +18507,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkCreateImageWithRequirementsGOOGLE_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateImageWithRequirementsGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateImageWithRequirementsGOOGLE_VkResult_return, device, pCreateInfo,
@@ -18593,7 +18595,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkCreateBufferWithRequirementsGOOGLE_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCreateBufferWithRequirementsGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkCreateBufferWithRequirementsGOOGLE_VkResult_return, device, pCreateInfo,
@@ -18675,7 +18677,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write(&vkGetMemoryHostAddressInfoGOOGLE_VkResult_return,
                                 sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetMemoryHostAddressInfoGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetMemoryHostAddressInfoGOOGLE_VkResult_return, device, memory, pAddress,
@@ -18723,7 +18725,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkFreeMemorySyncGOOGLE_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkFreeMemorySyncGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkFreeMemorySyncGOOGLE_VkResult_return, device, boxed_memory_preserve,
@@ -18757,7 +18759,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                       needHostSync, sequenceNumber);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueHostSyncGOOGLE(&m_pool, snapshotApiCallHandle,
                                                                packet, packetLen, queue,
                                                                needHostSync, sequenceNumber);
@@ -18796,7 +18798,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                          submitCount, pSubmits, fence);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueSubmitAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
                                                                   packet, packetLen, queue,
                                                                   submitCount, pSubmits, fence);
@@ -18821,7 +18823,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     m_state->on_vkQueueWaitIdleAsyncGOOGLE(&m_pool, snapshotApiCallHandle, queue);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueWaitIdleAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
                                                                     packet, packetLen, queue);
                 }
@@ -18867,7 +18869,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                              bindInfoCount, pBindInfo, fence);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueBindSparseAsyncGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, queue, bindInfoCount,
                         pBindInfo, fence);
@@ -18910,7 +18912,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((VkDeviceSize*)pOffset, sizeof(VkDeviceSize));
                 vkStream->write((VkDeviceSize*)pRowPitchAlignment, sizeof(VkDeviceSize));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetLinearImageLayoutGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, format, pOffset,
                         pRowPitchAlignment);
@@ -18962,7 +18964,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->write((VkDeviceSize*)pOffset, sizeof(VkDeviceSize));
                 vkStream->write((VkDeviceSize*)pRowPitchAlignment, sizeof(VkDeviceSize));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetLinearImageLayout2GOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, pCreateInfo,
                         pOffset, pRowPitchAlignment);
@@ -19003,7 +19005,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                            commandBuffer, dataSize, pData, context);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueFlushCommandsGOOGLE(&m_pool, snapshotApiCallHandle,
                                                                     packet, packetLen, queue,
                                                                     commandBuffer, dataSize, pData);
@@ -19101,7 +19103,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         pPendingDescriptorWrites);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueCommitDescriptorSetUpdatesGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, queue,
                         descriptorPoolCount, pDescriptorPools, descriptorSetCount, pSetLayouts,
@@ -19160,7 +19162,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vkStream->write((uint64_t*)pPoolIds, (*pPoolIdCount) * sizeof(uint64_t));
                 }
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkCollectDescriptorPoolIdsGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, descriptorPool,
                         pPoolIdCount, pPoolIds);
@@ -19206,7 +19208,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         image);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueSignalReleaseImageANDROIDAsyncGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, queue,
                         waitSemaphoreCount, pWaitSemaphores, image);
@@ -19247,7 +19249,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         dataOffset, dataSize, context);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueFlushCommandsFromAuxMemoryGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, queue, commandBuffer,
                         deviceMemory, dataOffset, dataSize);
@@ -19281,7 +19283,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkGetBlobGOOGLE_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetBlobGOOGLE(&m_pool, snapshotApiCallHandle, packet,
                                                          packetLen, vkGetBlobGOOGLE_VkResult_return,
                                                          device, memory);
@@ -19418,7 +19420,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         pInlineUniformBlockData);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkUpdateDescriptorSetWithTemplateSized2GOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, descriptorSet,
                         descriptorUpdateTemplate, imageInfoCount, bufferInfoCount, bufferViewCount,
@@ -19461,7 +19463,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                           submitCount, pSubmits, fence);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkQueueSubmitAsync2GOOGLE(&m_pool, snapshotApiCallHandle,
                                                                    packet, packetLen, queue,
                                                                    submitCount, pSubmits, fence);
@@ -19498,7 +19500,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 vkStream->unsetHandleMapping();
                 vkStream->write(&vkGetSemaphoreGOOGLE_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkGetSemaphoreGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen,
                         vkGetSemaphoreGOOGLE_VkResult_return, device, semaphore, syncId);
@@ -19519,7 +19521,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 m_state->on_vkTraceAsyncGOOGLE(&m_pool, snapshotApiCallHandle, id);
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkTraceAsyncGOOGLE(&m_pool, snapshotApiCallHandle, packet,
                                                             packetLen, id);
                 }
@@ -19541,7 +19543,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 m_state->on_vkSetDebugMetadataAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
                                                           pDebugMetadata);
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkSetDebugMetadataAsyncGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, pDebugMetadata);
                 }
@@ -19574,7 +19576,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                          fenceCount, pFences);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkResetFencesAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
                                                                   packet, packetLen, device,
                                                                   fenceCount, pFences);
@@ -19607,7 +19609,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                               device, commandPool, flags);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkResetCommandPoolAsyncGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, commandPool,
                         flags);
@@ -19640,7 +19642,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                                  device, descriptorPool, flags);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkResetDescriptorPoolAsyncGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, device, descriptorPool,
                         flags);
@@ -19669,7 +19671,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                                         event);
                 }
                 vkStream->unsetHandleMapping();
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->vkResetEventAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
                                                                  packet, packetLen, device, event);
                 }
@@ -19680,7 +19682,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
             }
 #endif
             default: {
-                if (m_snapshotsEnabled) {
+                if (shouldSnapshot) {
                     m_state->snapshot()->destroyApiCallInfoIfUnused(snapshotApiCallHandle);
                 }
 
@@ -19689,7 +19691,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
             }
         }
 
-        if (m_snapshotsEnabled) {
+        if (shouldSnapshot) {
             m_state->snapshot()->destroyApiCallInfoIfUnused(snapshotApiCallHandle);
         }
 
