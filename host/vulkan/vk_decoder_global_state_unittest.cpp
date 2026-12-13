@@ -5291,6 +5291,124 @@ TEST(VkDecoderGlobalStateShadowImageBarrierTest,
     }
 }
 
+TEST_F(VkDecoderGlobalStateTest,
+       VkReconstructionPurgeDropsHandlesByProcessResourcesAndContextIdFallback) {
+    VkReconstruction reconstruction;
+    const uint8_t dummyPacket = 1;
+
+    auto makeHandle = [](BoxedHandleTypeTag tag, uint64_t index) {
+        return BoxedHandleManager::Store::EM::makeHandle(index, /*generation=*/1, tag);
+    };
+
+    auto recordInstanceAndChild = [&](uint64_t idx, uint64_t* outInst,
+                                      VkSnapshotApiCallHandle* outInstCall,
+                                      VkSnapshotApiCallHandle* outBufCall) {
+        const uint64_t inst = makeHandle(Tag_VkInstance, idx);
+        const uint64_t buf = makeHandle(Tag_VkBuffer, idx);
+        *outInst = inst;
+
+        const auto instCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&inst, 1);
+        reconstruction.setApiTrace(instCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&inst, 1, instCall, VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(instCall, &inst, 1);
+        reconstruction.destroyApiCallInfoIfUnused(instCall);
+
+        const auto bufCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&buf, 1);
+        reconstruction.setApiTrace(bufCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&buf, 1, bufCall, VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(bufCall, &buf, 1);
+        reconstruction.addHandleDependency(&buf, 1, inst);
+        reconstruction.destroyApiCallInfoIfUnused(bufCall);
+
+        *outInstCall = instCall;
+        *outBufCall = bufCall;
+    };
+
+    auto tryRecordSingleHandle = [&](uint64_t handle) {
+        const auto call = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&handle, 1);
+        reconstruction.setApiTrace(call, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&handle, 1, call, VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(call, &handle, 1);
+        reconstruction.destroyApiCallInfoIfUnused(call);
+        return call;
+    };
+
+    // 1. ProcessResources-keyed purge removes Process A's handles & descendants while keeping
+    //    Process B intact, drops subsequent addHandles for Process A, keeps Process B, and does
+    //    not poison a fresh ProcessResources reusing Process A's numeric contextId.
+    std::shared_ptr<ProcessResources> procA = ProcessResources::create();
+    std::shared_ptr<ProcessResources> procB = ProcessResources::create();
+
+    mThreadInfo->ctx_id = 10;
+    mThreadInfo->m_processResources = procA;
+    uint64_t instA = 0;
+    VkSnapshotApiCallHandle instCallA = kInvalidSnapshotApiCallHandle;
+    VkSnapshotApiCallHandle bufCallA = kInvalidSnapshotApiCallHandle;
+    recordInstanceAndChild(/*idx=*/1, &instA, &instCallA, &bufCallA);
+
+    mThreadInfo->ctx_id = 20;
+    mThreadInfo->m_processResources = procB;
+    uint64_t instB = 0;
+    VkSnapshotApiCallHandle instCallB = kInvalidSnapshotApiCallHandle;
+    VkSnapshotApiCallHandle bufCallB = kInvalidSnapshotApiCallHandle;
+    recordInstanceAndChild(/*idx=*/2, &instB, &instCallB, &bufCallB);
+
+    ASSERT_TRUE(reconstruction.hasApiCall(instCallA));
+    ASSERT_TRUE(reconstruction.hasApiCall(bufCallA));
+    ASSERT_TRUE(reconstruction.hasApiCall(instCallB));
+    ASSERT_TRUE(reconstruction.hasApiCall(bufCallB));
+
+    reconstruction.purgeNonSnapshottableContext(/*contextId=*/10, procA, &instA, 1);
+    EXPECT_FALSE(reconstruction.hasApiCall(instCallA));
+    EXPECT_FALSE(reconstruction.hasApiCall(bufCallA));
+    EXPECT_TRUE(reconstruction.hasApiCall(instCallB));
+    EXPECT_TRUE(reconstruction.hasApiCall(bufCallB));
+
+    mThreadInfo->ctx_id = 10;
+    mThreadInfo->m_processResources = procA;
+    EXPECT_FALSE(reconstruction.hasApiCall(tryRecordSingleHandle(makeHandle(Tag_VkInstance, 3))));
+
+    mThreadInfo->ctx_id = 20;
+    mThreadInfo->m_processResources = procB;
+    EXPECT_TRUE(reconstruction.hasApiCall(tryRecordSingleHandle(makeHandle(Tag_VkInstance, 4))));
+
+    std::shared_ptr<ProcessResources> procA2 = ProcessResources::create();
+    mThreadInfo->ctx_id = 10;
+    mThreadInfo->m_processResources = procA2;
+    EXPECT_TRUE(reconstruction.hasApiCall(tryRecordSingleHandle(makeHandle(Tag_VkInstance, 5))));
+
+    // 2. Context-ID fallback (processResources == nullptr): purges prior handles, drops
+    //    subsequent addHandles both before and after a ProcessResources later attaches to the
+    //    same thread/contextId, and clearNonSnapshottableContext re-enables recording.
+    constexpr uint32_t kFallbackCtxId = 30;
+    mThreadInfo->ctx_id = kFallbackCtxId;
+    mThreadInfo->m_processResources = nullptr;
+    uint64_t instFallback = 0;
+    VkSnapshotApiCallHandle instCallFallback = kInvalidSnapshotApiCallHandle;
+    VkSnapshotApiCallHandle bufCallFallback = kInvalidSnapshotApiCallHandle;
+    recordInstanceAndChild(/*idx=*/6, &instFallback, &instCallFallback, &bufCallFallback);
+    ASSERT_TRUE(reconstruction.hasApiCall(instCallFallback));
+    ASSERT_TRUE(reconstruction.hasApiCall(bufCallFallback));
+
+    reconstruction.purgeNonSnapshottableContext(kFallbackCtxId, /*processResources=*/nullptr,
+                                                &instFallback, 1);
+    EXPECT_FALSE(reconstruction.hasApiCall(instCallFallback));
+    EXPECT_FALSE(reconstruction.hasApiCall(bufCallFallback));
+
+    EXPECT_FALSE(reconstruction.hasApiCall(tryRecordSingleHandle(makeHandle(Tag_VkInstance, 7))));
+
+    std::shared_ptr<ProcessResources> lateAttachedProc = ProcessResources::create();
+    mThreadInfo->m_processResources = lateAttachedProc;
+    EXPECT_FALSE(reconstruction.hasApiCall(tryRecordSingleHandle(makeHandle(Tag_VkInstance, 8))));
+
+    reconstruction.clearNonSnapshottableContext(kFallbackCtxId);
+    mThreadInfo->m_processResources = nullptr;
+    EXPECT_TRUE(reconstruction.hasApiCall(tryRecordSingleHandle(makeHandle(Tag_VkInstance, 9))));
+}
+
 TEST(VkDecoderGlobalStateShadowImageBarrierTest,
      BindImageMemoryPacketUsesGlobalStateFeatureFlagWhenInitialized) {
     const uint8_t dummyPacket = 1;

@@ -84,6 +84,19 @@ class VkDecoderSnapshot::Impl {
                                                                    boxedHandlesCount);
     }
 
+    void purgeNonSnapshottableContext(
+        uint32_t contextId, const std::shared_ptr<const ProcessResources>& processResources,
+        const uint64_t* boxedHandles, size_t count) {
+        std::lock_guard<std::mutex> lock(mReconstructionMutex);
+        mReconstruction.purgeNonSnapshottableContext(contextId, processResources, boxedHandles,
+                                                     count);
+    }
+
+    void clearNonSnapshottableContext(uint32_t contextId) {
+        std::lock_guard<std::mutex> lock(mReconstructionMutex);
+        mReconstruction.clearNonSnapshottableContext(contextId);
+    }
+
 #ifdef VK_BASE_VERSION_1_0
     void vkCreateInstance(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
                           const uint8_t* apiCallPacket, size_t apiCallPacketSize,
@@ -3142,6 +3155,16 @@ void VkDecoderSnapshot::addOrderedBoxedHandlesCreatedByCall(VkSnapshotApiCallHan
                                                             VkObjectHandle* boxedHandles,
                                                             uint32_t boxedHandlesCount) {
     mImpl->addOrderedBoxedHandlesCreatedByCall(apiCallHandle, boxedHandles, boxedHandlesCount);
+}
+
+void VkDecoderSnapshot::purgeNonSnapshottableContext(
+    uint32_t contextId, const std::shared_ptr<const ProcessResources>& processResources,
+    const uint64_t* boxedHandles, size_t count) {
+    mImpl->purgeNonSnapshottableContext(contextId, processResources, boxedHandles, count);
+}
+
+void VkDecoderSnapshot::clearNonSnapshottableContext(uint32_t contextId) {
+    mImpl->clearNonSnapshottableContext(contextId);
 }
 
 VkDecoderSnapshot::~VkDecoderSnapshot() = default;

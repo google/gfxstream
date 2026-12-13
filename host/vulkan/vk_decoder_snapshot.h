@@ -50,6 +50,7 @@ class BumpPool;
 
 namespace gfxstream {
 namespace host {
+class ProcessResources;
 namespace vk {
 
 class VkDecoderSnapshot {
@@ -73,6 +74,10 @@ class VkDecoderSnapshot {
     void addOrderedBoxedHandlesCreatedByCall(VkSnapshotApiCallHandle apiCallHandle,
                                              VkObjectHandle* boxedHandles,
                                              uint32_t boxedHandlesCount);
+    void purgeNonSnapshottableContext(
+        uint32_t contextId, const std::shared_ptr<const ProcessResources>& processResources,
+        const uint64_t* boxedHandles, size_t count);
+    void clearNonSnapshottableContext(uint32_t contextId);
 #ifdef VK_BASE_VERSION_1_0
     void vkCreateInstance(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
                           const uint8_t* apiCallPacket, size_t apiCallPacketSize,

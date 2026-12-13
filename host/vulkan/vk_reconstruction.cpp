@@ -18,6 +18,7 @@
 
 #include <unordered_map>
 
+#include "render_thread_info_vk.h"
 #include "vk_decoder.h"
 #include "vk_decoder_global_state.h"
 #include "vulkan_boxed_handles.h"
@@ -127,7 +128,55 @@ VkReconstruction::VkReconstruction() = default;
 void VkReconstruction::clear() {
     mGraph.clear();
     mApiCallManager.clear();
+    mNonSnapshottableProcesses.clear();
+    mNonSnapshottableContexts.clear();
     mAuthoritativeBindImageHandle = 0;
+}
+
+void VkReconstruction::pruneExpiredNonSnapshottableProcesses() {
+    for (auto it = mNonSnapshottableProcesses.begin(); it != mNonSnapshottableProcesses.end();) {
+        if (it->expired()) {
+            it = mNonSnapshottableProcesses.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void VkReconstruction::purgeNonSnapshottableContext(
+    uint32_t contextId, const std::shared_ptr<const ProcessResources>& processResources,
+    const uint64_t* boxedHandles, size_t count) {
+    pruneExpiredNonSnapshottableProcesses();
+    if (processResources) {
+        mNonSnapshottableProcesses.insert(processResources);
+    } else if (contextId != 0) {
+        mNonSnapshottableContexts.insert(contextId);
+    }
+    if (boxedHandles && count > 0) {
+        removeHandles(boxedHandles, static_cast<uint32_t>(count), /*recursive=*/true);
+    }
+}
+
+void VkReconstruction::clearNonSnapshottableContext(uint32_t contextId) {
+    pruneExpiredNonSnapshottableProcesses();
+    if (contextId != 0) {
+        mNonSnapshottableContexts.erase(contextId);
+    }
+}
+
+bool VkReconstruction::isCurrentContextNonSnapshottable() const {
+    if (mNonSnapshottableProcesses.empty() && mNonSnapshottableContexts.empty()) {
+        return false;
+    }
+    const auto* threadInfo = RenderThreadInfoVk::get();
+    if (!threadInfo) {
+        return false;
+    }
+    if (threadInfo->m_processResources &&
+        mNonSnapshottableProcesses.count(threadInfo->m_processResources) > 0) {
+        return true;
+    }
+    return threadInfo->ctx_id != 0 && mNonSnapshottableContexts.count(threadInfo->ctx_id) > 0;
 }
 
 void VkReconstruction::saveReplayBuffers(gfxstream::Stream* stream) {
@@ -236,6 +285,7 @@ void VkReconstruction::removeUnusedApiCalls(const std::vector<uint64_t>& unusedA
 void VkReconstruction::setApiTrace(VkSnapshotApiCallHandle apiCallHandle, const uint8_t* packet,
                                    size_t packetLenBytes) {
     mAuthoritativeBindImageHandle = 0;
+    if (isCurrentContextNonSnapshottable()) return;
     VkSnapshotApiCallInfo* info = mApiCallManager.get(apiCallHandle);
     if (info && packet && packetLenBytes > 0) {
         info->packet.assign(packet, packet + packetLenBytes);
@@ -253,7 +303,7 @@ void VkReconstruction::setApiTrace(VkSnapshotApiCallHandle apiCallHandle, const 
 void VkReconstruction::dump() { DEBUG_RECON("%s: dep graph dump", __func__); }
 
 void VkReconstruction::addHandles(const uint64_t* toAdd, uint32_t count) {
-    if (!toAdd) return;
+    if (!toAdd || isCurrentContextNonSnapshottable()) return;
     mGraph.addNodes(toAdd, count);
 }
 
@@ -268,7 +318,7 @@ void VkReconstruction::removeHandles(const uint64_t* toRemove, uint32_t count, b
 
 void VkReconstruction::forEachHandleAddApi(const uint64_t* toProcess, uint32_t count,
                                            uint64_t apiHandle, HandleState state) {
-    if (!toProcess) return;
+    if (!toProcess || isCurrentContextNonSnapshottable()) return;
 
     if (state == VkReconstruction::CREATED) {
         std::vector<uint64_t>& unusedApiHandles = mUnusedApiHandlesScratch;
@@ -294,6 +344,7 @@ void VkReconstruction::removeGrandChildren(const uint64_t handle) {
 
 void VkReconstruction::addApiCallDependencyOnVkObject(VkSnapshotApiCallHandle handle,
                                                       VkObjectHandle object) {
+    if (isCurrentContextNonSnapshottable()) return;
     VkSnapshotApiCallInfo* info = mApiCallManager.get(handle);
     if (!info) return;
 
@@ -302,6 +353,7 @@ void VkReconstruction::addApiCallDependencyOnVkObject(VkSnapshotApiCallHandle ha
 
 void VkReconstruction::addHandleDependenciesForApiCallDependencies(VkSnapshotApiCallHandle apiCallHandle,
                                                                    VkObjectHandle child) {
+    if (isCurrentContextNonSnapshottable()) return;
     VkSnapshotApiCallInfo* apiCallInfo = mApiCallManager.get(apiCallHandle);
     if (!apiCallInfo) return;
 
@@ -313,7 +365,7 @@ void VkReconstruction::addHandleDependenciesForApiCallDependencies(VkSnapshotApi
 void VkReconstruction::addHandleDependency(const uint64_t* handles, uint32_t count,
                                            uint64_t parentHandle, HandleState childState,
                                            HandleState parentState) {
-    if (!handles) return;
+    if (!handles || isCurrentContextNonSnapshottable()) return;
 
     if (!parentHandle) return;
 
@@ -384,7 +436,7 @@ void VkReconstruction::addHandleDependency(const uint64_t* handles, uint32_t cou
 
 void VkReconstruction::setCreatedHandlesForApi(uint64_t apiHandle, const uint64_t* created,
                                                uint32_t count) {
-    if (!created) return;
+    if (!created || isCurrentContextNonSnapshottable()) return;
 
     std::vector<uint64_t>& unusedApiHandles = mUnusedApiHandlesScratch;
     unusedApiHandles.clear();
@@ -401,6 +453,7 @@ void VkReconstruction::setCreatedHandlesForApi(uint64_t apiHandle, const uint64_
 void VkReconstruction::addOrderedBoxedHandlesCreatedByCall(VkSnapshotApiCallHandle handle,
                                             const VkObjectHandle* boxedHandles,
                                             uint32_t boxedHandlesCount) {
+    if (isCurrentContextNonSnapshottable()) return;
     VkSnapshotApiCallInfo* info = mApiCallManager.get(handle);
     if (!info) return;
 

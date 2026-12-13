@@ -15,10 +15,13 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <unordered_set>
 
 #include "dependency_graph.h"
 #include "vk_snapshot_handles.h"
@@ -31,6 +34,7 @@
 
 namespace gfxstream {
 namespace host {
+class ProcessResources;
 namespace vk {
 
 // Records the Vulkan API calls needed to recreate the live guest objects on
@@ -112,9 +116,24 @@ class VkReconstruction {
                                              const VkObjectHandle* boxedHandles,
                                              uint32_t boxedHandlesCount);
 
+    // Marks the process/context non-snapshottable and recursively purges
+    // |boxedHandles| under the caller's reconstruction mutex so racing threads
+    // cannot insert handles or API traces after the purge. Keys on
+    // |processResources| identity when non-null (so numeric |contextId| reuse
+    // cannot poison a new process), falling back to |contextId| otherwise.
+    void purgeNonSnapshottableContext(
+        uint32_t contextId, const std::shared_ptr<const ProcessResources>& processResources,
+        const uint64_t* boxedHandles, size_t count);
+
+    // Clears fallback non-snapshottable tracking for a torn-down |contextId|
+    // and prunes expired ProcessResources entries.
+    void clearNonSnapshottableContext(uint32_t contextId);
+
     bool hasApiCall(VkSnapshotApiCallHandle apiCallHandle) const;
 
    private:
+    bool isCurrentContextNonSnapshottable() const;
+    void pruneExpiredNonSnapshottableProcesses();
     void removeUnusedApiCalls(const std::vector<uint64_t>& unusedApiHandles);
     // Reused across calls so freeing API traces does not allocate on the hot
     // create/destroy paths.
@@ -149,6 +168,13 @@ class VkReconstruction {
     std::vector<uint8_t> mLoadedTrace;
 
     DependencyGraph mGraph;
+
+    // Processes and fallback context IDs marked non-snapshottable and purged;
+    // guarded by the owner's reconstruction mutex. Consulted instead of
+    // ProcessResources::isSnapshottable() so a concurrent transition cannot
+    // tear a multi-step VkDecoderSnapshot transaction holding the mutex.
+    std::set<std::weak_ptr<const ProcessResources>, std::owner_less<>> mNonSnapshottableProcesses;
+    std::unordered_set<uint32_t> mNonSnapshottableContexts;
 
     // When setApiTrace() records an OP_vkBindImageMemory packet, it attaches the
     // created Tag_VkBindMemory handle to the authoritative boxed VkImage from the

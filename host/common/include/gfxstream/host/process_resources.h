@@ -47,6 +47,14 @@ class ProcessResources {
         return mGuestProcessDead.load(std::memory_order_relaxed);
     }
 
+    // Whether Vulkan snapshot state should be recorded for this guest process.
+    // Defaults to true and may be transitioned to false once an unsupported
+    // Vulkan version (e.g. >= 1.4) or deny-listed package is observed.
+    bool isSnapshottable() const { return mSnapshottable.load(std::memory_order_acquire); }
+    void setSnapshottable(bool snapshottable) const {
+        mSnapshottable.store(snapshottable, std::memory_order_release);
+    }
+
     bool addCleanupCallback(void* key, std::function<void()> callback) const {
         std::lock_guard<std::mutex> lock(mCleanupCallbacksMutex);
         return mCleanupCallbacks.try_emplace(key, std::move(callback)).second;
@@ -77,6 +85,7 @@ class ProcessResources {
     ProcessResources() : mSequenceNumber(0) {}
     mutable std::atomic<uint32_t> mSequenceNumber;
     mutable std::atomic<bool> mGuestProcessDead{false};
+    mutable std::atomic<bool> mSnapshottable{true};
     mutable std::mutex mCleanupCallbacksMutex;
     mutable std::unordered_map<void*, std::function<void()>> mCleanupCallbacks
         GUARDED_BY(mCleanupCallbacksMutex);
