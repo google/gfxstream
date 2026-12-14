@@ -4615,27 +4615,36 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
                 }
             }
         }
+        bool hasUnqueuedColorBuffers = false;
         {
             AutoLock colorBufferMapLock(m_colorBufferMapLock);
-            if (!hasCleanupCallbacks && m_procOwnedColorBuffers.empty() &&
+            hasUnqueuedColorBuffers =
+                m_colorbuffers.size() > m_colorBufferDelayedCloseList.size();
+        }
+        if (!hasCleanupCallbacks && m_procOwnedColorBuffers.empty() &&
 #if GFXSTREAM_ENABLE_HOST_GLES
-                (!m_emulationGl || !m_emulationGl->hasProcOwnedResources()) &&
+            (!m_emulationGl || !m_emulationGl->hasProcOwnedResources()) &&
 #endif
-                (
+            (
 #if GFXSTREAM_ENABLE_HOST_GLES
-                    (m_emulationGl && m_emulationGl->hasContextsOrWindowSurfaces()) ||
+                (m_emulationGl && m_emulationGl->hasContextsOrWindowSurfaces()) ||
 #endif
-                    m_colorbuffers.size() > m_colorBufferDelayedCloseList.size())) {
-                // we are likely on a legacy system image, which does not have
-                // process owned objects. We need to force cleanup everything
+                hasUnqueuedColorBuffers)) {
+            // we are likely on a legacy system image, which does not have
+            // process owned objects. We need to force cleanup everything.
+            // Call clearContextsAndWindowSurfaces() outside m_colorBufferMapLock
+            // so the helper context bind and mContextStructureLock do not nest
+            // under the map lock.
 #if GFXSTREAM_ENABLE_HOST_GLES
-                if (m_emulationGl) {
-                    m_emulationGl->clearContextsAndWindowSurfaces();
-                }
-#endif
-                m_colorbuffers.clear();
-                cleanupComplete = true;
+            if (m_emulationGl) {
+                m_emulationGl->clearContextsAndWindowSurfaces();
             }
+#endif
+            {
+                AutoLock colorBufferMapLock(m_colorBufferMapLock);
+                m_colorbuffers.clear();
+            }
+            cleanupComplete = true;
         }
         if (!cleanupComplete) {
             std::vector<HandleType> colorBuffersToCleanup;
@@ -4694,7 +4703,16 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
         }
 #if GFXSTREAM_ENABLE_HOST_GLES
         if (m_emulationGl) {
-            assert(!m_emulationGl->hasContextsOrWindowSurfaces());
+            const auto stale = m_emulationGl->getGlResourceCounts();
+            if (!stale.empty()) {
+                GFXSTREAM_WARNING(
+                    "FrameBuffer::onLoad: clearing stale GL state left after per-process teardown "
+                    "(contexts=%zu, windows=%zu, images=%zu, procOwnedContexts=%zu, "
+                    "procOwnedWindows=%zu, procOwnedImages=%zu)",
+                    stale.contexts, stale.windows, stale.images, stale.procOwnedContexts,
+                    stale.procOwnedWindows, stale.procOwnedImages);
+                m_emulationGl->clearContextsAndWindowSurfaces();
+            }
         }
 #endif
         {
