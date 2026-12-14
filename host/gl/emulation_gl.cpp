@@ -1220,6 +1220,7 @@ bool EmulationGl::bindContext(HandleType contextHandle, HandleType drawSurfaceHa
     tinfo->currContext = ctx;
     tinfo->currDrawSurf = draw;
     tinfo->currReadSurf = read;
+    tinfo->clearPendingLoadBind();
     if (ctx) {
         if (ctx->clientVersion() > GLESApi_CM) {
             tinfo->m_gl2Dec.setContextData(&ctx->decoderContextData());
