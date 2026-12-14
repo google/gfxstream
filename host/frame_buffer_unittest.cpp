@@ -69,6 +69,7 @@
 #undef OP_last
 #include "render_channel_impl.h"
 #include "render_control.h"
+#include "render_thread.h"
 #include "render_thread_info.h"
 #include "sync_thread.h"
 #include "renderer_impl.h"
@@ -2879,6 +2880,396 @@ TEST_F(FrameBufferTest, CleanupProcGLObjects) {
     EXPECT_TRUE(mFb->getEmulationGl()->hasContextsOrWindowSurfaces());
     mFb->drainGlRenderThreadResources();
     EXPECT_FALSE(mFb->getEmulationGl()->hasContextsOrWindowSurfaces());
+}
+
+TEST_F(FrameBufferTest, SnapshotPreserves64BitGuestPuidAndProcCleanup) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled (b/585980063).";
+    }
+
+    // Re-initialize with NoDelayCloseColorBuffer so per-process ColorBuffer teardown is observed
+    // immediately without waiting for the 1s delayed-close timer or an extra snapshot sweep.
+    delete mRenderThreadInfo;
+    mRenderThreadInfo = nullptr;
+    FrameBuffer::finalize();
+    mFb = nullptr;
+
+    FeatureSet features = {};
+    features.EglOnEgl.setEnabled(!shouldUseHostGpu());
+    features.NoDelayCloseColorBuffer.setEnabled(true);
+    ASSERT_TRUE(FrameBuffer::initialize(mWidth, mHeight, features, mUseSubWindow));
+    mFb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, mFb);
+    if (mUseSubWindow) {
+        mFb->setupSubWindow((FBNativeWindowType)(uintptr_t)mWindow->getFramebufferNativeWindow(), 0,
+                            0, mWidth, mHeight, mWidth, mHeight, mWindow->getDevicePixelRatio(), 0,
+                            false, false);
+        mWindow->messageLoop();
+    }
+    mRenderThreadInfo = new RenderThreadInfo();
+    mRenderThreadInfo->initGl(mFb->getEmulationGl());
+
+    constexpr uint64_t kTestPuid = 0x100000042ULL;
+    mFb->createGraphicsProcessResources(kTestPuid);
+    mRenderThreadInfo->setPuid(kTestPuid);
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_2);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    HandleType cb = mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+
+    MemStream threadStream;
+    saveSnapshot();
+    mRenderThreadInfo->onSave(&threadStream);
+
+    // Clear thread-level puid and process resources before loading to confirm onLoad() restores
+    // both even when VulkanSnapshots is disabled.
+    mRenderThreadInfo->setPuid(0);
+    mRenderThreadInfo->setProcessResources(nullptr);
+
+    loadSnapshot();
+    mSnapshotTextureSaverLoader->join();
+    threadStream.rewind();
+    ASSERT_TRUE(mRenderThreadInfo->onLoad(&threadStream));
+    EXPECT_EQ(kTestPuid, mRenderThreadInfo->getPuid());
+    EXPECT_NE(nullptr, mRenderThreadInfo->getProcessResources());
+
+    const auto glPuids = mFb->getEmulationGl()->getGLPUIDs();
+    EXPECT_NE(glPuids.end(), std::find(glPuids.begin(), glPuids.end(), kTestPuid));
+
+    // Verify per-process cleanup finds the 64-bit puid entries in both EmulationGl and FrameBuffer.
+    mRenderThreadInfo->setPuid(0);
+    mRenderThreadInfo->setProcessResources(nullptr);
+    mFb->signalGuestProcessDead(kTestPuid);
+    mFb->waitForAllPendingCleanups();
+    EXPECT_FALSE(mFb->getEmulationGl()->hasProcOwnedResources());
+    EXPECT_FALSE(mFb->getEmulationGl()->hasContextsOrWindowSurfaces());
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(cb));
+
+    mFb->removeGraphicsProcessResources(kTestPuid);
+}
+
+TEST_F(FrameBufferTest, RenderThreadInfoOnLoadVulkanSnapshotsAndFallbacks) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled (b/585980063).";
+    }
+
+    delete mRenderThreadInfo;
+    mRenderThreadInfo = nullptr;
+    FrameBuffer::finalize();
+    mFb = nullptr;
+
+    FeatureSet features = {};
+    features.EglOnEgl.setEnabled(!shouldUseHostGpu());
+    features.VulkanSnapshots.setEnabled(true);
+    ASSERT_TRUE(FrameBuffer::initialize(mWidth, mHeight, features, mUseSubWindow));
+    mFb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, mFb);
+    if (mUseSubWindow) {
+        mFb->setupSubWindow((FBNativeWindowType)(uintptr_t)mWindow->getFramebufferNativeWindow(), 0,
+                            0, mWidth, mHeight, mWidth, mHeight, mWindow->getDevicePixelRatio(), 0,
+                            false, false);
+        mWindow->messageLoop();
+    }
+    mRenderThreadInfo = new RenderThreadInfo();
+    mRenderThreadInfo->initGl(mFb->getEmulationGl());
+
+    constexpr uint64_t kOuterPuid = 0x200000077ULL;
+    constexpr uint64_t kGlFallbackPuid = 0x300000088ULL;
+    constexpr uint32_t kVkCtxId = 777u;
+    mFb->createGraphicsProcessResources(kOuterPuid);
+    mFb->createGraphicsProcessResources(kGlFallbackPuid);
+    mFb->createGraphicsProcessResources(kVkCtxId);
+
+    auto writeThreadStream = [](MemStream* s, uint64_t outerPuid, std::optional<uint64_t> glPuid,
+                                std::optional<uint32_t> vkCtxId) {
+        s->putBe64(outerPuid);
+        if (glPuid.has_value()) {
+            s->putBe32(1);
+            s->putBe32(0);
+            s->putBe32(0);
+            s->putBe32(0);
+            s->putBe32(0);
+            s->putBe32(0);
+            s->putBe64(*glPuid);
+            s->putBe64(0);
+        } else {
+            s->putBe32(0);
+        }
+        if (vkCtxId.has_value()) {
+            s->putBe32(1);
+            s->putBe32(*vkCtxId);
+        } else {
+            s->putBe32(0);
+        }
+        s->rewind();
+    };
+
+    // 1. VulkanSnapshots on: 64-bit outer m_puid round-trips and takes precedence over m_glInfo.
+    mRenderThreadInfo->setPuid(kOuterPuid);
+    mRenderThreadInfo->m_glInfo->m_puid = 0x11ULL;
+    MemStream outerStream;
+    mRenderThreadInfo->onSave(&outerStream);
+
+    mRenderThreadInfo->setPuid(0);
+    mRenderThreadInfo->setProcessResources(nullptr);
+    outerStream.rewind();
+    ASSERT_TRUE(mRenderThreadInfo->onLoad(&outerStream));
+    EXPECT_EQ(kOuterPuid, mRenderThreadInfo->getPuid());
+    EXPECT_EQ(kOuterPuid, mRenderThreadInfo->m_glInfo->m_puid);
+    EXPECT_EQ(mFb->getProcessResources(kOuterPuid).get(),
+              mRenderThreadInfo->getProcessResources().get());
+
+    // 2. Pre-attached processResources must be preserved across onLoad().
+    std::shared_ptr<ProcessResources> preAttached = ProcessResources::create();
+    ASSERT_NE(preAttached.get(), mFb->getProcessResources(kOuterPuid).get());
+    mRenderThreadInfo->setPuid(0);
+    mRenderThreadInfo->setProcessResources(preAttached);
+    outerStream.rewind();
+    ASSERT_TRUE(mRenderThreadInfo->onLoad(&outerStream));
+    EXPECT_EQ(kOuterPuid, mRenderThreadInfo->getPuid());
+    EXPECT_EQ(preAttached.get(), mRenderThreadInfo->getProcessResources().get());
+
+    // 3. VulkanSnapshots on with outer m_puid == 0: falls back to m_glInfo->m_puid.
+    MemStream glFallbackStream;
+    writeThreadStream(&glFallbackStream, /*outerPuid=*/0, kGlFallbackPuid, std::nullopt);
+    mRenderThreadInfo->setPuid(0);
+    mRenderThreadInfo->setProcessResources(nullptr);
+    ASSERT_TRUE(mRenderThreadInfo->onLoad(&glFallbackStream));
+    EXPECT_EQ(kGlFallbackPuid, mRenderThreadInfo->getPuid());
+    EXPECT_EQ(mFb->getProcessResources(kGlFallbackPuid).get(),
+              mRenderThreadInfo->getProcessResources().get());
+
+    // 4. m_vkInfo->ctx_id fallback: valid ctx_id restores puid and processResources.
+    //    Initialize VkDecoderGlobalState before m_vkInfo.emplace() constructs VkDecoder.
+    vk::VulkanDispatch* vk =
+        vk::vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(nullptr, vk);
+    FeatureSet vkFeatures = {};
+    vkFeatures.GlDirectMem.setEnabled(true);
+    vkFeatures.VulkanSnapshots.setEnabled(true);
+    auto vkEmu = vk::VkEmulation::create(vk, {}, vkFeatures);
+    ASSERT_NE(nullptr, vkEmu);
+    vk::VkDecoderGlobalState::initialize(vkEmu.get());
+    struct VkStateGuard {
+        RenderThreadInfo* info;
+        ~VkStateGuard() {
+            info->m_vkInfo.reset();
+            vk::VkDecoderGlobalState::reset();
+        }
+    } vkStateGuard{mRenderThreadInfo};
+
+    MemStream vkFallbackStream;
+    writeThreadStream(&vkFallbackStream, /*outerPuid=*/0, std::nullopt, kVkCtxId);
+    mRenderThreadInfo->setPuid(0);
+    mRenderThreadInfo->setProcessResources(nullptr);
+    mRenderThreadInfo->m_vkInfo.reset();
+    ASSERT_TRUE(mRenderThreadInfo->onLoad(&vkFallbackStream));
+    EXPECT_EQ(static_cast<uint64_t>(kVkCtxId), mRenderThreadInfo->getPuid());
+    EXPECT_EQ(mFb->getProcessResources(kVkCtxId).get(),
+              mRenderThreadInfo->getProcessResources().get());
+
+    // 5. m_vkInfo->ctx_id == INVALID_CONTEXT_ID must not be adopted as a guest puid.
+    MemStream invalidVkStream;
+    writeThreadStream(&invalidVkStream, /*outerPuid=*/0, std::nullopt,
+                      RenderThread::INVALID_CONTEXT_ID);
+    mRenderThreadInfo->setPuid(0);
+    mRenderThreadInfo->setProcessResources(nullptr);
+    mRenderThreadInfo->m_vkInfo.reset();
+    ASSERT_TRUE(mRenderThreadInfo->onLoad(&invalidVkStream));
+    EXPECT_EQ(0ULL, mRenderThreadInfo->getPuid());
+    EXPECT_EQ(nullptr, mRenderThreadInfo->getProcessResources());
+
+    mRenderThreadInfo->m_vkInfo.reset();
+    mRenderThreadInfo->setProcessResources(nullptr);
+    mRenderThreadInfo->setPuid(0);
+    mFb->removeGraphicsProcessResources(kOuterPuid);
+    mFb->removeGraphicsProcessResources(kGlFallbackPuid);
+    mFb->removeGraphicsProcessResources(kVkCtxId);
+}
+
+TEST_F(FrameBufferTest, SnapshotLoadRefreshesPreloadedRenderThreadProcessResources) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled (b/585980063).";
+    }
+
+    constexpr uint64_t kSharedPuid = 0x100000101ULL;
+    constexpr uint64_t kSnapshotOnlyPuid = 0x100000102ULL;
+    constexpr uint64_t kPreloadOnlyPuid = 0x100000103ULL;
+
+    auto makeThreadStream = [this](uint64_t puid) {
+        MemStream stream;
+        mRenderThreadInfo->setPuid(puid);
+        mRenderThreadInfo->onSave(&stream);
+        stream.rewind();
+        return stream;
+    };
+
+    mFb->createGraphicsProcessResources(kSharedPuid);
+    mFb->createGraphicsProcessResources(kSnapshotOnlyPuid);
+    MemStream sharedStream = makeThreadStream(kSharedPuid);
+    MemStream snapshotOnlyStream = makeThreadStream(kSnapshotOnlyPuid);
+    MemStream preloadOnlyStream = makeThreadStream(kPreloadOnlyPuid);
+    MemStream unrelatedStream = makeThreadStream(kSharedPuid);
+    mRenderThreadInfo->setPuid(0);
+    mRenderThreadInfo->setProcessResources(nullptr);
+
+    saveSnapshot();
+
+    // Mutate pre-load process map so kSnapshotOnlyPuid is absent and kPreloadOnlyPuid is stale.
+    mFb->removeGraphicsProcessResources(kSnapshotOnlyPuid);
+    mFb->createGraphicsProcessResources(kPreloadOnlyPuid);
+    int callbackKey = 0;
+    ASSERT_TRUE(mFb->registerProcessCleanupCallback(&callbackKey, kSharedPuid, [] {}));
+
+    std::weak_ptr<const ProcessResources> preLoadSharedWeak;
+    std::weak_ptr<const ProcessResources> preLoadOnlyWeak;
+    const ProcessResources* preLoadSharedPtr = nullptr;
+    const ProcessResources* preLoadOnlyPtr = nullptr;
+    {
+        auto sharedRes = mFb->getProcessResources(kSharedPuid);
+        auto onlyRes = mFb->getProcessResources(kPreloadOnlyPuid);
+        ASSERT_NE(nullptr, sharedRes);
+        ASSERT_NE(nullptr, onlyRes);
+        preLoadSharedWeak = sharedRes;
+        preLoadOnlyWeak = onlyRes;
+        preLoadSharedPtr = sharedRes.get();
+        preLoadOnlyPtr = onlyRes.get();
+    }
+
+    struct PreloadedThread {
+        std::promise<void> loaded;
+        std::promise<void> release;
+        bool loadOk = false;
+        const ProcessResources* beforeFbLoad = nullptr;
+        std::shared_ptr<const ProcessResources> afterFbLoad;
+        bool released = false;
+        std::thread thread;
+
+        PreloadedThread(MemStream* stream, std::shared_ptr<const ProcessResources> preAttached,
+                        std::optional<std::string> processName) {
+            auto releaseFuture = release.get_future();
+            thread = std::thread([this, stream, preAttached = std::move(preAttached),
+                                  processName = std::move(processName),
+                                  releaseFuture = std::move(releaseFuture)]() mutable {
+                RenderThreadInfo info;
+                info.m_processName = std::move(processName);
+                if (preAttached) {
+                    info.setProcessResources(std::move(preAttached));
+                }
+                loadOk = info.onLoad(stream);
+                beforeFbLoad = info.getProcessResources().get();
+                loaded.set_value();
+                releaseFuture.wait();
+                afterFbLoad = info.getProcessResources();
+            });
+            loaded.get_future().wait();
+        }
+
+        void finish() {
+            if (!released) {
+                released = true;
+                release.set_value();
+            }
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+
+        ~PreloadedThread() { finish(); }
+    };
+
+    std::shared_ptr<ProcessResources> unrelated = ProcessResources::create();
+    PreloadedThread sharedThread(&sharedStream, nullptr, "shared-proc");
+    PreloadedThread snapshotOnlyThread(&snapshotOnlyStream, nullptr, std::nullopt);
+    PreloadedThread preloadOnlyThread(&preloadOnlyStream, nullptr, std::nullopt);
+    PreloadedThread unrelatedThread(&unrelatedStream, unrelated, std::nullopt);
+
+    ASSERT_TRUE(sharedThread.loadOk);
+    ASSERT_TRUE(snapshotOnlyThread.loadOk);
+    ASSERT_TRUE(preloadOnlyThread.loadOk);
+    ASSERT_TRUE(unrelatedThread.loadOk);
+    EXPECT_EQ(preLoadSharedPtr, sharedThread.beforeFbLoad);
+    EXPECT_EQ(nullptr, snapshotOnlyThread.beforeFbLoad);
+    EXPECT_EQ(preLoadOnlyPtr, preloadOnlyThread.beforeFbLoad);
+    EXPECT_EQ(unrelated.get(), unrelatedThread.beforeFbLoad);
+
+    loadSnapshot();
+    mSnapshotTextureSaverLoader->join();
+
+    sharedThread.finish();
+    snapshotOnlyThread.finish();
+    preloadOnlyThread.finish();
+    unrelatedThread.finish();
+
+    const auto postLoadShared = mFb->getProcessResources(kSharedPuid);
+    const auto postLoadSnapshotOnly = mFb->getProcessResources(kSnapshotOnlyPuid);
+    ASSERT_NE(nullptr, postLoadShared);
+    ASSERT_NE(nullptr, postLoadSnapshotOnly);
+    EXPECT_TRUE(preLoadSharedWeak.expired());
+    EXPECT_TRUE(preLoadOnlyWeak.expired());
+    EXPECT_EQ(postLoadShared.get(), sharedThread.afterFbLoad.get());
+    EXPECT_EQ(std::optional<std::string>("shared-proc"), postLoadShared->getProcessName());
+    EXPECT_EQ(postLoadSnapshotOnly.get(), snapshotOnlyThread.afterFbLoad.get());
+    EXPECT_EQ(nullptr, preloadOnlyThread.afterFbLoad);
+    EXPECT_EQ(unrelated.get(), unrelatedThread.afterFbLoad.get());
+
+    // Release locals before destroying process resources.
+    sharedThread.afterFbLoad.reset();
+    snapshotOnlyThread.afterFbLoad.reset();
+    unrelatedThread.afterFbLoad.reset();
+    mFb->removeGraphicsProcessResources(kSharedPuid);
+    mFb->removeGraphicsProcessResources(kSnapshotOnlyPuid);
+}
+
+TEST_F(FrameBufferTest, RenderThreadLoopSkipsInvalidContextIdPuid) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled (b/585980063).";
+    }
+
+    auto channel = std::make_unique<RenderChannelImpl>(nullptr, RenderThread::INVALID_CONTEXT_ID);
+    ASSERT_NE(nullptr, channel->renderThread());
+
+    // Send the 4-byte flags header plus OP_rcGetRendererVersion so RenderThread::main() enters its
+    // decode loop and processes a full command before we inspect its RenderThreadInfo.
+    RenderChannel::Buffer req;
+    const uint32_t flags = 0;
+    const uint32_t opcode = OP_rcGetRendererVersion;
+    const uint32_t packetLen = 8;
+    req.resize(sizeof(flags) + packetLen);
+    std::memcpy(req.data(), &flags, sizeof(flags));
+    std::memcpy(req.data() + 4, &opcode, sizeof(opcode));
+    std::memcpy(req.data() + 8, &packetLen, sizeof(packetLen));
+    ASSERT_EQ(RenderChannel::IoResult::Ok, channel->tryWrite(std::move(req)));
+
+    size_t bytesRead = 0;
+    const auto deadlineUs = gfxstream::base::getUnixTimeUs() + 3'000'000;
+    while (bytesRead < sizeof(GLint)) {
+        RenderChannel::Buffer resp;
+        ASSERT_EQ(RenderChannel::IoResult::Ok, channel->readBefore(&resp, deadlineUs));
+        bytesRead += resp.size();
+    }
+
+    bool foundWorker = false;
+    uint64_t workerPuid = RenderThread::INVALID_CONTEXT_ID;
+    uint64_t workerGlPuid = RenderThread::INVALID_CONTEXT_ID;
+    RenderThreadInfo::forAllRenderThreadInfos([&](RenderThreadInfo* info) {
+        if (info == mRenderThreadInfo) {
+            return;
+        }
+        foundWorker = true;
+        workerPuid = info->getPuid();
+        workerGlPuid = info->m_glInfo ? info->m_glInfo->m_puid : 0;
+    });
+    EXPECT_TRUE(foundWorker);
+    EXPECT_EQ(0ULL, workerPuid);
+    EXPECT_EQ(0ULL, workerGlPuid);
+
+    channel->stop();
+    channel.reset();
 }
 
 TEST_F(FrameBufferTest, CreateEmulatedEglFenceSyncWithoutCurrentContext) {
