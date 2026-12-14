@@ -18,6 +18,7 @@
 
 #include <functional>
 #include <memory>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "render-utils/stream.h"
@@ -49,6 +50,17 @@ struct RenderThreadInfo {
 
     // Loop over all active render thread infos
     static void forAllRenderThreadInfos(std::function<void(RenderThreadInfo*)>);
+
+    // Refresh attached ProcessResources for threads that ran onLoad() before
+    // FrameBuffer::onLoad() cleared and repopulated its process map. Entries in
+    // |staleResources| are replaced with the restored object for the thread's
+    // puid (or cleared to nullptr if absent); threads with null resources and a
+    // matching restored puid are attached; unrelated pre-attached resources are
+    // preserved.
+    static void refreshProcessResourcesAfterLoad(
+        const std::unordered_set<const ProcessResources*>& staleResources,
+        const std::unordered_map<uint64_t, std::shared_ptr<const ProcessResources>>&
+            restoredResources);
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     void initGl(gl::EmulationGl* emulationGl);

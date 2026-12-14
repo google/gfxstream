@@ -89,7 +89,7 @@ static void saveProcOwnedCollection(gfxstream::Stream* stream, const Collection&
 template <class Collection>
 static void loadProcOwnedCollection(gfxstream::Stream* stream, Collection* c) {
     loadCollection(stream, c, [](gfxstream::Stream* stream) -> typename Collection::value_type {
-        const int processId = stream->getBe64();
+        const uint64_t processId = stream->getBe64();
         typename Collection::mapped_type handles;
         loadCollection(stream, &handles, [](gfxstream::Stream* s) { return s->getBe32(); });
         return {processId, std::move(handles)};

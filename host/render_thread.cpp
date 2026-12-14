@@ -575,7 +575,7 @@ intptr_t RenderThread::main() {
                 contextName = mContextName->c_str();
             }
 
-            if (!tInfo->m_puid) {
+            if (!tInfo->m_puid && mContextId && mContextId != INVALID_CONTEXT_ID) {
                 tInfo->setPuid(mContextId);
             }
 
