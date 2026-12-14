@@ -52,7 +52,7 @@ RenderThreadInfoGl::~RenderThreadInfoGl() {
 RenderThreadInfoGl* RenderThreadInfoGl::get() { return tlThreadInfo; }
 
 void RenderThreadInfoGl::finishBeforeSnapshot() {
-    if (!currContext) {
+    if (!currContext || m_needsContextBindFromLoad) {
         return;
     }
     // The snapshot is taken from a different context (and thread). Pending
@@ -67,21 +67,12 @@ void RenderThreadInfoGl::finishBeforeSnapshot() {
 }
 
 void RenderThreadInfoGl::onSave(Stream* stream) {
-    if (currContext) {
-        stream->putBe32(currContext->getHndl());
-    } else {
-        stream->putBe32(0);
-    }
-    if (currDrawSurf) {
-        stream->putBe32(currDrawSurf->getHndl());
-    } else {
-        stream->putBe32(0);
-    }
-    if (currReadSurf) {
-        stream->putBe32(currReadSurf->getHndl());
-    } else {
-        stream->putBe32(0);
-    }
+    const auto writeHandle = [stream](const auto& obj, HandleType fallbackFromLoad) {
+        stream->putBe32(obj ? obj->getHndl() : fallbackFromLoad);
+    };
+    writeHandle(currContext, currContextHandleFromLoad);
+    writeHandle(currDrawSurf, currDrawSurfHandleFromLoad);
+    writeHandle(currReadSurf, currReadSurfHandleFromLoad);
 
     saveCollection(stream, m_contextSet, [](Stream* stream, HandleType val) {
         stream->putBe32(val);
@@ -109,6 +100,7 @@ bool RenderThreadInfoGl::onLoad(Stream* stream) NO_THREAD_SAFETY_ANALYSIS {
     currContextHandleFromLoad = ctxHndl;
     currDrawSurfHandleFromLoad = drawSurf;
     currReadSurfHandleFromLoad = readSurf;
+    m_needsContextBindFromLoad = true;
 
     currContext = m_emulationGl->getContext(ctxHndl);
     currDrawSurf = m_emulationGl->getWindowSurface(drawSurf);
@@ -132,14 +124,49 @@ bool RenderThreadInfoGl::onLoad(Stream* stream) NO_THREAD_SAFETY_ANALYSIS {
 void RenderThreadInfoGl::postLoadRefreshCurrentContextSurfacePtrs() NO_THREAD_SAFETY_ANALYSIS {
     assert(m_emulationGl);
 
-    currContext = m_emulationGl->getContext(currContextHandleFromLoad);
-    currDrawSurf = m_emulationGl->getWindowSurface(currDrawSurfHandleFromLoad);
-    currReadSurf = m_emulationGl->getWindowSurface(currReadSurfHandleFromLoad);
+    const HandleType loadedCtx = currContextHandleFromLoad;
+    const HandleType loadedDraw = currDrawSurfHandleFromLoad;
+    const HandleType loadedRead = currReadSurfHandleFromLoad;
+
+    currContext = m_emulationGl->getContext(loadedCtx);
+    currDrawSurf = m_emulationGl->getWindowSurface(loadedDraw);
+    currReadSurf = m_emulationGl->getWindowSurface(loadedRead);
 
     const HandleType ctx = currContext ? currContext->getHndl() : 0;
     const HandleType draw = currDrawSurf ? currDrawSurf->getHndl() : 0;
     const HandleType read = currReadSurf ? currReadSurf->getHndl() : 0;
-    m_emulationGl->bindContext(ctx, draw, read);
+    if (!m_emulationGl->bindContext(ctx, draw, read)) {
+        const bool hasMissingHandle = (loadedCtx != 0 && ctx == 0) ||
+                                      (loadedDraw != 0 && draw == 0) ||
+                                      (loadedRead != 0 && read == 0) ||
+                                      ((ctx || draw || read) && (!ctx || !draw || !read));
+        const char* action =
+            (ctx == 0) ? "clearing pending load bind because no restored context is resolved"
+                       : "deferring glFinish() until a subsequent bindContext() succeeds";
+        if (hasMissingHandle) {
+            GFXSTREAM_ERROR(
+                "Failed to bind restored GL context after snapshot load: unresolved handle "
+                "(loaded ctx=%u, draw=%u, read=%u; resolved ctx=%u, draw=%u, read=%u); %s. "
+                "Verify snapshot context and surface handles were restored before binding.",
+                static_cast<unsigned>(loadedCtx), static_cast<unsigned>(loadedDraw),
+                static_cast<unsigned>(loadedRead), static_cast<unsigned>(ctx),
+                static_cast<unsigned>(draw), static_cast<unsigned>(read), action);
+        } else {
+            const EGLint eglError = s_egl.eglGetError ? s_egl.eglGetError() : EGL_SUCCESS;
+            GFXSTREAM_ERROR(
+                "Failed to bind restored GL context after snapshot load: eglMakeCurrent failed "
+                "(loaded ctx=%u, draw=%u, read=%u; resolved ctx=%u, draw=%u, read=%u; "
+                "eglError=0x%x); %s. Verify host EGL state and restored handles.",
+                static_cast<unsigned>(loadedCtx), static_cast<unsigned>(loadedDraw),
+                static_cast<unsigned>(loadedRead), static_cast<unsigned>(ctx),
+                static_cast<unsigned>(draw), static_cast<unsigned>(read), eglError, action);
+        }
+        if (ctx == 0) {
+            clearPendingLoadBind();
+        } else {
+            m_needsContextBindFromLoad = true;
+        }
+    }
 }
 
 }  // namespace gl

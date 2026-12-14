@@ -48,6 +48,7 @@
 #include "gfxstream/system/System.h"
 #include "gfxstream/host/address_space_graphics.h"
 #include "gfxstream/host/graphics_driver_lock.h"
+#include "OpenGLESDispatch/DispatchTables.h"
 #include "common/gl_dispatch.h"
 #include "common/gles_context.h"
 #include "common/gles_pointer.h"
@@ -906,6 +907,172 @@ TEST_F(FrameBufferTest, SnapshotPreserveColorClear) {
     EXPECT_TRUE(mFb->bindContext(context, surface, surface));
 
     EXPECT_TRUE(compareGlobalGlFloatv(gl, GL_COLOR_CLEAR_VALUE, {1, 1, 1, 1}));
+}
+
+class ScopedGlFinishCounter {
+   public:
+    explicit ScopedGlFinishCounter(gl::GLESv2Dispatch* dispatch)
+        : mDispatch(dispatch), mPrev(dispatch->glFinish) {
+        sActiveOrig = mPrev;
+        sCalls.store(0, std::memory_order_relaxed);
+        mDispatch->glFinish = &OnGlFinish;
+    }
+    ~ScopedGlFinishCounter() {
+        mDispatch->glFinish = mPrev;
+        sActiveOrig = nullptr;
+    }
+    int calls() const { return sCalls.load(std::memory_order_relaxed); }
+
+   private:
+    static void KHRONOS_APIENTRY OnGlFinish() {
+        sCalls.fetch_add(1, std::memory_order_relaxed);
+        if (sActiveOrig) {
+            sActiveOrig();
+        }
+    }
+
+    gl::GLESv2Dispatch* mDispatch;
+    gl::glFinish_t mPrev;
+    static inline gl::glFinish_t sActiveOrig = nullptr;
+    static inline std::atomic<int> sCalls{0};
+};
+
+TEST_F(FrameBufferTest, SnapshotLoadDefersFinishBeforeSnapshotUntilContextBound) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled (b/585979583).";
+    }
+
+    constexpr uint64_t kTestPuid = 42ULL;
+    mFb->createGraphicsProcessResources(kTestPuid);
+    mRenderThreadInfo->setPuid(kTestPuid);
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_2);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    ASSERT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    MemStream threadStream1;
+    saveSnapshot();
+    mRenderThreadInfo->onSave(&threadStream1);
+
+    loadSnapshot();
+    // Wait for background texture restore (runs on its own auxiliary context) to clear
+    // m_textureMap without binding this idle render thread's GL context.
+    mSnapshotTextureSaverLoader->join();
+    threadStream1.rewind();
+    ASSERT_TRUE(mRenderThreadInfo->onLoad(&threadStream1));
+    ASSERT_TRUE(mRenderThreadInfo->m_glInfo.has_value());
+    EXPECT_TRUE(mRenderThreadInfo->m_glInfo->m_needsContextBindFromLoad);
+
+    // Simulate a second snapshot save while this render thread is still idle (no GL command has
+    // triggered postLoadRefreshCurrentContextSurfacePtrs() / eglMakeCurrent yet): glFinish() must
+    // not be dispatched until the context is actually bound.
+    ASSERT_EQ(&gl::s_gles2, LazyLoadedGLESv2Dispatch::get());
+    {
+        ScopedGlFinishCounter finishCounter(&gl::s_gles2);
+        mRenderThreadInfo->m_glInfo->finishBeforeSnapshot();
+        EXPECT_EQ(0, finishCounter.calls());
+    }
+
+    // Also verify deferred handles survive onSave() when smart pointers are not populated yet.
+    mRenderThreadInfo->m_glInfo->currContext.reset();
+    mRenderThreadInfo->m_glInfo->currDrawSurf.reset();
+    mRenderThreadInfo->m_glInfo->currReadSurf.reset();
+
+    MemStream threadStream2;
+    saveSnapshot();
+    mRenderThreadInfo->onSave(&threadStream2);
+
+    // Reload the second snapshot and verify the deferred context/surface handles were preserved.
+    loadSnapshot();
+    mSnapshotTextureSaverLoader->join();
+    threadStream2.rewind();
+    ASSERT_TRUE(mRenderThreadInfo->onLoad(&threadStream2));
+    mRenderThreadInfo->postLoadRefreshCurrentContextSurfacePtrs();
+    EXPECT_FALSE(mRenderThreadInfo->m_glInfo->m_needsContextBindFromLoad);
+    ASSERT_NE(nullptr, mRenderThreadInfo->m_glInfo->currContext);
+    EXPECT_EQ(ctx, mRenderThreadInfo->m_glInfo->currContext->getHndl());
+    ASSERT_NE(nullptr, mRenderThreadInfo->m_glInfo->currDrawSurf);
+    EXPECT_EQ(surface, mRenderThreadInfo->m_glInfo->currDrawSurf->getHndl());
+
+    // Once bound, finishBeforeSnapshot() must dispatch glFinish() again.
+    {
+        ScopedGlFinishCounter finishCounter(&gl::s_gles2);
+        mRenderThreadInfo->m_glInfo->finishBeforeSnapshot();
+        EXPECT_EQ(1, finishCounter.calls());
+    }
+
+    ASSERT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+    mRenderThreadInfo->setPuid(0);
+    mFb->removeGraphicsProcessResources(kTestPuid);
+}
+
+TEST_F(FrameBufferTest, SnapshotLoadFailedContextBindUpdatesPendingState) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled (b/585979583).";
+    }
+
+    constexpr uint64_t kTestPuid = 42ULL;
+    constexpr HandleType kMissingHandle = 0xDEADBEEFu;
+    mFb->createGraphicsProcessResources(kTestPuid);
+    mRenderThreadInfo->setPuid(kTestPuid);
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_2);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+
+    auto writeGlThreadStream = [kTestPuid](MemStream* s, HandleType c, HandleType d, HandleType r) {
+        s->putBe32(c);
+        s->putBe32(d);
+        s->putBe32(r);
+        s->putBe32(0);  // empty m_contextSet
+        s->putBe32(0);  // empty m_windowSet
+        s->putBe64(kTestPuid);
+        s->putBe64(0);  // obsolete syncThreadAlias
+        s->rewind();
+    };
+
+    auto& glInfo = *mRenderThreadInfo->m_glInfo;
+
+    // 1. Unresolved context handle (ctx == 0) with valid surfaces: bind fails, pending load bind
+    //    and stale *HandleFromLoad values are cleared so a later onSave() writes 0 for ctx.
+    MemStream badCtxStream;
+    writeGlThreadStream(&badCtxStream, kMissingHandle, surface, surface);
+    ASSERT_TRUE(glInfo.onLoad(&badCtxStream));
+    glInfo.postLoadRefreshCurrentContextSurfacePtrs();
+    EXPECT_FALSE(glInfo.m_needsContextBindFromLoad);
+    EXPECT_EQ(nullptr, glInfo.currContext);
+    EXPECT_EQ((HandleType)0, glInfo.currContextHandleFromLoad);
+    EXPECT_EQ((HandleType)0, glInfo.currDrawSurfHandleFromLoad);
+    EXPECT_EQ((HandleType)0, glInfo.currReadSurfHandleFromLoad);
+    MemStream resavedBadCtx;
+    glInfo.onSave(&resavedBadCtx);
+    resavedBadCtx.rewind();
+    EXPECT_EQ((HandleType)0, resavedBadCtx.getBe32());
+
+    // 2. Valid context handle (ctx != 0) with unresolved surfaces: bind fails, guard remains set
+    //    and finishBeforeSnapshot() continues to skip glFinish().
+    MemStream badSurfStream;
+    writeGlThreadStream(&badSurfStream, ctx, kMissingHandle, kMissingHandle);
+    ASSERT_TRUE(glInfo.onLoad(&badSurfStream));
+    glInfo.postLoadRefreshCurrentContextSurfacePtrs();
+    EXPECT_TRUE(glInfo.m_needsContextBindFromLoad);
+    ASSERT_NE(nullptr, glInfo.currContext);
+    EXPECT_EQ(ctx, glInfo.currContextHandleFromLoad);
+    EXPECT_EQ(kMissingHandle, glInfo.currDrawSurfHandleFromLoad);
+    {
+        ScopedGlFinishCounter finishCounter(&gl::s_gles2);
+        glInfo.finishBeforeSnapshot();
+        EXPECT_EQ(0, finishCounter.calls());
+    }
+
+    ASSERT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+    mRenderThreadInfo->setPuid(0);
+    mFb->removeGraphicsProcessResources(kTestPuid);
 }
 
 // Tests that snapshot works to save the state of a single ColorBuffer; we

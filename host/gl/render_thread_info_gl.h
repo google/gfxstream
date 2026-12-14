@@ -58,6 +58,13 @@ struct RenderThreadInfoGl {
     // FrameBuffer repopulates the contexts.
     void postLoadRefreshCurrentContextSurfacePtrs();
 
+    void clearPendingLoadBind() {
+        currContextHandleFromLoad = 0;
+        currDrawSurfHandleFromLoad = 0;
+        currReadSurfHandleFromLoad = 0;
+        m_needsContextBindFromLoad = false;
+    }
+
     // The unique id of owner guest process of this render thread
     uint64_t m_puid = 0;
 
@@ -70,9 +77,10 @@ struct RenderThreadInfoGl {
     WindowSurfaceSet                m_windowSet;
 
     // Current EGL context, draw surface and read surface.
-    HandleType currContextHandleFromLoad;
-    HandleType currDrawSurfHandleFromLoad;
-    HandleType currReadSurfHandleFromLoad;
+    HandleType currContextHandleFromLoad = 0;
+    HandleType currDrawSurfHandleFromLoad = 0;
+    HandleType currReadSurfHandleFromLoad = 0;
+    bool m_needsContextBindFromLoad = false;
 
     EmulatedEglContextPtr currContext;
     EmulatedEglWindowSurfacePtr currDrawSurf;

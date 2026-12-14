@@ -268,6 +268,7 @@ cc_test(
         "//host/decoder_common:gfxstream_host_decoder_common",
         "//host/features:gfxstream_host_features",
         "//host/gl:gfxstream_opengl_server",
+        "//host/gl/OpenGLESDispatch:gfxstream_host_openglesdispatch_headers",
         "//host/gl/gles1_dec:gfxstream_gles1_dec",
         "//host/gl/gles2_dec:gfxstream_gles2_dec",
         "//host/gl/glestranslator/common:gfxstream_glestranslator_common",
