@@ -201,7 +201,22 @@ class EmulationGl {
     void loadProcOwnedImages(Stream* stream);
     void loadAllImages(Stream* stream, const gfxstream::ITextureLoaderPtr& textureLoader);
     void postLoad(Stream* stream);
+    struct GlResourceCounts {
+        size_t contexts = 0;
+        size_t windows = 0;
+        size_t images = 0;
+        size_t procOwnedContexts = 0;
+        size_t procOwnedWindows = 0;
+        size_t procOwnedImages = 0;
+
+        bool empty() const {
+            return contexts == 0 && windows == 0 && images == 0 && procOwnedContexts == 0 &&
+                   procOwnedWindows == 0 && procOwnedImages == 0;
+        }
+    };
+
     std::vector<HandleType> cleanupProcGLObjects(uint64_t puid);
+    GlResourceCounts getGlResourceCounts() const;
     bool hasContextsOrWindowSurfaces() const;
     void clearContextsAndWindowSurfaces();
     bool hasProcOwnedResources() const;

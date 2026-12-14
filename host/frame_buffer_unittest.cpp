@@ -3272,6 +3272,58 @@ TEST_F(FrameBufferTest, RenderThreadLoopSkipsInvalidContextIdPuid) {
     channel.reset();
 }
 
+TEST_F(FrameBufferTest, SnapshotLoadClearsStaleUnownedEglImageAfterProcTeardown) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled (b/585980063).";
+    }
+
+    // Save a clean snapshot with no live GL objects.
+    saveSnapshot();
+
+    // Create a process-owned context and surface so onLoad() takes the per-process teardown branch
+    // rather than the legacy-image force-cleanup shortcut.
+    constexpr uint64_t kTestPuid = 42ULL;
+    mFb->createGraphicsProcessResources(kTestPuid);
+    mRenderThreadInfo->setPuid(kTestPuid);
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_2);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    ASSERT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    const auto* gl = LazyLoadedGLESv2Dispatch::get();
+    GLuint tex = 0;
+    gl->glGenTextures(1, &tex);
+    ASSERT_NE(0u, tex);
+    gl->glBindTexture(GL_TEXTURE_2D, tex);
+    const uint8_t pixel[4] = {0x11, 0x22, 0x33, 0xFF};
+    gl->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    gl->glBindTexture(GL_TEXTURE_2D, 0);
+
+    // Create an EGL image with puid == 0 so it is tracked in mImages but excluded from
+    // mProcOwnedEmulatedEglImages and survives per-process teardown during onLoad().
+    mRenderThreadInfo->setPuid(0);
+    HandleType orphanImage = mFb->createEmulatedEglImage(ctx, EGL_GL_TEXTURE_2D_KHR, tex);
+    ASSERT_NE((HandleType)0, orphanImage);
+    ASSERT_TRUE(mFb->bindContext(0, 0, 0));
+
+    const auto before = mFb->getEmulationGl()->getGlResourceCounts();
+    EXPECT_EQ(1u, before.contexts);
+    EXPECT_EQ(1u, before.windows);
+    EXPECT_EQ(1u, before.images);
+    EXPECT_EQ(1u, before.procOwnedContexts);
+    EXPECT_EQ(1u, before.procOwnedWindows);
+    EXPECT_EQ(0u, before.procOwnedImages);
+    EXPECT_TRUE(mFb->getEmulationGl()->hasProcOwnedResources());
+
+    loadSnapshot();
+    mSnapshotTextureSaverLoader->join();
+
+    EXPECT_TRUE(mFb->getEmulationGl()->getGlResourceCounts().empty());
+    EXPECT_FALSE(mFb->getEmulationGl()->hasContextsOrWindowSurfaces());
+    EXPECT_FALSE(mFb->destroyEmulatedEglImage(orphanImage));
+}
+
 TEST_F(FrameBufferTest, CreateEmulatedEglFenceSyncWithoutCurrentContext) {
     if (!mFb->hasEmulationGl()) {
         GTEST_SKIP() << "GL emulation not enabled.";

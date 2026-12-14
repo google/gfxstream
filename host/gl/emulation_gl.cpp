@@ -1423,13 +1423,34 @@ void EmulationGl::postSave(Stream* stream) {
     }
 }
 
+EmulationGl::GlResourceCounts EmulationGl::getGlResourceCounts() const {
+    GlResourceCounts counts;
+    counts.contexts = mContexts.size();
+    counts.windows = mWindows.size();
+    counts.images = mImages.size();
+    counts.procOwnedContexts = mProcOwnedEmulatedEglContexts.size();
+    counts.procOwnedWindows = mProcOwnedEmulatedEglWindowSurfaces.size();
+    counts.procOwnedImages = mProcOwnedEmulatedEglImages.size();
+    return counts;
+}
+
 bool EmulationGl::hasContextsOrWindowSurfaces() const {
-    return !mContexts.empty() || !mWindows.empty();
+    return !getGlResourceCounts().empty();
 }
 
 void EmulationGl::clearContextsAndWindowSurfaces() {
+    {
+        RecursiveScopedContextBind bind(getColorBufferContextHelper());
+        mWindows.clear();
+        mImages.clear();
+        mProcOwnedEmulatedEglWindowSurfaces.clear();
+        mProcOwnedEmulatedEglImages.clear();
+    }
+
+    // Unbind before tearing down contexts, matching cleanupProcGLObjects().
+    gfxstream::base::AutoWriteLock contextLock(mContextStructureLock);
     mContexts.clear();
-    mWindows.clear();
+    mProcOwnedEmulatedEglContexts.clear();
 }
 
 bool EmulationGl::hasProcOwnedResources() const {
