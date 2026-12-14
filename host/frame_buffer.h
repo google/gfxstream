@@ -216,6 +216,7 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     std::shared_ptr<ProcessResources> removeGraphicsProcessResources(uint64_t puid);
     void signalGuestProcessDead(uint64_t puid);
     void enqueueAsyncCleanup(std::function<void()> cleanup);
+    static constexpr std::chrono::milliseconds kDefaultCleanupTimeout{15000};
     bool waitForAllPendingCleanups(
         std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
@@ -552,6 +553,9 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
 
     bool isFastBlitSupported() const;
     void disableFastBlitForTesting();
+    void decColorBufferRefCountNoDestroyForTesting(HandleType p_colorbuffer,
+                                                   uint64_t backdateUs = 0);
+    bool postOnlyOnMainThreadForTesting() const;
 
     // Create an eglImage and return its handle.  Reference:
     // https://www.khronos.org/registry/egl/extensions/KHR/EGL_KHR_image_base.txt

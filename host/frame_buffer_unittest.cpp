@@ -7564,6 +7564,138 @@ TEST_F(FrameBufferTest, WaitUntilInitializedReturnsTrueWhenInitialized) {
     EXPECT_TRUE(FrameBuffer::waitUntilInitialized(std::chrono::milliseconds(50)));
 }
 
+TEST_F(FrameBufferTest, OnSaveSweepsPendingLastColorBufferRefAndDelayedCloses) {
+    // Re-initialize FrameBuffer with RefCountPipe enabled so ColorBuffers start with refcount=1
+    // and are released asynchronously through onLastColorBufferRef() ->
+    // mOutstandingColorBufferDestroys.
+    delete mRenderThreadInfo;
+    mRenderThreadInfo = nullptr;
+    FrameBuffer::finalize();
+    mFb = nullptr;
+
+    FeatureSet features = {};
+    features.EglOnEgl.setEnabled(!shouldUseHostGpu());
+    features.RefCountPipe.setEnabled(true);
+    ASSERT_TRUE(FrameBuffer::initialize(mWidth, mHeight, features, mUseSubWindow));
+    mFb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, mFb);
+    if (mUseSubWindow) {
+        mFb->setupSubWindow(
+            (FBNativeWindowType)(uintptr_t)mWindow->getFramebufferNativeWindow(),
+            0, 0, mWidth, mHeight, mWidth, mHeight,
+            mWindow->getDevicePixelRatio(), 0, false, false);
+        mWindow->messageLoop();
+    }
+    mRenderThreadInfo = new RenderThreadInfo();
+    mRenderThreadInfo->initGl(mFb->getEmulationGl());
+
+    HandleType closedHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, closedHandle);
+    HandleType postDelayedHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, postDelayedHandle);
+    HandleType expiredHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, expiredHandle);
+    HandleType onSaveExpiredHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, onSaveExpiredHandle);
+    HandleType liveHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, liveHandle);
+
+    // Simulate the post thread dropping the final refcount (1 -> 0) past the 1s closing delay and
+    // verify sweepColorBuffersLocked() (triggered via createColorBuffer) drains it without onSave.
+    constexpr uint64_t kExpiredCloseAgeUs = 1500000ULL;
+    mFb->decColorBufferRefCountNoDestroyForTesting(expiredHandle, kExpiredCloseAgeUs);
+    EXPECT_NE(nullptr, mFb->findColorBuffer(expiredHandle));
+    HandleType sweepTrigger =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, sweepTrigger);
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(expiredHandle));
+
+    // Enqueue a RefCountPipe close, an expired post-thread delayed close, and a fresh (unexpired)
+    // post-thread delayed close.
+    mFb->onLastColorBufferRef(closedHandle);
+    mFb->onLastColorBufferRef(sweepTrigger);
+    mFb->decColorBufferRefCountNoDestroyForTesting(onSaveExpiredHandle, kExpiredCloseAgeUs);
+    mFb->decColorBufferRefCountNoDestroyForTesting(postDelayedHandle);
+    EXPECT_NE(nullptr, mFb->findColorBuffer(closedHandle));
+    EXPECT_NE(nullptr, mFb->findColorBuffer(onSaveExpiredHandle));
+    EXPECT_NE(nullptr, mFb->findColorBuffer(postDelayedHandle));
+
+    // onSave() must sweep mOutstandingColorBufferDestroys and expired delayed closes on all
+    // platforms, and force-flush unexpired delayed closes under RefCountPipe except when
+    // postOnlyOnMainThread() is active (macOS QEMU2).
+    saveSnapshot();
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(closedHandle));
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(sweepTrigger));
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(onSaveExpiredHandle));
+    if (mFb->postOnlyOnMainThreadForTesting()) {
+        EXPECT_NE(nullptr, mFb->findColorBuffer(postDelayedHandle));
+    } else {
+        EXPECT_EQ(nullptr, mFb->findColorBuffer(postDelayedHandle));
+    }
+    EXPECT_NE(nullptr, mFb->findColorBuffer(liveHandle));
+
+    loadSnapshot();
+    mSnapshotTextureSaverLoader->join();
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(closedHandle));
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(onSaveExpiredHandle));
+    if (mFb->postOnlyOnMainThreadForTesting()) {
+        EXPECT_NE(nullptr, mFb->findColorBuffer(postDelayedHandle));
+    } else {
+        EXPECT_EQ(nullptr, mFb->findColorBuffer(postDelayedHandle));
+    }
+    EXPECT_NE(nullptr, mFb->findColorBuffer(liveHandle));
+
+    mFb->onLastColorBufferRef(liveHandle);
+    saveSnapshot();
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(liveHandle));
+}
+
+TEST_F(FrameBufferTest, OnSavePreservesGracePeriodWhenRefCountPipeDisabled) {
+    // Default fixture has RefCountPipe and NoDelayCloseColorBuffer disabled; closeColorBuffer()
+    // queues refcount-0 buffers onto m_colorBufferDelayedCloseList for a 1s re-open grace period.
+    HandleType graceHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, graceHandle);
+    HandleType expiredHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, expiredHandle);
+    HandleType liveHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, liveHandle);
+
+    ASSERT_EQ(0, mFb->openColorBuffer(graceHandle));
+    ASSERT_EQ(0, mFb->openColorBuffer(expiredHandle));
+    ASSERT_EQ(0, mFb->openColorBuffer(liveHandle));
+    mFb->closeColorBuffer(graceHandle);
+    constexpr uint64_t kExpiredCloseAgeUs = 1500000ULL;
+    mFb->decColorBufferRefCountNoDestroyForTesting(expiredHandle, kExpiredCloseAgeUs);
+    EXPECT_NE(nullptr, mFb->findColorBuffer(graceHandle));
+    EXPECT_NE(nullptr, mFb->findColorBuffer(expiredHandle));
+
+    // onSave() must drain expired entries via sweepColorBuffersLocked() while keeping the freshly
+    // closed buffer re-openable for a live guest running past the save.
+    saveSnapshot();
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(expiredHandle));
+    EXPECT_NE(nullptr, mFb->findColorBuffer(graceHandle));
+    EXPECT_EQ(0, mFb->openColorBuffer(graceHandle));
+    EXPECT_NE(nullptr, mFb->findColorBuffer(liveHandle));
+
+    loadSnapshot();
+    mSnapshotTextureSaverLoader->join();
+    EXPECT_EQ(nullptr, mFb->findColorBuffer(expiredHandle));
+    EXPECT_NE(nullptr, mFb->findColorBuffer(graceHandle));
+    EXPECT_EQ(0, mFb->openColorBuffer(graceHandle));
+    EXPECT_NE(nullptr, mFb->findColorBuffer(liveHandle));
+
+    mFb->closeColorBuffer(graceHandle);
+    mFb->closeColorBuffer(liveHandle);
+}
+
 class GuardedReplyStream : public IOStream {
    public:
     static constexpr size_t kGuardSize = 64;
