@@ -57,7 +57,7 @@ namespace host {
 //   in the context of RenderWindow thread, which will become blocked on the UI
 //   thread, which may in turn be blocked on something else.
 static const bool kUseSubwindowThread = false;
-static constexpr auto kCleanupTimeout = std::chrono::milliseconds(15000);
+static constexpr auto kCleanupTimeout = FrameBuffer::kDefaultCleanupTimeout;
 // Graceful drain window for a closing ASG RenderThread before forcing its
 // decoders to stop. Must stay well below kCleanupTimeout so a wedged guest
 // stream cannot block snapshot pre-save cleanup waits.

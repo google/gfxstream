@@ -768,6 +768,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     bool isFastBlitSupported() const;
     void disableFastBlitForTesting();
+    void decColorBufferRefCountNoDestroyForTesting(HandleType p_colorbuffer,
+                                                   uint64_t backdateUs = 0);
 
     // Create an eglImage and return its handle.  Reference:
     // https://www.khronos.org/registry/egl/extensions/KHR/EGL_KHR_image_base.txt
@@ -954,6 +956,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     void recomputeLayout();
     void setDisplayPoseInSkinUI(int totalHeight);
     void sweepColorBuffersLocked();
+    bool drainPendingWorkBeforeSnapshot(const char* operation);
 
     std::future<void> blockPostWorker(std::future<void> continueSignal);
 
@@ -2687,21 +2690,26 @@ void FrameBuffer::Impl::performDelayedColorBufferCloseLocked(bool forced) {
     static constexpr uint64_t kColorBufferClosingDelayUs = 1000000LL;
 
     const auto now = gfxstream::base::getUnixTimeUs();
-    auto it = m_colorBufferDelayedCloseList.begin();
-    while (it != m_colorBufferDelayedCloseList.end() &&
-           (forced ||
-           it->ts + kColorBufferClosingDelayUs <= now)) {
-        if (it->cbHandle != 0) {
-            AutoLock colorBufferMapLock(m_colorBufferMapLock);
-            const auto& cb = m_colorbuffers.find(it->cbHandle);
-            if (cb != m_colorbuffers.end()) {
-                m_colorbuffers.erase(cb);
+    std::vector<ColorBufferPtr> toDestroy;
+    {
+        AutoLock colorBufferMapLock(m_colorBufferMapLock);
+        auto it = m_colorBufferDelayedCloseList.begin();
+        for (; it != m_colorBufferDelayedCloseList.end() &&
+               (forced || it->ts + kColorBufferClosingDelayUs <= now);
+             ++it) {
+            if (it->cbHandle == 0) {
+                continue;
             }
+            const auto cb = m_colorbuffers.find(it->cbHandle);
+            if (cb == m_colorbuffers.end() || cb->second.refcount != 0 ||
+                cb->second.closedTs != it->ts) {
+                continue;
+            }
+            toDestroy.push_back(std::move(cb->second.cb));
+            m_colorbuffers.erase(cb);
         }
-        ++it;
+        m_colorBufferDelayedCloseList.erase(m_colorBufferDelayedCloseList.begin(), it);
     }
-    m_colorBufferDelayedCloseList.erase(
-                m_colorBufferDelayedCloseList.begin(), it);
 }
 
 void FrameBuffer::Impl::eraseDelayedCloseColorBufferLocked(HandleType cb, uint64_t ts) {
@@ -4367,9 +4375,22 @@ bool FrameBuffer::Impl::onSave(Stream* stream,
         }
     }
 #endif
-    waitForAllPendingCleanups();
+    if (!drainPendingWorkBeforeSnapshot("onSave")) {
+        return false;
+    }
 
     AutoLock mutex(m_lock);
+    // Flush pending RefCountPipe closes and expired delayed-close ColorBuffers before
+    // preSave()/serialization so dead buffers and their EGLImages are neither written to the
+    // snapshot nor resurrected on load. Only force-flush unexpired delayed closes when the guest
+    // has no re-open grace period (RefCountPipe or NoDelayCloseColorBuffer), and keep the delay
+    // when postOnlyOnMainThread() dispatches async UI-thread posts carrying raw IColorBuffer*.
+    sweepColorBuffersLocked();
+    const bool forceDelayedClose =
+        (m_refCountPipeEnabled || m_noDelayCloseColorBufferEnabled) && !postOnlyOnMainThread();
+    if (forceDelayedClose) {
+        performDelayedColorBufferCloseLocked(true);
+    }
 
     // Refuse snapshot save before mutating GL save stage (preSave) or writing
     // stream bytes if any non-snapshottable Vulkan app is still active (for both
@@ -4561,6 +4582,9 @@ bool FrameBuffer::Impl::onSave(Stream* stream,
 
 bool FrameBuffer::Impl::onLoad(Stream* stream,
                                const ITextureLoaderPtr& textureLoader) NO_THREAD_SAFETY_ANALYSIS {
+    if (!drainPendingWorkBeforeSnapshot("onLoad")) {
+        return false;
+    }
     AutoLock lock(m_lock);
 
     GFXSTREAM_DEBUG("snapshot load: load framebuffer");
@@ -4656,7 +4680,6 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
             lock.lock();
             cleanupComplete = true;
         }
-        m_colorBufferDelayedCloseList.clear();
 #if GFXSTREAM_ENABLE_HOST_GLES
         if (m_emulationGl) {
             assert(!m_emulationGl->hasContextsOrWindowSurfaces());
@@ -4668,6 +4691,7 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
                 GFXSTREAM_ERROR("warning: on load, stale colorbuffers: %zu", m_colorbuffers.size());
                 m_colorbuffers.clear();
             }
+            m_colorBufferDelayedCloseList.clear();
         }
 #if GFXSTREAM_ENABLE_HOST_GLES
         if (m_emulationGl) {
@@ -5091,6 +5115,29 @@ void FrameBuffer::Impl::sweepColorBuffersLocked() {
     while (mOutstandingColorBufferDestroys.tryReceive(&handleToDestroy)) {
         decColorBufferRefCountLocked(handleToDestroy);
     }
+    performDelayedColorBufferCloseLocked(false);
+}
+
+bool FrameBuffer::Impl::drainPendingWorkBeforeSnapshot(const char* operation) {
+    const auto timeout = FrameBuffer::kDefaultCleanupTimeout;
+    const auto timeoutMs = static_cast<long long>(timeout.count());
+    if (!waitForAllPendingCleanups(timeout)) {
+        GFXSTREAM_ERROR(
+            "FrameBuffer::%s: timed out after %lld ms waiting for pending process cleanups; "
+            "aborting snapshot to avoid racing with teardown. Check for wedged render threads.",
+            operation, timeoutMs);
+        return false;
+    }
+    if (m_postThreadStarted.load(std::memory_order_acquire) &&
+        !m_postThread.waitQueuedItems(timeout)) {
+        GFXSTREAM_ERROR(
+            "FrameBuffer::%s: timed out after %lld ms waiting for queued post-thread work; "
+            "aborting snapshot to avoid racing with post-thread refcount drops. Check for a "
+            "stalled host display post.",
+            operation, timeoutMs);
+        return false;
+    }
+    return true;
 }
 
 std::future<void> FrameBuffer::Impl::blockPostWorker(std::future<void> continueSignal) {
@@ -5688,6 +5735,32 @@ bool FrameBuffer::Impl::isFastBlitSupported() const {
 void FrameBuffer::Impl::disableFastBlitForTesting() {
     ENSURE_GL_EMULATION_VOID();
     m_emulationGl->disableFastBlitForTesting();
+}
+
+void FrameBuffer::Impl::decColorBufferRefCountNoDestroyForTesting(HandleType p_colorbuffer,
+                                                                  uint64_t backdateUs) {
+    decColorBufferRefCountNoDestroy(p_colorbuffer);
+    if (backdateUs == 0) {
+        return;
+    }
+    AutoLock colorBufferMapLock(m_colorBufferMapLock);
+    auto c = m_colorbuffers.find(p_colorbuffer);
+    if (c == m_colorbuffers.end() || c->second.refcount != 0) {
+        return;
+    }
+    const uint64_t oldTs = c->second.closedTs;
+    const uint64_t newTs = (oldTs > backdateUs) ? (oldTs - backdateUs) : 0;
+    c->second.closedTs = newTs;
+    for (auto it = m_colorBufferDelayedCloseList.rbegin();
+         it != m_colorBufferDelayedCloseList.rend(); ++it) {
+        if (it->cbHandle == p_colorbuffer && it->ts == oldTs) {
+            it->ts = newTs;
+            break;
+        }
+    }
+    std::stable_sort(
+        m_colorBufferDelayedCloseList.begin(), m_colorBufferDelayedCloseList.end(),
+        [](const ColorBufferCloseInfo& a, const ColorBufferCloseInfo& b) { return a.ts < b.ts; });
 }
 
 HandleType FrameBuffer::Impl::createEmulatedEglImage(HandleType contextHandle, EGLenum target,
@@ -6510,6 +6583,13 @@ EGLContext FrameBuffer::getGlobalEGLContext() const { return mImpl->getGlobalEGL
 bool FrameBuffer::isFastBlitSupported() const { return mImpl->isFastBlitSupported(); }
 
 void FrameBuffer::disableFastBlitForTesting() { mImpl->disableFastBlitForTesting(); }
+
+void FrameBuffer::decColorBufferRefCountNoDestroyForTesting(HandleType p_colorbuffer,
+                                                            uint64_t backdateUs) {
+    mImpl->decColorBufferRefCountNoDestroyForTesting(p_colorbuffer, backdateUs);
+}
+
+bool FrameBuffer::postOnlyOnMainThreadForTesting() const { return postOnlyOnMainThread(); }
 
 HandleType FrameBuffer::createEmulatedEglImage(HandleType context, EGLenum target, GLuint buffer) {
     return mImpl->createEmulatedEglImage(context, target, buffer);
