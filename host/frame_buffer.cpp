@@ -479,8 +479,14 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     void postWithCallback(HandleType p_colorbuffer, Post::CompletionCallback callback,
                           bool needLockAndBind = true);
-    bool hasGuestPostedAFrame() { return m_guestPostedAFrameTime.has_value(); }
-    void resetGuestPostedAFrame() { m_guestPostedAFrameTime = std::nullopt; }
+    bool hasGuestPostedAFrame() {
+        std::lock_guard<std::mutex> lock(m_guestPostedAFrameLock);
+        return m_guestPostedAFrameTime.has_value();
+    }
+    void resetGuestPostedAFrame() {
+        std::lock_guard<std::mutex> lock(m_guestPostedAFrameLock);
+        m_guestPostedAFrameTime = std::nullopt;
+    }
 
     void doPostCallback(void* pixels, uint32_t displayId);
 
@@ -928,9 +934,15 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     PostResult postImplSync(HandleType p_colorbuffer, bool needLockAndBind = true,
                             bool repaint = false,
                             std::optional<uint32_t> postedDisplayId = std::nullopt);
-    void setGuestPostedAFrame() {
-        m_guestPostedAFrameTime = std::chrono::steady_clock::now();
-        m_framebuffer->fireEvent({FrameBufferChange::FrameReady, mFrameNumber++});
+    void setGuestPostedAFrame() { setGuestPostedAFrameAt(std::chrono::steady_clock::now()); }
+    void setGuestPostedAFrameAt(std::chrono::steady_clock::time_point nowTime) {
+        uint64_t frameNumber = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_guestPostedAFrameLock);
+            m_guestPostedAFrameTime = nowTime;
+            frameNumber = mFrameNumber++;
+        }
+        m_framebuffer->fireEvent({FrameBufferChange::FrameReady, frameNumber});
     }
     bool createColorBufferWithResourceHandleLocked(int p_width, int p_height,
                                                    GfxstreamFormat format, HandleType handle,
@@ -967,7 +979,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     gfxstream::base::Lock m_lock;
     gfxstream::base::Lock m_colorBufferMapLock ACQUIRED_AFTER(m_lock);
-    uint64_t mFrameNumber = 0;
+    // Guards m_guestPostedAFrameTime and mFrameNumber. Leaf lock: never acquire
+    // other locks or fire events while held.
+    std::mutex m_guestPostedAFrameLock;
+    uint64_t mFrameNumber GUARDED_BY(m_guestPostedAFrameLock) = 0;
     FBNativeWindowType m_nativeWindow = 0;
 
     std::unordered_map<HandleType, ReferenceCountedColorBuffer> m_colorbuffers;
@@ -1023,7 +1038,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
         uint32_t height;
     };
     gfxstream::base::WorkerProcessingResult sendReadbackWorkerCmd(const Readback& readback);
-    std::optional<std::chrono::steady_clock::time_point> m_guestPostedAFrameTime;
+    std::optional<std::chrono::steady_clock::time_point> m_guestPostedAFrameTime
+        GUARDED_BY(m_guestPostedAFrameLock);
 
     struct onPost {
         Renderer::OnPostCallback cb;
@@ -3118,6 +3134,15 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImplWithLockMode(
     if (needLock) {
         lock.emplace(m_lock);
     }
+    if (!repaint) {
+#ifndef CONFIG_AEMU
+        // Release any superseded deferred compose before binding the GL context so
+        // decColorBufferRefCountLocked() acquires m_colorBufferMapLock before the
+        // GL context mutex (matching createColorBuffer()'s canonical lock order).
+        erasePendingHeadlessComposeLocked(effectiveDisplayId.value_or(0));
+#endif
+        recordLastPostedColorBufferLocked(p_colorbuffer, effectiveDisplayId);
+    }
 #if GFXSTREAM_ENABLE_HOST_GLES
     std::optional<RecursiveScopedContextBind> bind;
     if (needBind && m_emulationGl) {
@@ -3125,13 +3150,6 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImplWithLockMode(
     }
 #endif
     AsyncResult ret = AsyncResult::FAIL_AND_CALLBACK_NOT_SCHEDULED;
-
-    if (!repaint) {
-#ifndef CONFIG_AEMU
-        erasePendingHeadlessComposeLocked(effectiveDisplayId.value_or(0));
-#endif
-        recordLastPostedColorBufferLocked(p_colorbuffer, effectiveDisplayId);
-    }
 
     colorBuffer->touch();
     const bool shouldPostToSubWin = m_subWin && postToSubWin;
@@ -5345,8 +5363,12 @@ void FrameBuffer::Impl::setScreenBackground(int width, int height, const uint8_t
     if (lastPosted) {
         const std::chrono::milliseconds maxUpdateLatency(1000 / 30);
         const auto nowTime = std::chrono::steady_clock::now();
-        bool shouldRepost = !m_guestPostedAFrameTime ||
-                            (nowTime - m_guestPostedAFrameTime.value()) > maxUpdateLatency;
+        bool shouldRepost = false;
+        {
+            std::lock_guard<std::mutex> lock(m_guestPostedAFrameLock);
+            shouldRepost = !m_guestPostedAFrameTime ||
+                           (nowTime - m_guestPostedAFrameTime.value()) > maxUpdateLatency;
+        }
         if (prevImageSize != mScreenBackgroundImage.m_rgbaData.size()) {
             // Always repost if the image size has changed, e.g. disabling background image
             shouldRepost = true;
@@ -5386,8 +5408,7 @@ void FrameBuffer::Impl::setScreenBackground(int width, int height, const uint8_t
 #else
             postImplSync(lastPosted, true, true);
 #endif
-            m_guestPostedAFrameTime = nowTime;
-            m_framebuffer->fireEvent({FrameBufferChange::FrameReady, mFrameNumber++});
+            setGuestPostedAFrameAt(nowTime);
         }
     }
 }

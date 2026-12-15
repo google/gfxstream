@@ -23,12 +23,14 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "context_helper.h"
 #include "gfxstream/ManagedDescriptor.h"
+#include "gfxstream/ThreadAnnotations.h"
 #include "gfxstream/host/features.h"
 #include "gfxstream/host/gfxstream_format.h"
 #include "gfxstream/host/hwc2.h"
@@ -255,7 +257,11 @@ class ColorBufferGl {
     std::unique_ptr<YUVConverter> m_yuv_converter;
     HandleType mHndl;
 
-    GLsync m_sync = nullptr;
+    // Guards m_sync and serializes eglSetImageFenceANDROID() /
+    // eglWaitImageFenceANDROID() so a concurrent setSync() cannot delete the
+    // previous GLsync while waitSync() is waiting on it.
+    std::mutex m_syncMutex;
+    GLsync m_sync GUARDED_BY(m_syncMutex) = nullptr;
     bool m_fastBlitSupported = false;
     bool m_vulkanOnly = false;
 
