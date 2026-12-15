@@ -119,7 +119,7 @@ private:
     std::unordered_map<GLenum, GLint> m_texParam;
     loader_t m_loader;
     GlobalNameSpace* m_globalNamespace = nullptr;
-    bool m_isDirty = true;
+    std::atomic<bool> m_isDirty{true};
     std::atomic<bool> m_loadedFromStream { false };
 };
 

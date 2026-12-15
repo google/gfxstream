@@ -873,7 +873,7 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
 
     if (m_fastBlitSupported) {
         s_gles2.glFlush();
-        m_sync = (GLsync)s_egl.eglSetImageFenceANDROID(m_display, m_eglImage);
+        setSync();
     }
 
     return true;
@@ -918,7 +918,7 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
 
     if (m_fastBlitSupported) {
         s_egl.eglBlitFromCurrentReadBufferANDROID(m_display, m_eglImage);
-        m_sync = (GLsync)s_egl.eglSetImageFenceANDROID(m_display, m_eglImage);
+        setSync();
     } else {
         // Copy the content of the current read surface into m_blitEGLImage.
         // This is done by creating a temporary texture, bind it to the EGLImage
@@ -1129,11 +1129,13 @@ GLuint ColorBufferGl::getViewportScaledTexture() {
 }
 
 void ColorBufferGl::setSync(bool debug) {
+    std::lock_guard<std::mutex> lock(m_syncMutex);
     m_sync = (GLsync)s_egl.eglSetImageFenceANDROID(m_display, m_eglImage);
     if (debug) fprintf(stderr, "%s: %u to %p\n", __func__, getHndl(), m_sync);
 }
 
 void ColorBufferGl::waitSync(bool debug) {
+    std::lock_guard<std::mutex> lock(m_syncMutex);
     if (debug) fprintf(stderr, "%s: %u sync %p\n", __func__, getHndl(), m_sync);
     if (m_sync) {
         s_egl.eglWaitImageFenceANDROID(m_display, m_sync);

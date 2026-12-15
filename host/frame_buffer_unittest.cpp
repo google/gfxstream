@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 
 #include "gfxstream/common/logging.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
@@ -4886,6 +4887,80 @@ TEST_F(FrameBufferTest, HeadlessComposeConcurrentAttachDetachAndCompose) {
     mFb->closeColorBuffer(target);
 }
 
+TEST_F(FrameBufferTest, HeadlessComposeConcurrentGuestPostedFrameAndEvents) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
+    }
+    const HandleType target =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, target);
+    ASSERT_EQ(0, mFb->openColorBuffer(target));
+    fillColorBufferRgba(mFb, target, mWidth, mHeight, {0, 0, 0, 255});
+
+    PixelCaptureContext ctx{mFb};
+    mFb->setPostCallback(&PixelCaptureContext::onPost, &ctx, /*displayId=*/0,
+                         /*useBgraReadback=*/false);
+    mFb->resetGuestPostedAFrame();
+
+    std::mutex eventMutex;
+    std::vector<uint64_t> frameNumbers;
+    gfxstream::base::RaiiEventListener<FrameBuffer, FrameBufferChangeEvent> listener(
+        mFb, [&](const FrameBufferChangeEvent evt) {
+            if (evt.change == FrameBufferChange::FrameReady) {
+                std::lock_guard<std::mutex> lock(eventMutex);
+                frameNumbers.push_back(evt.frameNumber);
+            }
+        });
+
+    constexpr uint8_t kNumFrames = 40;
+    constexpr int kMaxViewerCycles = 40;
+    std::atomic<bool> start{false};
+    std::atomic<bool> writerDone{false};
+
+    std::thread writer([&]() {
+        RenderThreadInfo rti;
+        rti.initGl(mFb->getEmulationGl());
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        for (uint8_t i = 1; i <= kNumFrames; ++i) {
+            auto buf = makeSolidComposeV2(0, target, mWidth, mHeight, {i, 0, 0, 255});
+            EXPECT_TRUE(mFb->compose(static_cast<uint32_t>(buf.size()), buf.data(), /*post=*/true));
+            std::this_thread::yield();
+        }
+        writerDone.store(true, std::memory_order_release);
+    });
+
+    std::thread viewer([&]() {
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        for (int cycle = 0; cycle < kMaxViewerCycles && !writerDone.load(std::memory_order_acquire);
+             ++cycle) {
+            mFb->repost();
+            (void)mFb->hasGuestPostedAFrame();
+            mFb->resetGuestPostedAFrame();
+            std::this_thread::yield();
+        }
+    });
+
+    start.store(true, std::memory_order_release);
+    writer.join();
+    viewer.join();
+
+    EXPECT_TRUE(mFb->repost());
+    EXPECT_TRUE(mFb->hasGuestPostedAFrame());
+    EXPECT_EQ((std::array<uint8_t, 4>{kNumFrames, 0, 0, 255}), ctx.lastPixel);
+
+    {
+        std::lock_guard<std::mutex> lock(eventMutex);
+        EXPECT_GE(frameNumbers.size(), static_cast<size_t>(kNumFrames));
+        std::unordered_set<uint64_t> uniqueFrameNumbers(frameNumbers.begin(), frameNumbers.end());
+        EXPECT_EQ(frameNumbers.size(), uniqueFrameNumbers.size());
+    }
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(target);
+}
+
 TEST(FrameBufferDeferredComposeTest, PinsClosedLayerAndTargetUntilFlushAndReleasesAfter) {
     ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment());
     if (!gfxstream::testing::IsGraphicsTestEnvironmentProvidingGlesDriver()) {
@@ -4946,6 +5021,76 @@ TEST(FrameBufferDeferredComposeTest, PinsClosedLayerAndTargetUntilFlushAndReleas
     EXPECT_EQ(-1, fb->openColorBuffer(target));
 
     fb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+}
+
+TEST(FrameBufferDeferredComposeTest, DirectPostSupersedesClosedPendingTargetAndReleasesRefs) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment());
+    if (!gfxstream::testing::IsGraphicsTestEnvironmentProvidingGlesDriver()) {
+        GTEST_SKIP() << "Requires a GLES driver.";
+    }
+    constexpr int kSize = 64;
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_HEADLESS", "1");
+    FeatureSet features = {};
+    features.EglOnEgl.setEnabled(!shouldUseHostGpu());
+    features.NoDelayCloseColorBuffer.setEnabled(true);
+
+    const bool initialized =
+        FrameBuffer::initialize(kSize, kSize, features, /*useSubWindow=*/false);
+    struct ScopedFinalize {
+        bool active = false;
+        ~ScopedFinalize() {
+            if (active) {
+                FrameBuffer::finalize();
+            }
+        }
+    } guard{initialized};
+    ASSERT_TRUE(initialized);
+
+    FrameBuffer* fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    auto rti = std::make_unique<RenderThreadInfo>();
+    rti->initGl(fb->getEmulationGl());
+
+    const HandleType pendingTarget =
+        fb->createColorBuffer(kSize, kSize, GfxstreamFormat::R8G8B8A8_UNORM);
+    const HandleType pendingLayer =
+        fb->createColorBuffer(kSize, kSize, GfxstreamFormat::R8G8B8A8_UNORM);
+    const HandleType directTarget =
+        fb->createColorBuffer(kSize, kSize, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, pendingTarget);
+    ASSERT_NE((HandleType)0, pendingLayer);
+    ASSERT_NE((HandleType)0, directTarget);
+    ASSERT_EQ(0, fb->openColorBuffer(pendingTarget));
+    ASSERT_EQ(0, fb->openColorBuffer(pendingLayer));
+    ASSERT_EQ(0, fb->openColorBuffer(directTarget));
+    fillColorBufferRgba(fb, pendingTarget, kSize, kSize, {0, 0, 0, 255});
+    fillColorBufferRgba(fb, pendingLayer, kSize, kSize, {0, 0, 255, 255});
+    fillColorBufferRgba(fb, directTarget, kSize, kSize, {255, 0, 0, 255});
+
+    fb->setPostCallback(nullptr, nullptr, /*displayId=*/0, /*useBgraReadback=*/false);
+
+    auto req = makeLayerComposeV2(0, pendingTarget, pendingLayer, kSize, kSize);
+    ASSERT_TRUE(fb->compose(static_cast<uint32_t>(req.size()), req.data(), /*post=*/true));
+
+    // Close both pinned handles while deferred, then supersede with a direct post()
+    // so erasePendingHeadlessComposeLocked() destroys the last refs before post()
+    // binds the GL context.
+    fb->closeColorBuffer(pendingLayer);
+    fb->closeColorBuffer(pendingTarget);
+
+    ASSERT_TRUE(fb->post(directTarget));
+    EXPECT_EQ(-1, fb->openColorBuffer(pendingLayer));
+    EXPECT_EQ(-1, fb->openColorBuffer(pendingTarget));
+
+    PixelCaptureContext ctx{fb};
+    fb->setPostCallback(&PixelCaptureContext::onPost, &ctx, /*displayId=*/0,
+                        /*useBgraReadback=*/false);
+    EXPECT_TRUE(fb->repost());
+    EXPECT_TRUE(ctx.hasPixel);
+    EXPECT_EQ((std::array<uint8_t, 4>{255, 0, 0, 255}), ctx.lastPixel);
+
+    fb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    fb->closeColorBuffer(directTarget);
 }
 #endif
 

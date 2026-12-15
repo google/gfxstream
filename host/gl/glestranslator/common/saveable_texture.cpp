@@ -708,7 +708,7 @@ void SaveableTexture::onSave(
                                 GLenum target, bool isDepth,
                                 std::unique_ptr<LevelImageData[]>& imgData) {
 
-            if (m_isDirty) {
+            if (m_isDirty.load(std::memory_order_acquire)) {
                 imgData.reset(new LevelImageData[numLevels]);
                 for (unsigned int level = 0; level < numLevels; level++) {
                     unsigned int& width = imgData.get()[level].m_width;
@@ -906,7 +906,7 @@ void SaveableTexture::onSave(
         // TODO: Don't keep those around in memory regardless of memory
         // pressure
 
-        m_isDirty = false || isLowMem;
+        m_isDirty.store(isLowMem, std::memory_order_release);
     } else if (m_target != 0) {
         // SaveableTexture is uninitialized iff a texture hasn't been bound,
         // which will give m_target==0
@@ -1232,13 +1232,9 @@ void SaveableTexture::fillEglImage(EglImage* eglImage) {
     }
 }
 
-void SaveableTexture::makeDirty() {
-    m_isDirty = true;
-}
+void SaveableTexture::makeDirty() { m_isDirty.store(true, std::memory_order_release); }
 
-bool SaveableTexture::isDirty() const {
-    return m_isDirty;
-}
+bool SaveableTexture::isDirty() const { return m_isDirty.load(std::memory_order_acquire); }
 
 void SaveableTexture::setTarget(GLenum target) {
     m_target = target;
