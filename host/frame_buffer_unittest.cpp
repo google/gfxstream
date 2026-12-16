@@ -51,6 +51,9 @@
 #include "common/gl_dispatch.h"
 #include "common/gles_context.h"
 #include "common/gles_pointer.h"
+#include "common/object_name_space.h"
+#include "common/saveable_texture.h"
+#include "gfxstream/host/stream_utils.h"
 #include "host/gl/gles2_dec/gles2_opcodes.h"
 #undef OP_last
 #include "host/gl/emulated_egl_fence_sync.h"
@@ -926,6 +929,147 @@ TEST_F(FrameBufferTest, SnapshotSingleColorBuffer) {
     EXPECT_TRUE(ImageMatches(mWidth, mHeight, 4, mWidth, forUpdate.data(), forRead.data()));
 
     mFb->closeColorBuffer(handle);
+}
+
+TEST_F(FrameBufferTest, SnapshotBackToBackColorBufferPreservesPixels) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled (b/585980063).";
+    }
+
+    HandleType handle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, handle);
+    ASSERT_EQ(0, mFb->openColorBuffer(handle));
+
+    TestTexture expected = createTestPatternRGBA8888(mWidth, mHeight);
+    mFb->updateColorBuffer(handle, 0, 0, mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM,
+                           expected.data());
+
+    saveSnapshot();
+    loadSnapshot();
+
+    // Save again before reading the loaded ColorBuffer: interrupt/join the background loader so
+    // GlobalNameSpace::m_textureMap is cleared cleanly while retaining the loader so
+    // SaveableTexture::onSave() -> touch() can lazily restore untouched textures.
+    auto firstLoader = mSnapshotTextureSaverLoader;
+    firstLoader->interrupt();
+    firstLoader->join();
+    saveSnapshot();
+    firstLoader.reset();
+
+    loadSnapshot();
+    mSnapshotTextureSaverLoader->join();
+    TestTexture actual =
+        createTestTextureRGBA8888SingleColor(mWidth, mHeight, 0.0f, 0.0f, 0.0f, 0.0f);
+    mFb->readColorBuffer(handle, 0, 0, mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM,
+                         actual.data(), actual.size());
+    EXPECT_TRUE(ImageMatches(mWidth, mHeight, 4, mWidth, expected.data(), actual.data()));
+
+    // After restore() frees m_levelData/m_loader and marks the texture dirty, a subsequent save
+    // (with the previous loader released) must still read back identical pixels from the GPU.
+    saveSnapshot();
+    loadSnapshot();
+    mSnapshotTextureSaverLoader->join();
+    TestTexture actualAfterRestore =
+        createTestTextureRGBA8888SingleColor(mWidth, mHeight, 0.0f, 0.0f, 0.0f, 0.0f);
+    mFb->readColorBuffer(handle, 0, 0, mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM,
+                         actualAfterRestore.data(), actualAfterRestore.size());
+    EXPECT_TRUE(
+        ImageMatches(mWidth, mHeight, 4, mWidth, expected.data(), actualAfterRestore.data()));
+
+    mFb->closeColorBuffer(handle);
+}
+
+TEST(SaveableTextureTest, RestoreAndOnSaveSafeWhenLoaderNullOrExpired) {
+    // Expired/unretained loader: invokes loader once, releases captured closure, and serializes
+    // m_target = 0 instead of asserting or dereferencing an empty m_levelData.
+    int loaderCalls = 0;
+    auto token = std::make_shared<int>(1);
+    std::weak_ptr<int> weakToken = token;
+    SaveableTexture expiredTex(
+        nullptr, [&loaderCalls, captured = std::move(token)](SaveableTexture*) { ++loaderCalls; });
+    EXPECT_FALSE(weakToken.expired());
+
+    MemStream expiredStream;
+    expiredTex.onSave(&expiredStream);
+    EXPECT_EQ(1, loaderCalls);
+    EXPECT_TRUE(weakToken.expired());
+    EXPECT_TRUE(expiredTex.isDirty());
+
+    // Repeated restore() and onSave() calls after m_loader is cleared must remain safe no-ops.
+    expiredTex.restore();
+    EXPECT_EQ(1, loaderCalls);
+    MemStream secondStream;
+    expiredTex.onSave(&secondStream);
+    secondStream.rewind();
+    EXPECT_EQ(0u, secondStream.getBe32());
+
+    // Null loader must also be handled cleanly without aborting.
+    SaveableTexture nullLoaderTex(nullptr, SaveableTexture::loader_t{});
+    MemStream nullStream;
+    nullLoaderTex.onSave(&nullStream);
+    nullLoaderTex.restore();
+    EXPECT_TRUE(nullLoaderTex.isDirty());
+    EXPECT_FALSE(nullLoaderTex.hasCpuData());
+    nullStream.rewind();
+    EXPECT_EQ(0u, nullStream.getBe32());
+}
+
+TEST_F(FrameBufferTest, SaveableTextureRestoreReleasesCpuDataAndLoader) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled (b/585980063).";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_2);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    ASSERT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    MemStream texStream;
+    constexpr uint32_t kDim = 2;
+    texStream.putBe32(GL_TEXTURE_2D);
+    texStream.putBe32(kDim);
+    texStream.putBe32(kDim);
+    texStream.putBe32(0);  // depth
+    texStream.putBe32(GL_RGBA);
+    texStream.putBe32(GL_RGBA);
+    texStream.putBe32(GL_UNSIGNED_BYTE);
+    texStream.putBe32(0);  // border
+    texStream.putBe32(0);  // texStorageLevels
+    texStream.putBe32(0);  // maxMipmapLevel
+    texStream.putBe32(kDim);
+    texStream.putBe32(kDim);
+    const std::vector<unsigned char> pixels(kDim * kDim * 4, 0xAB);
+    saveBuffer(&texStream, pixels);
+    texStream.putBe32(0);  // empty m_texParam
+    texStream.rewind();
+
+    GlobalNameSpace globalNameSpace;
+    auto token = std::make_shared<int>(1);
+    std::weak_ptr<int> weakToken = token;
+    bool hadCpuDataAfterLoad = false;
+    {
+        SaveableTexture tex(&globalNameSpace, [&texStream, &hadCpuDataAfterLoad,
+                                               captured = std::move(token)](SaveableTexture* self) {
+            self->loadFromStream(&texStream);
+            hadCpuDataAfterLoad = self->hasCpuData();
+        });
+        EXPECT_FALSE(weakToken.expired());
+        EXPECT_FALSE(tex.hasCpuData());
+        EXPECT_FALSE(tex.isDirty());
+
+        tex.touch();
+        EXPECT_TRUE(hadCpuDataAfterLoad);
+        EXPECT_NE(0u, tex.getGlobalName());
+        EXPECT_TRUE(weakToken.expired());
+        EXPECT_FALSE(tex.hasCpuData());
+        EXPECT_TRUE(tex.isDirty());
+    }
+
+    ASSERT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
 }
 
 // bug: 111360779

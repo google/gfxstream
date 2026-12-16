@@ -26,6 +26,11 @@ namespace host {
 
 class InMemoryTextureSaverLoader : public ITextureLoader, public ITextureSaver {
   public:
+    ~InMemoryTextureSaverLoader() override {
+        ITextureLoader::interrupt();
+        ITextureLoader::join();
+    }
+
     void saveTexture(uint32_t textureId, const saver_t& saver) override {
         MemStream stream;
         saver(&stream, nullptr);
