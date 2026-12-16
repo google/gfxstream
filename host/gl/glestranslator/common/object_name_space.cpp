@@ -369,7 +369,14 @@ void GlobalNameSpace::onLoad(gfxstream::Stream* stream,
                         this, [globalName, textureLoaderWPtr](
                                       SaveableTexture* saveableTexture) {
                             auto textureLoader = textureLoaderWPtr.lock();
-                            if (!textureLoader) return;
+                            if (!textureLoader) {
+                                GFXSTREAM_WARNING(
+                                    "snapshot load: ITextureLoader expired before lazy restore of "
+                                    "texture %u; skipping stream load. Keep ITextureLoader alive "
+                                    "until lazy textures finish restoring.",
+                                    globalName);
+                                return;
+                            }
                             textureLoader->loadTexture(
                                     globalName,
                                     [saveableTexture](

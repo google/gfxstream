@@ -80,6 +80,7 @@ class SaveableTexture : public gfxstream::LazySnapshotObj<SaveableTexture> {
     void loadFromStream(gfxstream::Stream* stream);
     void makeDirty();
     bool isDirty() const;
+    bool hasCpuData() const;
     void setTarget(GLenum target);
     void setMipmapLevelAtLeast(unsigned int level);
 
@@ -94,6 +95,8 @@ private:
     // have completed, so that the texture is fully defined before any other
     // context (render threads, FrameBuffer) can observe its name.
     void waitForCompletion(GLDispatch& dispatcher);
+    void releaseCpuData();
+    bool invokeLoader();
 
     unsigned int m_target = GL_TEXTURE_2D;
     unsigned int m_width = 0;

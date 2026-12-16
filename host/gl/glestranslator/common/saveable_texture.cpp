@@ -636,6 +636,7 @@ void SaveableTexture::loadFromStream(gfxstream::Stream* stream) {
 
 void SaveableTexture::onSave(
         gfxstream::Stream* stream) {
+    touch();
     stream->putBe32(m_target);
     stream->putBe32(m_width);
     stream->putBe32(m_height);
@@ -708,7 +709,7 @@ void SaveableTexture::onSave(
                                 GLenum target, bool isDepth,
                                 std::unique_ptr<LevelImageData[]>& imgData) {
 
-            if (m_isDirty.load(std::memory_order_acquire)) {
+            if (m_isDirty.load(std::memory_order_acquire) || !imgData) {
                 imgData.reset(new LevelImageData[numLevels]);
                 for (unsigned int level = 0; level < numLevels; level++) {
                     unsigned int& width = imgData.get()[level].m_width;
@@ -916,11 +917,44 @@ void SaveableTexture::onSave(
     }
 }
 
-void SaveableTexture::restore() {
-    assert(m_loader);
-    m_loader(this);
+void SaveableTexture::releaseCpuData() {
+    for (auto& levelData : m_levelData) {
+        levelData.reset();
+    }
+    m_isDirty.store(true, std::memory_order_release);
+}
 
-    if (!m_loadedFromStream.load()) {
+bool SaveableTexture::invokeLoader() {
+    const bool hadLoader = static_cast<bool>(m_loader);
+    if (hadLoader) {
+        {
+            loader_t loader = std::move(m_loader);
+            m_loader = nullptr;
+            loader(this);
+        }
+        if (m_loadedFromStream.load()) {
+            return true;
+        }
+    } else if (m_loadedFromStream.load() || m_globalName != 0 || m_globalTexObj) {
+        return false;
+    }
+
+    if (m_target != 0) {
+        GFXSTREAM_WARNING(
+            "snapshot load: failed to restore SaveableTexture %p: %s; "
+            "marking texture uninitialized (target=0). Keep ITextureLoader alive and valid "
+            "until lazy textures finish restoring.",
+            static_cast<const void*>(this),
+            hadLoader ? "texture loader returned without populating stream data"
+                      : "loader callback is null before stream load");
+    }
+    m_target = 0;
+    releaseCpuData();
+    return false;
+}
+
+void SaveableTexture::restore() {
+    if (!invokeLoader()) {
         return;
     }
 
@@ -1178,6 +1212,7 @@ void SaveableTexture::restore() {
         // up as black or garbage textures after a snapshot load.
         waitForCompletion(dispatcher);
     }
+    releaseCpuData();
 }
 
 void SaveableTexture::waitForCompletion(GLDispatch& dispatcher) {
@@ -1235,6 +1270,15 @@ void SaveableTexture::fillEglImage(EglImage* eglImage) {
 void SaveableTexture::makeDirty() { m_isDirty.store(true, std::memory_order_release); }
 
 bool SaveableTexture::isDirty() const { return m_isDirty.load(std::memory_order_acquire); }
+
+bool SaveableTexture::hasCpuData() const {
+    for (const auto& levelData : m_levelData) {
+        if (levelData != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
 
 void SaveableTexture::setTarget(GLenum target) {
     m_target = target;
