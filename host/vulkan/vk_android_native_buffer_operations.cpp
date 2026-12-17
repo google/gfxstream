@@ -23,6 +23,7 @@
 #include "goldfish_vk_private_defs.h"
 #include "gralloc_defs.h"
 #include "vk_common_operations.h"
+#include "vk_format_support.h"
 #include "vk_format_utils.h"
 #include "vulkan/vk_enum_string_helper.h"
 #include "vulkan_dispatch.h"
@@ -229,8 +230,15 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
             vk_insert_struct(createImageCi, extImageCi);
         }
 
-        VkResult createResult =
-            vk->vkCreateImage(out->mDevice, &createImageCi, pAllocator, &out->mImage);
+        VkResult createResult = VK_ERROR_INITIALIZATION_FAILED;
+        if (createImageCi.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+            createResult = CreateImageWithLinearDrmModifierFallback(vk, out->mDevice, createImageCi,
+                                                                    extImageCi.handleTypes,
+                                                                    &out->mImage, &createImageCi);
+        } else {
+            createResult =
+                vk->vkCreateImage(out->mDevice, &createImageCi, pAllocator, &out->mImage);
+        }
         if (createResult != VK_SUCCESS && createImageCi.tiling == VK_IMAGE_TILING_LINEAR) {
             vk_struct_chain_remove(&extImageCi, &createImageCi);
             createImageCi.tiling = VK_IMAGE_TILING_OPTIMAL;
