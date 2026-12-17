@@ -31,6 +31,7 @@
 #include "gfxstream/BumpPool.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
 #include "gfxstream/host/features.h"
+#include "gfxstream/memory/UdmabufCreator.h"
 #include "vulkan/render_thread_info_vk.h"
 #include "vulkan/vk_decoder_global_state.h"
 #include "vulkan/vk_snapshot_handles.h"
@@ -163,6 +164,9 @@ TEST_F(VkEmulationBufferTransferTest, TreatsZeroSizeTransfersAsNoOp) {
 }
 
 TEST_F(VkEmulationBufferTransferTest, RejectsUndersizedDepthStencilColorBufferTransfers) {
+    if (!mVkEmu->isFormatSupported(GfxstreamFormat::D32_FLOAT_S8_UINT)) {
+        GTEST_SKIP() << "D32_FLOAT_S8_UINT is not supported by this driver";
+    }
     constexpr uint32_t kWidth = 8;
     constexpr uint32_t kHeight = 8;
     constexpr uint32_t kColorBufferHandle = 3;
@@ -599,6 +603,192 @@ TEST_F(VkEmulationBufferTransferTest, ImportColorBufferWakesWaiterAndRejectsDupl
     }
 
     EXPECT_TRUE(mVkEmu->teardownVkColorBuffer(kImportedHandle));
+}
+#endif
+
+#if defined(__linux__) && !defined(__ANDROID__)
+template <typename T>
+const T* findPNextStruct(const void* pNext, VkStructureType sType) {
+    for (const auto* cur = static_cast<const VkBaseInStructure*>(pNext); cur != nullptr;
+         cur = cur->pNext) {
+        if (cur->sType == sType) {
+            return reinterpret_cast<const T*>(cur);
+        }
+    }
+    return nullptr;
+}
+
+TEST(VkEmulationLinuxDmaBufFallbackTest, DetectsExportableAndImportOnlyDmaBufFallback) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment());
+    VulkanDispatch* fullVk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(fullVk, nullptr);
+
+    gfxstream::host::FeatureSet baseFeatures;
+    baseFeatures.GlDirectMem.setEnabled(true);
+    auto baseEmu = VkEmulation::create(fullVk, {}, baseFeatures);
+    ASSERT_NE(baseEmu, nullptr);
+    if (baseEmu->getExternalMemoryMode() != ExternalMemory::Mode::OpaqueFd ||
+        !baseEmu->supportsDmaBuf() || !baseEmu->supportsDrmFormatModifier()) {
+        GTEST_SKIP() << "Host driver does not use OpaqueFd with DMA-BUF and DRM modifiers";
+    }
+    const bool baseUsesUdmabuf = baseEmu->getUdmabufCreator() != nullptr;
+    baseEmu.reset();
+
+    static PFN_vkGetInstanceProcAddr sRealGipa = nullptr;
+    static PFN_vkGetPhysicalDeviceImageFormatProperties2 sRealGetFmt2 = nullptr;
+    static PFN_vkGetDeviceProcAddr sRealGdpa = nullptr;
+    static bool sReportExportable = false;
+    static bool sHideGetMemoryFdProperties = false;
+    static bool sMatchedDrmModifier = false;
+    static PFN_vkGetInstanceProcAddr sWrappedGipa = nullptr;
+
+    auto runProbe = [&](bool reportExportable, bool hideGetMemoryFdProperties) {
+        sRealGipa = fullVk->vkGetInstanceProcAddr;
+        sRealGetFmt2 = nullptr;
+        sRealGdpa = nullptr;
+        sReportExportable = reportExportable;
+        sHideGetMemoryFdProperties = hideGetMemoryFdProperties;
+        sMatchedDrmModifier = false;
+
+        sWrappedGipa = [](VkInstance inst, const char* pName) -> PFN_vkVoidFunction {
+            if (sHideGetMemoryFdProperties && inst &&
+                std::strcmp(pName, "vkGetMemoryFdPropertiesKHR") == 0) {
+                return nullptr;
+            }
+            PFN_vkVoidFunction fn = sRealGipa(inst, pName);
+            if (!fn || !inst) return fn;
+            if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) {
+                return reinterpret_cast<PFN_vkVoidFunction>(sWrappedGipa);
+            }
+            if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+                sRealGdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(fn);
+                return reinterpret_cast<PFN_vkVoidFunction>(
+                    +[](VkDevice dev, const char* devProcName) -> PFN_vkVoidFunction {
+                        if (sHideGetMemoryFdProperties &&
+                            std::strcmp(devProcName, "vkGetMemoryFdPropertiesKHR") == 0) {
+                            return nullptr;
+                        }
+                        return sRealGdpa(dev, devProcName);
+                    });
+            }
+            if (std::strcmp(pName, "vkGetPhysicalDeviceImageFormatProperties2") == 0 ||
+                std::strcmp(pName, "vkGetPhysicalDeviceImageFormatProperties2KHR") == 0) {
+                sRealGetFmt2 = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(fn);
+                return reinterpret_cast<PFN_vkVoidFunction>(
+                    +[](VkPhysicalDevice pd, const VkPhysicalDeviceImageFormatInfo2* pInfo,
+                        VkImageFormatProperties2* pProps) -> VkResult {
+                        const auto* efi = findPNextStruct<VkPhysicalDeviceExternalImageFormatInfo>(
+                            pInfo->pNext,
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+                        if (efi && pInfo->format == VK_FORMAT_R8G8B8A8_UNORM &&
+                            pInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+                            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                        }
+                        if (efi && pInfo->format == VK_FORMAT_R8G8B8A8_UNORM &&
+                            pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+                            const VkResult r = sRealGetFmt2(pd, pInfo, pProps);
+                            if (r == VK_SUCCESS) {
+                                sMatchedDrmModifier = true;
+                                auto* efp = const_cast<VkExternalImageFormatProperties*>(
+                                    findPNextStruct<VkExternalImageFormatProperties>(
+                                        pProps->pNext,
+                                        VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES));
+                                if (efp) {
+                                    efp->externalMemoryProperties.externalMemoryFeatures =
+                                        VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
+                                        (sReportExportable
+                                             ? VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
+                                             : 0u);
+                                    efp->externalMemoryProperties.compatibleHandleTypes =
+                                        VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                                }
+                            }
+                            return r;
+                        }
+                        return sRealGetFmt2(pd, pInfo, pProps);
+                    });
+            }
+            return fn;
+        };
+
+        VulkanDispatch wrapped = MakeGlobalOnlyDispatch(*fullVk);
+        wrapped.vkGetInstanceProcAddr = sWrappedGipa;
+        auto emu = VkEmulation::create(&wrapped, {}, baseFeatures);
+        return emu;
+    };
+
+    {
+        auto emu = runProbe(/*reportExportable=*/true, /*hideGetMemoryFdProperties=*/false);
+        ASSERT_NE(emu, nullptr);
+        if (!sMatchedDrmModifier) {
+            GTEST_SKIP() << "Host driver does not support RGBA8 with DRM_FORMAT_MOD_LINEAR";
+        }
+        EXPECT_EQ(emu->getExternalMemoryMode(), ExternalMemory::Mode::OpaqueFd);
+        EXPECT_EQ(emu->getExternalMemoryHandleTypeForFormat(VK_FORMAT_R8G8B8A8_UNORM),
+                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+        EXPECT_EQ(emu->getDmaBufFallbackTilingForFormat(VK_FORMAT_R8G8B8A8_UNORM),
+                  VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
+        EXPECT_EQ(emu->getUdmabufCreator() != nullptr, baseUsesUdmabuf);
+    }
+
+    {
+        auto emu = runProbe(/*reportExportable=*/false, /*hideGetMemoryFdProperties=*/false);
+        ASSERT_NE(emu, nullptr);
+        if (gfxstream::base::HasUdmabufDevice()) {
+            EXPECT_EQ(emu->getExternalMemoryHandleTypeForFormat(VK_FORMAT_R8G8B8A8_UNORM),
+                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+            EXPECT_EQ(emu->getDmaBufFallbackTilingForFormat(VK_FORMAT_R8G8B8A8_UNORM),
+                      VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
+            EXPECT_NE(emu->getUdmabufCreator(), nullptr);
+        } else {
+            EXPECT_EQ(emu->getExternalMemoryHandleTypeForFormat(VK_FORMAT_R8G8B8A8_UNORM),
+                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
+            EXPECT_EQ(emu->getDmaBufFallbackTilingForFormat(VK_FORMAT_R8G8B8A8_UNORM),
+                      std::nullopt);
+            EXPECT_EQ(emu->getUdmabufCreator(), nullptr);
+        }
+    }
+
+    {
+        auto emu = runProbe(/*reportExportable=*/false, /*hideGetMemoryFdProperties=*/true);
+        ASSERT_NE(emu, nullptr);
+        EXPECT_EQ(emu->getExternalMemoryHandleTypeForFormat(VK_FORMAT_R8G8B8A8_UNORM),
+                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
+        EXPECT_EQ(emu->getDmaBufFallbackTilingForFormat(VK_FORMAT_R8G8B8A8_UNORM), std::nullopt);
+        EXPECT_EQ(emu->getUdmabufCreator(), nullptr);
+    }
+}
+
+TEST(VkEmulationLinuxDmaBufFallbackTest, ExportsNonPageAlignedDmaBufFallbackColorBuffer) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment());
+    VulkanDispatch* vk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(vk, nullptr);
+
+    gfxstream::host::FeatureSet features;
+    features.GlDirectMem.setEnabled(true);
+    auto emu = VkEmulation::create(vk, {}, features);
+    ASSERT_NE(emu, nullptr);
+    if (emu->getExternalMemoryMode() != ExternalMemory::Mode::OpaqueFd ||
+        emu->getExternalMemoryHandleTypeForFormat(VK_FORMAT_R8G8B8A8_UNORM) !=
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
+        GTEST_SKIP() << "Host driver does not use per-format DMA-BUF fallback for RGBA8";
+    }
+
+    constexpr uint32_t kCbHandle = 20001;
+    ASSERT_TRUE(emu->createVkColorBuffer(137, 91, GfxstreamFormat::R8G8B8A8_UNORM, kCbHandle,
+                                         /*vulkanOnly=*/true, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                         /*mipLevels=*/1));
+    auto exported = emu->exportColorBufferMemory(kCbHandle);
+    ASSERT_TRUE(exported.has_value());
+    EXPECT_EQ(exported->handleInfo.streamHandleType, STREAM_HANDLE_TYPE_MEM_DMABUF);
+    EXPECT_GE(exported->handleInfo.handle, 0);
+    EXPECT_TRUE(exported->linearTiling);
+    if (exported->handleInfo.handle >= 0) {
+        close(exported->handleInfo.handle);
+    }
+    EXPECT_TRUE(emu->teardownVkColorBuffer(kCbHandle));
 }
 #endif
 

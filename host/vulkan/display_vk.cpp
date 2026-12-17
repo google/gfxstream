@@ -876,7 +876,8 @@ VkFormatFeatureFlags DisplayVk::getFormatFeatures(VkFormat format, VkImageTiling
     }
     const VkFormatProperties& formatProperties = i->second;
     VkFormatFeatureFlags formatFeatures = 0;
-    if (tiling == VK_IMAGE_TILING_LINEAR) {
+    // Host only uses DRM_FORMAT_MOD_LINEAR when this tiling is selected.
+    if (tiling == VK_IMAGE_TILING_LINEAR || tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
         formatFeatures = formatProperties.linearTilingFeatures;
     } else if (tiling == VK_IMAGE_TILING_OPTIMAL) {
         formatFeatures = formatProperties.optimalTilingFeatures;

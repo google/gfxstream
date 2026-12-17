@@ -651,7 +651,7 @@ class VkEmulation {
 
     void freeExternalMemoryLocked(VulkanDispatch* vk, ExternalMemoryInfo* info) REQUIRES(mMutex);
 
-#ifdef __ANDROID__
+#if defined(__linux__)
     struct PreparedUdmabufImport {
         gfxstream::base::ManagedDescriptor importFd;
         gfxstream::base::ManagedDescriptor exportFd;

@@ -2261,6 +2261,8 @@ class VkDecoderGlobalState::Impl {
                 (mutExtImageFormatInfo->handleType ==
                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
                  mutExtImageFormatInfo->handleType ==
+                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+                 mutExtImageFormatInfo->handleType ==
                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)) {
                 mutExtImageFormatInfo->handleType =
                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
@@ -2422,12 +2424,18 @@ class VkDecoderGlobalState::Impl {
             extImageFormatProps->externalMemoryProperties.externalMemoryFeatures |=
                 VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
             if (queriedFormatDmaBuf) {
+                // Include the default host handle type so
+                // transformExternalMemoryProperties_fromhost maps the fallback format back to the
+                // guest's external handle types (e.g. AHB).
+                const VkExternalMemoryHandleTypeFlags reportedHandleTypes =
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+                    m_vkEmulation->getDefaultExternalMemoryHandleType();
                 extImageFormatProps->externalMemoryProperties.externalMemoryFeatures |=
                     VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
                 extImageFormatProps->externalMemoryProperties.exportFromImportedHandleTypes |=
-                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    reportedHandleTypes;
                 extImageFormatProps->externalMemoryProperties.compatibleHandleTypes |=
-                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    reportedHandleTypes;
             }
         }
 
@@ -4341,34 +4349,53 @@ class VkDecoderGlobalState::Impl {
                 *pImage = anbInfo->getImage();
             }
         } else {
-            createRes = vk->vkCreateImage(device, pCreateInfo, nullptr, pImage);
-            if (createRes != VK_SUCCESS && usesPerFormatDmaBufFallback(pCreateInfo->format) &&
-                (externalHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0) {
-                if (pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
-                    pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL && m_vkEmulation &&
-                    m_vkEmulation->getDmaBufFallbackTilingForFormat(pCreateInfo->format) ==
-                        VK_IMAGE_TILING_LINEAR) {
-                    VkImageCreateInfo linearCreateInfo = *pCreateInfo;
-                    linearCreateInfo.tiling = VK_IMAGE_TILING_LINEAR;
-                    linearCreateInfo.flags &=
-                        ~static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
-                    if (vk->vkCreateImage(device, &linearCreateInfo, nullptr, pImage) ==
-                        VK_SUCCESS) {
-                        createRes = VK_SUCCESS;
-                        effectiveCreateInfo = linearCreateInfo;
-                        pCreateInfo = &effectiveCreateInfo;
-                    }
+            const bool useDmaBufFallback =
+                usesPerFormatDmaBufFallback(pCreateInfo->format) &&
+                (externalHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0;
+            const auto preferredFallbackTiling =
+                useDmaBufFallback
+                    ? m_vkEmulation->getDmaBufFallbackTilingForFormat(pCreateInfo->format)
+                    : std::nullopt;
+            if (preferredFallbackTiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+                pCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+                hasDeviceExtension(device, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) {
+                createRes = CreateImageWithLinearDrmModifierFallback(
+                    vk, device, *pCreateInfo, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                    pImage, &effectiveCreateInfo);
+                if (createRes == VK_SUCCESS) {
+                    externalHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    pCreateInfo = &effectiveCreateInfo;
                 }
-                if (createRes != VK_SUCCESS &&
-                    pCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
-                    hasDeviceExtension(device, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) {
-                    const VkResult fallbackRes = CreateImageWithLinearDrmModifierFallback(
-                        vk, device, *pCreateInfo, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-                        pImage, &effectiveCreateInfo);
-                    if (fallbackRes == VK_SUCCESS) {
-                        createRes = VK_SUCCESS;
-                        externalHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-                        pCreateInfo = &effectiveCreateInfo;
+            } else {
+                createRes = vk->vkCreateImage(device, pCreateInfo, nullptr, pImage);
+                if (createRes != VK_SUCCESS && useDmaBufFallback) {
+                    if (pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
+                        pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+                        preferredFallbackTiling == VK_IMAGE_TILING_LINEAR) {
+                        VkImageCreateInfo linearCreateInfo = *pCreateInfo;
+                        linearCreateInfo.tiling = VK_IMAGE_TILING_LINEAR;
+                        linearCreateInfo.flags &=
+                            ~static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+                        if (vk->vkCreateImage(device, &linearCreateInfo, nullptr, pImage) ==
+                            VK_SUCCESS) {
+                            createRes = VK_SUCCESS;
+                            effectiveCreateInfo = linearCreateInfo;
+                            pCreateInfo = &effectiveCreateInfo;
+                        }
+                    }
+                    if (createRes != VK_SUCCESS &&
+                        pCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+                        hasDeviceExtension(device,
+                                           VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) {
+                        const VkResult fallbackRes = CreateImageWithLinearDrmModifierFallback(
+                            vk, device, *pCreateInfo,
+                            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, pImage,
+                            &effectiveCreateInfo);
+                        if (fallbackRes == VK_SUCCESS) {
+                            createRes = VK_SUCCESS;
+                            externalHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                            pCreateInfo = &effectiveCreateInfo;
+                        }
                     }
                 }
             }
