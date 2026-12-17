@@ -345,7 +345,13 @@ std::optional<ExternalHandleInfo> dupExternalMemory(std::optional<ExternalHandle
     };
 #else
     if (handleInfo->streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB) {
-        // Android AHardwareBuffer* handles are non-owning pointers and do not need dup().
+#if defined(__ANDROID__)
+        auto* ahb = reinterpret_cast<AHardwareBuffer*>(static_cast<uintptr_t>(handleInfo->handle));
+        if (!PlatformTraitAhb{}.dupDescriptor(ahb)) {
+            GFXSTREAM_ERROR("dupExternalMemory: null AHardwareBuffer handle");
+            return std::nullopt;
+        }
+#endif
         return ExternalHandleInfo{
             .handle = handleInfo->handle,
             .streamHandleType = handleInfo->streamHandleType,
@@ -3113,6 +3119,9 @@ bool VkEmulation::importExternalMemory(VulkanDispatch* vk, VkDevice targetDevice
     VkImportMemoryFdInfoKHR importInfoFd = {};
     importInfoFd.fd = -1;
     bool ownsImportedFd = false;
+#if defined(__ANDROID__)
+    ManagedAhb ownedImportedAhb;
+#endif
     VkImportMemoryHostPointerInfoEXT importInfoHostPtr;
 #ifdef _WIN32
     VkImportMemoryWin32HandleInfoKHR importInfoWin32;
@@ -3150,6 +3159,11 @@ bool VkEmulation::importExternalMemory(VulkanDispatch* vk, VkDevice targetDevice
             };
             importInfoPtr = &importInfoFd;
             ownsImportedFd = (dupHandle->streamHandleType != STREAM_HANDLE_TYPE_PLATFORM_AHB);
+#if defined(__ANDROID__)
+            if (dupHandle->streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB) {
+                ownedImportedAhb = dupHandle->toManagedAhb();
+            }
+#endif
             break;
         }
 #ifdef _WIN32
@@ -5255,37 +5269,6 @@ std::optional<ExternalHandleInfo> VkEmulation::dupColorBufferExtMemoryHandle(
 
     return dupExternalMemory(handleInfo);
 }
-
-#if defined(__ANDROID__)
-std::optional<ExternalHandleInfo> VkEmulation::acquireColorBufferExtMemoryHandle(
-    uint32_t colorBufferHandle) {
-    std::lock_guard<std::mutex> lock(mMutex);
-
-    auto infoPtr = gfxstream::base::find(mColorBuffers, colorBufferHandle);
-    if (!infoPtr) {
-        return std::nullopt;
-    }
-
-    auto handleInfo = infoPtr->memory.handleInfo;
-    if (!handleInfo) {
-        GFXSTREAM_ERROR(
-            "Could not acquire ColorBuffer external memory handle, no external handle info "
-            "available");
-        return std::nullopt;
-    }
-
-    if (handleInfo->streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB) {
-        auto* ahb = static_cast<AHardwareBuffer*>(
-            reinterpret_cast<void*>(static_cast<uintptr_t>(handleInfo->handle)));
-        if (ahb != nullptr) {
-            AHardwareBuffer_acquire(ahb);
-        }
-        return *handleInfo;
-    }
-
-    return dupExternalMemory(handleInfo);
-}
-#endif
 
 void* VkEmulation::getColorBufferHostPointer(uint32_t colorBuffer) {
     if (getExternalMemoryMode() != ExternalMemory::Mode::HostAllocation) {

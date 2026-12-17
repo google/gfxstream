@@ -28,11 +28,27 @@ namespace internal {
 struct PlatformTraitWin32 {
     using DescriptorType = HANDLE;
     void closeDescriptor(DescriptorType handle) { CloseHandle(handle); }
+    std::optional<DescriptorType> dupDescriptor(DescriptorType handle) {
+        HANDLE current = GetCurrentProcess();
+        HANDLE duplicated = nullptr;
+        if (!DuplicateHandle(current, handle, current, &duplicated, 0, TRUE,
+                             DUPLICATE_SAME_ACCESS)) {
+            return std::nullopt;
+        }
+        return duplicated;
+    }
 };
 #elif defined(__APPLE__) || defined(__linux__) || defined(__QNX__)
 struct PlatformTraitUnixLike {
     using DescriptorType = int;
     void closeDescriptor(DescriptorType handle) { close(handle); }
+    std::optional<DescriptorType> dupDescriptor(DescriptorType handle) {
+        int duplicated = ::dup(handle);
+        if (duplicated < 0) {
+            return std::nullopt;
+        }
+        return duplicated;
+    }
 };
 #endif
 }  // namespace internal
@@ -87,6 +103,17 @@ class ManagedDescriptorBase {
     }
 
     std::optional<DescriptorType> get() { return mRawDescriptor; }
+
+    std::optional<ManagedDescriptorBase> dup() const {
+        if (!mRawDescriptor.has_value()) {
+            return std::nullopt;
+        }
+        auto duplicated = mPlatformTrait.dupDescriptor(*mRawDescriptor);
+        if (!duplicated.has_value()) {
+            return std::nullopt;
+        }
+        return ManagedDescriptorBase(*duplicated, mPlatformTrait);
+    }
 
    private:
     std::optional<DescriptorType> mRawDescriptor;

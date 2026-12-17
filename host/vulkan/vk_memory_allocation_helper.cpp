@@ -437,12 +437,15 @@ VkResult executeResourceImport(uint32_t handle,
             isColorBuffer ? provider->dupColorBufferExtMemoryHandle(handle)
                           : provider->dupBufferExtMemoryHandle(handle);
 #if defined(__ANDROID__)
-        // Skip FD import for Android Buffers without an external handle or backed by
-        // non-owning PLATFORM_AHB (dupBufferExtMemoryHandle() does not acquire an AHB reference,
-        // and ImportBufferStrategy does not suppress host vkMapMemory()), while allowing
-        // FD/DMA-BUF-imported Buffers to chain VkImportMemoryFdInfoKHR below.
+        // Skip FD import for Android Buffers without an external handle or backed by PLATFORM_AHB
+        // (ImportBufferStrategy does not suppress host vkMapMemory()), releasing the acquired AHB
+        // reference from dupBufferExtMemoryHandle(), while allowing FD/DMA-BUF-imported Buffers to
+        // chain VkImportMemoryFdInfoKHR below.
         if (!isColorBuffer && (!dupHandleInfo || dupHandleInfo->streamHandleType ==
                                                      STREAM_HANDLE_TYPE_PLATFORM_AHB)) {
+            if (dupHandleInfo) {
+                (void)dupHandleInfo->toManagedAhb();
+            }
             return VK_SUCCESS;
         }
 #endif
@@ -486,7 +489,7 @@ VkResult executeResourceImport(uint32_t handle,
                     isColorBuffer ? "ColorBuffer" : "Buffer", handle);
                 return VK_ERROR_OUT_OF_DEVICE_MEMORY;
             }
-            outNode->ownedAhb.reset(ahb);
+            outNode->ownedAhb = ManagedAhb(ahb);
             outNode->pNextStruct = VkImportAndroidHardwareBufferInfoANDROID{
                 .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
                 .pNext = nullptr,

@@ -178,9 +178,8 @@ std::optional<AhbDrmFormatInfo> GetAhbDrmFormatInfo(uint32_t ahbFormat) {
 #endif
 
 // Fills `outHandle` from an exported descriptor for stream_renderer_export_blob():
-// owned descriptors are transferred out of ManagedDescriptor to the VMM, while
-// Android PLATFORM_AHB handles are returned borrowed for the lifetime of the
-// resource (owned internally by the ColorBuffer/Buffer or mBlobMemory).
+// owned descriptors (ManagedDescriptor and Android ManagedAhb) are transferred to
+// the VMM via release(), while non-owning platform handles are passed by value.
 // Returns 0 on success, -EINVAL if the descriptor could not be obtained.
 int fillExportHandle(uint32_t resourceId, struct stream_renderer_handle* outHandle,
                      BlobDescriptorType& descriptorInfo) {
@@ -204,6 +203,20 @@ int fillExportHandle(uint32_t resourceId, struct stream_renderer_handle* outHand
         outHandle->handle_type = descriptorInfo.streamHandleType;
         return 0;
     }
+#if defined(__ANDROID__)
+    if (auto* managedAhb = std::get_if<ManagedAhb>(&descriptorInfo.descriptor)) {
+        auto rawAhbOpt = managedAhb->release();
+        if (!rawAhbOpt || *rawAhbOpt == nullptr) {
+            GFXSTREAM_ERROR(
+                "Failed to export resource %u: null or already-exported AHardwareBuffer.",
+                resourceId);
+            return -EINVAL;
+        }
+        outHandle->os_handle = static_cast<int64_t>(reinterpret_cast<uintptr_t>(*rawAhbOpt));
+        outHandle->handle_type = descriptorInfo.streamHandleType;
+        return 0;
+    }
+#endif
     const ExternalHandleType rawHandle = std::get<ExternalHandleType>(descriptorInfo.descriptor);
     if (descriptorInfo.streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB && rawHandle == 0) {
         GFXSTREAM_ERROR("Failed to export resource %u: null AHardwareBuffer handle.", resourceId);
@@ -395,7 +408,6 @@ VirtioGpuResource::BuildImportedCreateArgs(uint32_t resourceId, VirtioGpuResourc
     } backendGuard{&resource, &ownsBackendResource};
 
     std::optional<BlobDescriptorInfo> descriptorInfoOpt;
-    bool descriptorFromBackendExport = false;
 
     if (createArgs != nullptr) {
         auto resourceType = GetResourceType(*createArgs);
@@ -417,7 +429,6 @@ VirtioGpuResource::BuildImportedCreateArgs(uint32_t resourceId, VirtioGpuResourc
         } else {
             descriptorInfoOpt = FrameBuffer::getFB()->exportColorBuffer(resourceId);
         }
-        descriptorFromBackendExport = descriptorInfoOpt.has_value();
     } else {
         resource.mResourceType = VirtioGpuResourceType::BLOB;
     }
@@ -462,40 +473,8 @@ VirtioGpuResource::BuildImportedCreateArgs(uint32_t resourceId, VirtioGpuResourc
                 contextId, createBlobArgs->blob_id);
         }
         if (descriptorInfoOpt) {
-#if defined(__ANDROID__)
-            // exportBuffer()/exportColorBuffer() return non-owning PLATFORM_AHB pointers; acquire a
-            // reference right before transferring ownership to mBlobMemory so its deleter can
-            // unconditionally release both those and vkGetMemoryAndroidHardwareBufferANDROID refs.
-            if (descriptorFromBackendExport && descriptorInfoOpt->descriptorInfo.streamHandleType ==
-                                                   STREAM_HANDLE_TYPE_PLATFORM_AHB) {
-                if (auto* raw = std::get_if<ExternalHandleType>(
-                        &descriptorInfoOpt->descriptorInfo.descriptor)) {
-                    auto* ahb = reinterpret_cast<AHardwareBuffer*>(static_cast<uintptr_t>(*raw));
-                    if (ahb != nullptr) {
-                        AHardwareBuffer_acquire(ahb);
-                    }
-                }
-            }
-            auto deleter = [](BlobDescriptorInfo* p) {
-                if (p && p->descriptorInfo.streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB) {
-                    if (auto* raw =
-                            std::get_if<ExternalHandleType>(&p->descriptorInfo.descriptor)) {
-                        auto* ahb =
-                            reinterpret_cast<AHardwareBuffer*>(static_cast<uintptr_t>(*raw));
-                        if (ahb != nullptr) {
-                            AHardwareBuffer_release(ahb);
-                        }
-                    }
-                }
-                delete p;
-            };
-            resource.mBlobMemory.emplace(
-                ExternalMemoryInfo(new BlobDescriptorInfo(std::move(*descriptorInfoOpt)), deleter));
-#else
-            (void)descriptorFromBackendExport;
             resource.mBlobMemory.emplace(
                 std::make_shared<BlobDescriptorInfo>(std::move(*descriptorInfoOpt)));
-#endif
         } else {
             auto memoryMappingOpt =
                 ExternalObjectManager::get()->removeMapping(contextId, createBlobArgs->blob_id);

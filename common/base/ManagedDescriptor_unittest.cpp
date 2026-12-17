@@ -27,6 +27,7 @@ using ::testing::AtLeast;
 struct PlatformTraitTest {
     using DescriptorType = int;
     MOCK_METHOD(void, closeDescriptor, (DescriptorType));
+    MOCK_METHOD(std::optional<DescriptorType>, dupDescriptor, (DescriptorType));
 };
 
 using ManagedDescriptorForTesting = ManagedDescriptorBase<PlatformTraitTest>;
@@ -123,6 +124,75 @@ TEST(ManagedDescriptorTest, ShouldCloseOnceIfMoved) {
             descriptor1 = std::move(descriptor2);
         }
     }
+}
+
+TEST(ManagedDescriptorTest, DupDuplicatesAndClosesBoth) {
+    PlatformTraitTest platformTrait;
+    EXPECT_CALL(platformTrait, dupDescriptor(42)).WillOnce(::testing::Return(43));
+    EXPECT_CALL(platformTrait, closeDescriptor(43)).Times(1);
+    EXPECT_CALL(platformTrait, closeDescriptor(42)).Times(1);
+
+    ManagedDescriptorForTesting original(42, platformTrait);
+    auto duplicated = original.dup();
+    ASSERT_TRUE(duplicated.has_value());
+    EXPECT_EQ(duplicated->get(), 43);
+    EXPECT_EQ(original.get(), 42);
+}
+
+TEST(ManagedDescriptorTest, DupReturnsNulloptWhenEmptyOrFailed) {
+    PlatformTraitTest platformTrait;
+    EXPECT_CALL(platformTrait, dupDescriptor(_)).Times(0);
+    ManagedDescriptorForTesting empty(platformTrait);
+    EXPECT_FALSE(empty.dup().has_value());
+
+    ::testing::Mock::VerifyAndClearExpectations(&platformTrait);
+    EXPECT_CALL(platformTrait, dupDescriptor(42)).WillOnce(::testing::Return(std::nullopt));
+    EXPECT_CALL(platformTrait, closeDescriptor(42)).Times(1);
+    ManagedDescriptorForTesting descriptor(42, platformTrait);
+    EXPECT_FALSE(descriptor.dup().has_value());
+}
+
+struct RefCountedHandle {
+    int refs = 0;
+};
+
+struct RefCountedPointerTrait {
+    using DescriptorType = RefCountedHandle*;
+    void closeDescriptor(DescriptorType handle) {
+        if (handle != nullptr) {
+            --handle->refs;
+        }
+    }
+    std::optional<DescriptorType> dupDescriptor(DescriptorType handle) {
+        if (handle == nullptr) {
+            return std::nullopt;
+        }
+        ++handle->refs;
+        return handle;
+    }
+};
+
+TEST(ManagedDescriptorTest, RefCountedPointerTraitBalancesAcquireAndRelease) {
+    RefCountedHandle obj{.refs = 1};
+    {
+        ManagedDescriptorBase<RefCountedPointerTrait> owned(&obj);
+        auto duped = owned.dup();
+        ASSERT_TRUE(duped.has_value());
+        EXPECT_EQ(obj.refs, 2);
+
+        auto released = duped->release();
+        ASSERT_TRUE(released.has_value());
+        EXPECT_EQ(*released, &obj);
+        EXPECT_EQ(duped->release(), std::nullopt);
+    }
+    // `owned` released its ref; the manually `release()`d ref remains until explicitly dropped.
+    EXPECT_EQ(obj.refs, 1);
+    RefCountedPointerTrait{}.closeDescriptor(&obj);
+    EXPECT_EQ(obj.refs, 0);
+
+    // Null handle cannot be duplicated and is a no-op to close.
+    ManagedDescriptorBase<RefCountedPointerTrait> nullHandle(nullptr);
+    EXPECT_FALSE(nullHandle.dup().has_value());
 }
 
 }  // namespace
