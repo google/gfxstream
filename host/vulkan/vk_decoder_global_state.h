@@ -608,6 +608,16 @@ class VkDecoderGlobalState {
                          VkDevice device, VkDeviceMemory memory,
                          const VkAllocationCallbacks* pAllocator);
 
+    VkResult on_vkFlushMappedMemoryRanges(gfxstream::base::BumpPool* pool,
+                                          VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                          uint32_t memoryRangeCount,
+                                          const VkMappedMemoryRange* pMemoryRanges);
+
+    VkResult on_vkInvalidateMappedMemoryRanges(gfxstream::base::BumpPool* pool,
+                                               VkSnapshotApiCallHandle apiCallHandle,
+                                               VkDevice device, uint32_t memoryRangeCount,
+                                               const VkMappedMemoryRange* pMemoryRanges);
+
     VkResult on_vkMapMemory(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
                             VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
                             VkDeviceSize size, VkMemoryMapFlags flags, void** ppData);

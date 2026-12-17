@@ -27,7 +27,8 @@ namespace vk {
 
 void configureAndroidHostMemoryTransport(gfxstream::host::FeatureSet* features,
                                          bool supportsExternalMemoryHost, bool canUseUdmabuf,
-                                         bool hostCpuCacheCoherent);
+                                         bool hostCpuCacheCoherent,
+                                         bool supportsNonCoherentHostPointerSync = false);
 
 // Returns `desiredPropertyFlags` when at least one memory type in `requiredMemoryTypeBits`
 // advertises any of `desiredPropertyFlags`; otherwise relaxes the filter to 0 so callers (such as

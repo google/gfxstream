@@ -1784,6 +1784,14 @@ bool VkEmulation::isImg() const { return vk_util::isImg(mDeviceInfo.physdevProps
 
 bool VkEmulation::isArm() const { return vk_util::isArm(mDeviceInfo.physdevProps.vendorID); }
 
+bool VkEmulation::supportsRawCpuCacheOps() const {
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+    return isArm();
+#else
+    return false;
+#endif
+}
+
 bool VkEmulation::isShaderFloatControls2Disabled() const {
     return mFeatures.VulkanDisableShaderFloatControls2.enabled() &&
            !mFeatures.BypassVulkanDeviceFeatureOverrides.enabled();
@@ -1843,19 +1851,23 @@ void VkEmulation::setFeatures(const gfxstream::host::FeatureSet& features) {
 #ifdef __ANDROID__
     if (mPhysicalDevice != VK_NULL_HANDLE) {
         const bool hostCpuCacheCoherent = !isImg() && !isArm();
+        const bool supportsNonCoherentHostPointerSync = supportsRawCpuCacheOps();
         const bool externalBlobDisabledByOverride =
             mFeatures.ExternalBlob.getReason() ==
                 gfxstream::host::kRendererFeaturesOverrideReason &&
             !mFeatures.ExternalBlob.enabled();
+        const bool canAutoSelectSystemBlob =
+            supportsExternalMemoryHostProperties() &&
+            (hostCpuCacheCoherent || supportsNonCoherentHostPointerSync);
         const bool canUseUdmabuf =
             !externalBlobDisabledByOverride &&
-            !(hostCpuCacheCoherent && supportsExternalMemoryHostProperties() &&
+            !(canAutoSelectSystemBlob &&
               mFeatures.SystemBlob.getReason() !=
                   gfxstream::host::kRendererFeaturesOverrideReason) &&
             supportsDmaBuf() && gfxstream::base::HasUdmabufDevice();
         configureAndroidHostMemoryTransport(
             &mFeatures, supportsExternalMemoryHostProperties(), canUseUdmabuf,
-            hostCpuCacheCoherent);
+            hostCpuCacheCoherent, supportsNonCoherentHostPointerSync);
     }
 #endif
 }

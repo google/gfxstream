@@ -365,7 +365,8 @@ void EmulatedPhysicalDeviceMemoryProperties::clampMemoryBudgetToGuestHeapSizes(
 
 void configureAndroidHostMemoryTransport(gfxstream::host::FeatureSet* features,
                                          bool supportsExternalMemoryHost, bool canUseUdmabuf,
-                                         bool hostCpuCacheCoherent) {
+                                         bool hostCpuCacheCoherent,
+                                         bool supportsNonCoherentHostPointerSync) {
     if (!features || !features->VirtioGpuNext.enabled() || features->GlDirectMem.enabled()) {
         return;
     }
@@ -379,6 +380,9 @@ void configureAndroidHostMemoryTransport(gfxstream::host::FeatureSet* features,
     const bool externalBlobOverridden = isOverridden(features->ExternalBlob);
     const bool externalBlobDisabledByOverride =
         externalBlobOverridden && !features->ExternalBlob.enabled();
+    const bool canAutoSelectSystemBlob =
+        supportsExternalMemoryHost &&
+        (hostCpuCacheCoherent || supportsNonCoherentHostPointerSync);
 
     if (externalBlobDisabledByOverride) {
         if (!systemBlobOverridden) {
@@ -392,7 +396,7 @@ void configureAndroidHostMemoryTransport(gfxstream::host::FeatureSet* features,
         }
     } else if (!udmabufOverridden &&
                (features->SystemBlob.enabled() ||
-                (!systemBlobOverridden && hostCpuCacheCoherent && supportsExternalMemoryHost))) {
+                (!systemBlobOverridden && canAutoSelectSystemBlob))) {
         if (!features->SystemBlob.enabled()) {
             features->SystemBlob.setEnabled(true);
             features->SystemBlob.setReason("Host supports VK_EXT_external_memory_host");
@@ -407,7 +411,7 @@ void configureAndroidHostMemoryTransport(gfxstream::host::FeatureSet* features,
     } else if (features->VulkanAllocateHostVisibleAsUdmabuf.enabled() && !systemBlobOverridden) {
         features->SystemBlob.setEnabled(false);
         features->SystemBlob.setReason("Overridden by VulkanAllocateHostVisibleAsUdmabuf");
-    } else if (!systemBlobOverridden && hostCpuCacheCoherent && supportsExternalMemoryHost) {
+    } else if (!systemBlobOverridden && canAutoSelectSystemBlob) {
         features->SystemBlob.setEnabled(true);
         features->SystemBlob.setReason("Host supports VK_EXT_external_memory_host");
     }

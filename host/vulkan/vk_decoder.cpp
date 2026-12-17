@@ -1456,11 +1456,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 VkDevice device;
                 uint32_t memoryRangeCount;
                 const VkMappedMemoryRange* pMemoryRanges;
-                // Begin non wrapped dispatchable handle unboxing for device;
+                // Begin global wrapped dispatchable handle unboxing for device;
                 device = readStreamHandle<VkDevice>(readStreamPtrPtr);
-                auto unboxed_device = unbox_VkDevice(Boxed<VkDevice>(device));
                 auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
-                // End manual dispatchable handle unboxing for device;
                 readStreamBytes(readStreamPtrPtr, &memoryRangeCount, sizeof(uint32_t));
                 vkReadStream->alloc((void**)&pMemoryRanges,
                                     memoryRangeCount * sizeof(const VkMappedMemoryRange));
@@ -1526,8 +1524,10 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 VkResult vkFlushMappedMemoryRanges_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
-                    vkFlushMappedMemoryRanges_VkResult_return = vk->vkFlushMappedMemoryRanges(
-                        unboxed_device, memoryRangeCount, pMemoryRanges);
+                    vkFlushMappedMemoryRanges_VkResult_return =
+                        m_state->on_vkFlushMappedMemoryRanges(&m_pool, snapshotApiCallHandle,
+                                                              device, memoryRangeCount,
+                                                              pMemoryRanges);
                 }
                 if ((vkFlushMappedMemoryRanges_VkResult_return) == VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
@@ -1551,11 +1551,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 VkDevice device;
                 uint32_t memoryRangeCount;
                 const VkMappedMemoryRange* pMemoryRanges;
-                // Begin non wrapped dispatchable handle unboxing for device;
+                // Begin global wrapped dispatchable handle unboxing for device;
                 device = readStreamHandle<VkDevice>(readStreamPtrPtr);
-                auto unboxed_device = unbox_VkDevice(Boxed<VkDevice>(device));
                 auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
-                // End manual dispatchable handle unboxing for device;
                 readStreamBytes(readStreamPtrPtr, &memoryRangeCount, sizeof(uint32_t));
                 vkReadStream->alloc((void**)&pMemoryRanges,
                                     memoryRangeCount * sizeof(const VkMappedMemoryRange));
@@ -1580,8 +1578,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
                     vkInvalidateMappedMemoryRanges_VkResult_return =
-                        vk->vkInvalidateMappedMemoryRanges(unboxed_device, memoryRangeCount,
-                                                           pMemoryRanges);
+                        m_state->on_vkInvalidateMappedMemoryRanges(&m_pool, snapshotApiCallHandle,
+                                                                   device, memoryRangeCount,
+                                                                   pMemoryRanges);
                 }
                 if ((vkInvalidateMappedMemoryRanges_VkResult_return) == VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();

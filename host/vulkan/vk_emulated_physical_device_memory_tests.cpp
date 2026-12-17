@@ -969,10 +969,26 @@ TEST(VkGuestMemoryUtilsTest, ConfigureAndroidHostMemoryTransportUsesUdmabufForNo
     features.VirtioGpuNext.setEnabled(true);
 
     configureAndroidHostMemoryTransport(&features, /*supportsExternalMemoryHost=*/true,
-                                        /*canUseUdmabuf=*/true, /*hostCpuCacheCoherent=*/false);
+                                        /*canUseUdmabuf=*/true, /*hostCpuCacheCoherent=*/false,
+                                        /*supportsNonCoherentHostPointerSync=*/false);
 
     EXPECT_FALSE(features.SystemBlob.enabled());
     EXPECT_TRUE(features.VulkanAllocateHostVisibleAsUdmabuf.enabled());
+    EXPECT_TRUE(features.ExternalBlob.enabled());
+    EXPECT_TRUE(features.VulkanDisableCoherentMemoryAndEmulate.enabled());
+}
+
+TEST(VkGuestMemoryUtilsTest,
+     ConfigureAndroidHostMemoryTransportSelectsSystemBlobForNonCoherentHostWithRawSync) {
+    gfxstream::host::FeatureSet features;
+    features.VirtioGpuNext.setEnabled(true);
+
+    configureAndroidHostMemoryTransport(&features, /*supportsExternalMemoryHost=*/true,
+                                        /*canUseUdmabuf=*/true, /*hostCpuCacheCoherent=*/false,
+                                        /*supportsNonCoherentHostPointerSync=*/true);
+
+    EXPECT_TRUE(features.SystemBlob.enabled());
+    EXPECT_FALSE(features.VulkanAllocateHostVisibleAsUdmabuf.enabled());
     EXPECT_TRUE(features.ExternalBlob.enabled());
     EXPECT_TRUE(features.VulkanDisableCoherentMemoryAndEmulate.enabled());
 }
