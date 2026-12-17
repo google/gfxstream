@@ -71,14 +71,18 @@ EglContext::EglContext(EglDisplay *dpy,
         shareGroupId = static_cast<uint64_t>(stream->getBe64());
     }
 
-    EglOS::Context* globalSharedContext = dpy->getGlobalSharedContext();
+    // The context to share with belongs to another EglContext, which can be destroyed
+    // on another thread while the native context is created. Hold on to it until then.
+    std::shared_ptr<EglOS::Context> globalSharedContext = dpy->getGlobalSharedContext();
     m_native =
         dpy->nativeType()->createContext(
             m_profileMask,
             m_config->nativeFormat(),
-            globalSharedContext);
+            globalSharedContext.get());
+    globalSharedContext.reset();
 
     if (m_native) {
+        dpy->registerNativeContext(m_native);
         // When loading from a snapshot, the first context within a share group
         // will load share group data.
         m_shareGroup = mngr->attachOrCreateShareGroup(
@@ -144,6 +148,9 @@ EglContext::~EglContext()
     if (m_mngr) {
         m_mngr->deleteShareGroup(m_native.get());
     }
+    // New contexts do not pick m_native to share with any more. This also waits for a
+    // thread that is taking a reference to it in getGlobalSharedContext().
+    m_dpy->unregisterNativeContext(m_native.get());
     m_shareGroup.reset();
 
     //

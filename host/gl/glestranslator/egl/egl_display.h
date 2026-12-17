@@ -137,7 +137,16 @@ public:
         SaveableTexture::restorer_t restorer) const;
     EGLImageKHR addImageKHR(ImagePtr);
     bool destroyImageKHR(EGLImageKHR img);
-    EglOS::Context* getGlobalSharedContext() const;
+    // Returns the native context that new contexts share with, if there is one. The
+    // caller holds the reference until its own native context is created: the context
+    // it belongs to can be destroyed on another thread at any time.
+    std::shared_ptr<EglOS::Context> getGlobalSharedContext() const;
+    // The name managers know a share group by the address of its native context, and
+    // that address is what getGlobalSharedContext() starts from. Register a native
+    // context before its share group is created; unregister it after the share group
+    // is deleted and before the native context is released.
+    void registerNativeContext(const std::shared_ptr<EglOS::Context>& nativeContext);
+    void unregisterNativeContext(const EglOS::Context* nativeContext);
     GlobalNameSpace* getGlobalNameSpace() { return &m_globalNameSpace; }
 
     void onSaveAllImages(gfxstream::Stream* stream,
@@ -176,6 +185,9 @@ private:
     ImagesHndlMap           m_eglImages;
     unsigned int            m_nextEglImageId = 0;
     mutable std::shared_ptr<EglOS::Context> m_globalSharedContext;
+    // Guards m_nativeContexts. Taken with m_lock held, never the other way around.
+    mutable gfxstream::base::Lock    m_nativeContextsLock;
+    std::unordered_map<const EglOS::Context*, std::weak_ptr<EglOS::Context>> m_nativeContexts;
     ConfigSet               m_uniqueConfigs;
     bool                    m_nativeTextureDecompressionEnabled = false;
     bool                    m_programBinaryLinkStatusEnabled = false;
