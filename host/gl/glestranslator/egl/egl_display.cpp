@@ -569,15 +569,31 @@ bool EglDisplay:: destroyImageKHR(EGLImageKHR img) {
     return false;
 }
 
-EglOS::Context* EglDisplay::getGlobalSharedContext() const {
+std::shared_ptr<EglOS::Context> EglDisplay::getGlobalSharedContext() const {
     gfxstream::base::AutoLock mutex(m_lock);
 #ifndef _WIN32
     // find an existing OpenGL context to share with, if exist
+    //
+    // The name managers only have the address of that context, and the EglContext that
+    // owns it can be destroyed on another thread at any time. Its destructor calls
+    // unregisterNativeContext() after it deleted the share group and before it releases
+    // the native context, so while m_nativeContextsLock is held the address of an
+    // existing share group is the address of a live native context.
+    gfxstream::base::AutoLock nativeContextsLock(m_nativeContextsLock);
     EglOS::Context* ret =
         (EglOS::Context*)m_manager[GLES_1_1]->getGlobalContext();
     if (!ret)
         ret = (EglOS::Context*)m_manager[GLES_2_0]->getGlobalContext();
-    return ret;
+    if (!ret) {
+        return nullptr;
+    }
+    auto it = m_nativeContexts.find(ret);
+    if (it == m_nativeContexts.end()) {
+        // Does not happen while EglContext is the only user of the share groups.
+        // Nothing to hold on to: use the context as before this registry existed.
+        return std::shared_ptr<EglOS::Context>(std::shared_ptr<EglOS::Context>(), ret);
+    }
+    return it->second.lock();
 #else
     if (!m_globalSharedContext) {
         //
@@ -589,7 +605,7 @@ EglOS::Context* EglDisplay::getGlobalSharedContext() const {
         // Create that context using the first config
         if (m_configs.empty()) {
             // Should not happen! config list should be initialized at this point
-            return NULL;
+            return nullptr;
         }
         EglConfig *cfg = m_configs.front().get();
         m_globalSharedContext = m_idpy->createContext(
@@ -597,8 +613,21 @@ EglOS::Context* EglDisplay::getGlobalSharedContext() const {
                 cfg->nativeFormat(), NULL);
     }
 
-    return m_globalSharedContext.get();
+    return m_globalSharedContext;
 #endif
+}
+
+void EglDisplay::registerNativeContext(const std::shared_ptr<EglOS::Context>& nativeContext) {
+    if (!nativeContext) {
+        return;
+    }
+    gfxstream::base::AutoLock mutex(m_nativeContextsLock);
+    m_nativeContexts[nativeContext.get()] = nativeContext;
+}
+
+void EglDisplay::unregisterNativeContext(const EglOS::Context* nativeContext) {
+    gfxstream::base::AutoLock mutex(m_nativeContextsLock);
+    m_nativeContexts.erase(nativeContext);
 }
 
 // static
