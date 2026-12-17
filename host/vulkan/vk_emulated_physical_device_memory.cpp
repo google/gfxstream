@@ -206,8 +206,17 @@ EmulatedPhysicalDeviceMemoryProperties::EmulatedPhysicalDeviceMemoryProperties(
         });
     }
 
+    // With GlDirectMem / VirtioGpuNext, the guest suballocates HOST_VISIBLE memory out of
+    // CoherentMemory pools aligned to 4 KiB, which violates larger host optimal-image alignment
+    // requirements (e.g., 16 KiB on Apple Silicon / KosmicKrisp, VUID-vkBindImageMemory-None-10735).
+    // With SystemBlob, optimal images also must not import shared memory as blobs. Expose a
+    // synthetic DEVICE_LOCAL-only memory type for optimal-tiled images whenever every host memory
+    // type is host-visible so the guest allocates them directly on the host without suballocation.
+    const bool needsSyntheticDeviceLocalImageType =
+        features.SystemBlob.enabled() || features.GlDirectMem.enabled() ||
+        features.VirtioGpuNext.enabled();
     const std::optional<uint32_t> hostDeviceLocalIndex =
-        features.SystemBlob.enabled()
+        needsSyntheticDeviceLocalImageType
             ? FindDeviceLocalMemoryTypeIfAllAreHostVisible(hostMemoryProperties)
             : std::nullopt;
     if (hostDeviceLocalIndex && mGuestMemoryTypes.size() < VK_MAX_MEMORY_TYPES) {

@@ -431,9 +431,9 @@ class VkDecoderTestDispatch {
 
     void vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer,
                                        VkMemoryRequirements* pMemoryRequirements) {
-        mVk->vkGetBufferMemoryRequirements(unbox_VkDevice(Boxed<VkDevice>(device)),
-                                           unbox_VkBuffer(Boxed<VkBuffer>(buffer)),
-                                           pMemoryRequirements);
+        mDgs->on_vkGetBufferMemoryRequirements(mBp, kInvalidSnapshotApiCallHandle, device,
+                                               unbox_VkBuffer(Boxed<VkBuffer>(buffer)),
+                                               pMemoryRequirements);
     }
 
     void vkGetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex,
