@@ -764,8 +764,14 @@ class VkDecoderGlobalState {
                                const VkAllocationCallbacks* pAllocator);
     VkResult on_vkWaitSemaphores(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
         VkDevice boxed_device, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout);
+    VkResult on_vkWaitSemaphoresKHR(gfxstream::base::BumpPool* pool,
+                                    VkSnapshotApiCallHandle apiCallHandle, VkDevice boxed_device,
+                                    const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout);
     VkResult on_vkSignalSemaphore(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
         VkDevice boxed_device, const VkSemaphoreSignalInfo* pSignalInfo);
+    VkResult on_vkSignalSemaphoreKHR(gfxstream::base::BumpPool* pool,
+                                     VkSnapshotApiCallHandle apiCallHandle, VkDevice boxed_device,
+                                     const VkSemaphoreSignalInfo* pSignalInfo);
 
     VkResult on_vkCreateFence(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
                               VkDevice device, const VkFenceCreateInfo* pCreateInfo,
@@ -924,6 +930,10 @@ class VkDecoderGlobalState {
 
     void on_vkDestroyEvent(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
                            VkDevice device, VkEvent event, const VkAllocationCallbacks* pAllocator);
+
+    VkResult on_vkGetEventStatus(gfxstream::base::BumpPool* pool,
+                                 VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                 VkEvent event);
 
     VkResult on_vkSetEvent(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
                            VkDevice device, VkEvent event);
