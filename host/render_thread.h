@@ -32,7 +32,9 @@
 namespace gfxstream {
 namespace host {
 
+class ProcessResources;
 class RenderChannelImpl;
+struct RenderThreadInfo;
 
 // A class used to model a thread of the RenderServer. Each one of them
 // handles a single guest client / protocol byte stream.
@@ -104,7 +106,10 @@ class RenderThread : public gfxstream::base::Thread {
 
     void initFromLoadStream(gfxstream::Stream* load);
     bool doSnapshotOp(const SnapshotObjects& objects, SnapshotState expectedState,
-                      std::function<void()> op);
+                      std::function<void()> op, std::function<void()> postResume);
+    std::shared_ptr<const ProcessResources> lookupProcessResources(
+        const RenderThreadInfo& threadInfo) const;
+    void refreshProcessResourcesOnOwnThread(const SnapshotObjects& objects);
 
     bool loadSnapshot(const SnapshotObjects& objects);
     bool saveSnapshot(const SnapshotObjects& objects);
@@ -135,8 +140,9 @@ class RenderThread : public gfxstream::base::Thread {
     uint32_t mContextId = 0;
     uint32_t mCapsetId = 0;
     std::optional<std::string> mContextName;
-    // If we need to reload process resources.
-    // This happens in snapshot testing where we don't snapshot render threads.
+    // Set by resume() / cancelPausePreSnapshot() after SnapshotState::Finished and consumed
+    // on the owning RenderThread in doSnapshotOp()'s postResume callback before clearing
+    // mInSnapshotWait (with a fallback check in the main loop).
     std::atomic<bool> mNeedReloadProcessResources{false};
 };
 

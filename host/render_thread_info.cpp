@@ -21,9 +21,7 @@
 #include "render_thread.h"
 #include "vulkan/vk_decoder_global_state.h"
 
-#include <unordered_map>
 #include <unordered_set>
-#include <vector>
 
 namespace gfxstream {
 namespace host {
@@ -133,54 +131,6 @@ void RenderThreadInfo::setProcessResources(
     }
 }
 
-void RenderThreadInfo::refreshProcessResourcesAfterLoad(
-    const std::unordered_set<const ProcessResources*>& staleResources,
-    const std::unordered_map<uint64_t, std::shared_ptr<const ProcessResources>>&
-        restoredResources) {
-    if (staleResources.empty() && restoredResources.empty()) {
-        return;
-    }
-    std::vector<std::shared_ptr<const ProcessResources>> dropped;
-    std::vector<PendingMetadataUpdate> pendingMetadata;
-    {
-        AutoLock lock(sRegistry.lock);
-        for (RenderThreadInfo* info : sRegistry.threadInfos) {
-            const bool isStale = info->m_processResources &&
-                                 staleResources.count(info->m_processResources.get()) > 0;
-            if (!isStale && info->m_processResources != nullptr) {
-                continue;
-            }
-            std::shared_ptr<const ProcessResources> next;
-            if (info->m_puid != 0 && info->m_puid != RenderThread::INVALID_CONTEXT_ID) {
-                auto it = restoredResources.find(info->m_puid);
-                if (it != restoredResources.end()) {
-                    next = it->second;
-                }
-            }
-            if (!isStale && !next) {
-                continue;
-            }
-            if (info->m_processResources) {
-                dropped.push_back(std::move(info->m_processResources));
-            }
-            info->m_processResources = next;
-            if (info->m_vkInfo) {
-                if (info->m_vkInfo->m_processResources) {
-                    dropped.push_back(std::move(info->m_vkInfo->m_processResources));
-                }
-                info->m_vkInfo->m_processResources = next;
-            }
-            if (next && info->m_processName && !info->m_processName->empty()) {
-                pendingMetadata.push_back(
-                    PendingMetadataUpdate{puidToContextId(info->m_puid), next, *info->m_processName});
-            }
-        }
-    }
-    for (const auto& update : pendingMetadata) {
-        propagateProcessNameMetadata(update);
-    }
-}
-
 void RenderThreadInfo::onSave(Stream* stream) {
     // TODO(b/309858017): remove if when ready to bump snapshot version
     if (FrameBuffer::getFB()->getFeatures().VulkanSnapshots.enabled()) {
@@ -207,13 +157,8 @@ void RenderThreadInfo::onSave(Stream* stream) {
 bool RenderThreadInfo::onLoad(Stream* stream) {
     FrameBuffer* const fb = FrameBuffer::getFB();
     const bool vulkanSnapshots = fb && fb->getFeatures().VulkanSnapshots.enabled();
-    uint64_t restoredPuid = 0;
-    bool hasProcessResources = false;
-    {
-        AutoLock lock(sRegistry.lock);
-        restoredPuid = m_puid;
-        hasProcessResources = (m_processResources != nullptr);
-    }
+    uint64_t restoredPuid = m_puid;
+    const bool hasProcessResources = (m_processResources != nullptr);
 
     // TODO(b/309858017): remove if when ready to bump snapshot version
     if (vulkanSnapshots) {

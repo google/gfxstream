@@ -2289,6 +2289,339 @@ TEST_F(RenderThreadDeadlockTest, RendererImplAsgFailedLoadCleansUpParkedPostLoad
     renderer->addressSpaceGraphicsConsumerDestroy(badConsumer);
 }
 
+// Builds a decoder wire packet: [opcode, packetLen, payload...], with packetLen patched in.
+class WirePacket {
+  public:
+    explicit WirePacket(uint32_t opcode) {
+        Put32(opcode);
+        Put32(0);
+    }
+    WirePacket& Put32(uint32_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        mBytes.insert(mBytes.end(), p, p + sizeof(v));
+        Patch();
+        return *this;
+    }
+    WirePacket& PutBytes(const void* data, size_t len) {
+        if (len == 0) {
+            return *this;
+        }
+        const auto* p = static_cast<const uint8_t*>(data);
+        mBytes.insert(mBytes.end(), p, p + len);
+        Patch();
+        return *this;
+    }
+    // Appends a wire buffer: its 32-bit size followed by its bytes.
+    WirePacket& PutBuffer(const void* data, size_t len) {
+        Put32(static_cast<uint32_t>(len));
+        return PutBytes(data, len);
+    }
+    uint8_t* data() { return mBytes.data(); }
+    size_t size() const { return mBytes.size(); }
+
+  private:
+    void Patch() {
+        if (mBytes.size() < 8) {
+            return;
+        }
+        const uint32_t len = static_cast<uint32_t>(mBytes.size());
+        std::memcpy(mBytes.data() + 4, &len, sizeof(len));
+    }
+    std::vector<uint8_t> mBytes;
+};
+
+namespace {
+
+constexpr uint64_t kSyncReadTimeoutUs = 3'000'000;
+constexpr auto kPreloadWaitTimeout = std::chrono::seconds(5);
+constexpr auto kCleanupWaitTimeout = std::chrono::seconds(5);
+constexpr auto kCleanupPendingCheckDelay = std::chrono::milliseconds(30);
+
+// Ensures RenderChannelImpl::stop() and cancelPausePreSnapshot() run on scope exit so an early
+// ASSERT_* failure cannot deadlock in ~RenderChannelImpl()'s waitForFinished().
+struct RenderChannelGuard {
+    std::unique_ptr<RenderChannelImpl> channel;
+
+    RenderChannelGuard() = default;
+    explicit RenderChannelGuard(std::unique_ptr<RenderChannelImpl> ch) : channel(std::move(ch)) {}
+    RenderChannelGuard(RenderChannelGuard&&) noexcept = default;
+    RenderChannelGuard& operator=(RenderChannelGuard&&) noexcept = default;
+    RenderChannelGuard(const RenderChannelGuard&) = delete;
+    RenderChannelGuard& operator=(const RenderChannelGuard&) = delete;
+
+    void stopAndReset() {
+        if (channel) {
+            if (auto* thread = channel->renderThread()) {
+                thread->cancelPausePreSnapshot();
+            }
+            channel->stop();
+            channel.reset();
+        }
+    }
+
+    ~RenderChannelGuard() { stopAndReset(); }
+};
+
+void sendInitPacketsAndSync(RenderChannelImpl* channel, std::optional<uint64_t> setPuid,
+                            std::optional<std::string_view> processName = std::nullopt) {
+    RenderChannel::Buffer req;
+    const auto appendBytes = [&req](const void* data, size_t size) {
+        const size_t offset = req.size();
+        req.resize(offset + size);
+        std::memcpy(req.data() + offset, data, size);
+    };
+    const auto appendPacket = [&appendBytes](WirePacket& pkt) {
+        appendBytes(pkt.data(), pkt.size());
+    };
+
+    // Initial 4-byte flags header required before the first GL/RC command on a RenderChannel.
+    const uint32_t flags = 0;
+    appendBytes(&flags, sizeof(flags));
+
+    if (setPuid) {
+        WirePacket pkt(OP_rcSetPuid);
+        pkt.PutBytes(&*setPuid, sizeof(*setPuid));
+        appendPacket(pkt);
+    }
+
+    if (processName) {
+        static constexpr char kProcessNameKey[] = "process_name";
+        const uint32_t valueSize = static_cast<uint32_t>(processName->size());
+        WirePacket pkt(OP_rcSetProcessMetadata);
+        pkt.PutBuffer(kProcessNameKey, sizeof(kProcessNameKey))
+            .PutBuffer(processName->data(), valueSize)
+            .Put32(valueSize);
+        appendPacket(pkt);
+    }
+
+    WirePacket versionPkt(OP_rcGetRendererVersion);
+    appendPacket(versionPkt);
+    ASSERT_EQ(RenderChannel::IoResult::Ok, channel->tryWrite(std::move(req)));
+
+    size_t bytesRead = 0;
+    const auto deadlineUs = gfxstream::base::getUnixTimeUs() + kSyncReadTimeoutUs;
+    while (bytesRead < sizeof(GLint)) {
+        RenderChannel::Buffer resp;
+        ASSERT_EQ(RenderChannel::IoResult::Ok, channel->readBefore(&resp, deadlineUs));
+        bytesRead += resp.size();
+    }
+}
+
+MemStream saveRenderChannelStream(uint32_t ctxId, std::optional<uint64_t> setPuid) {
+    RenderChannelGuard guard(std::make_unique<RenderChannelImpl>(nullptr, ctxId));
+    EXPECT_NE(nullptr, guard.channel->renderThread());
+    sendInitPacketsAndSync(guard.channel.get(), setPuid);
+    guard.channel->renderThread()->pausePreSnapshot();
+    MemStream stream;
+    guard.channel->onSave(&stream);
+    guard.channel->renderThread()->resume();
+    guard.stopAndReset();
+    stream.rewind();
+    return stream;
+}
+
+RenderChannelGuard startPausedRenderChannel(
+    uint32_t ctxId, std::optional<std::string_view> processName = std::nullopt) {
+    RenderChannelGuard guard(std::make_unique<RenderChannelImpl>(nullptr, ctxId));
+    EXPECT_NE(nullptr, guard.channel->renderThread());
+    sendInitPacketsAndSync(guard.channel.get(), std::nullopt, processName);
+    guard.channel->renderThread()->pausePreSnapshot();
+    MemStream stream;
+    guard.channel->onSave(&stream);
+    return guard;
+}
+
+std::unordered_map<uint64_t, std::vector<const ProcessResources*>>
+collectRenderThreadProcessResources(const RenderThreadInfo* exclude = nullptr,
+                                    bool verifyVkSync = false) {
+    std::unordered_map<uint64_t, std::vector<const ProcessResources*>> byPuid;
+    RenderThreadInfo::forAllRenderThreadInfos([&](RenderThreadInfo* info) {
+        if (info == exclude) {
+            return;
+        }
+        const auto res = info->getProcessResources();
+        if (verifyVkSync) {
+            EXPECT_TRUE(info->m_vkInfo.has_value());
+            if (info->m_vkInfo) {
+                EXPECT_EQ(res.get(), info->m_vkInfo->m_processResources.get());
+            }
+        }
+        byPuid[info->getPuid()].push_back(res.get());
+    });
+    return byPuid;
+}
+
+bool waitForRenderThreadBindings(
+    const RenderThreadInfo* exclude,
+    std::initializer_list<std::pair<uint64_t, const ProcessResources*>> expected,
+    std::chrono::milliseconds timeout = kPreloadWaitTimeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto byPuid = collectRenderThreadProcessResources(exclude);
+        const bool allMatched =
+            std::all_of(expected.begin(), expected.end(), [&](const auto& entry) {
+                const auto it = byPuid.find(entry.first);
+                return it != byPuid.end() &&
+                       std::find(it->second.begin(), it->second.end(), entry.second) !=
+                           it->second.end();
+            });
+        if (allMatched) {
+            return true;
+        }
+        std::this_thread::yield();
+    }
+    return false;
+}
+
+}  // namespace
+
+// Guards against cross-thread races when restored RenderThreads start up (running
+// m_vkInfo.emplace() and onLoad()) concurrently with FrameBuffer::onLoad(); meaningful under TSan.
+TEST_F(RenderThreadDeadlockTest, ConcurrentRenderThreadStartupDuringSnapshotLoadIsRaceFree) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationGl() || !fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Requires both GL and Vulkan emulation (b/585980063).";
+    }
+
+    constexpr uint32_t kSharedCtxId = 12361;
+    constexpr uint32_t kSnapshotOnlyCtxId = 12362;
+    constexpr uint64_t kLegacyPuid = 0x100000201ULL;
+
+    fb->createGraphicsProcessResources(kSharedCtxId);
+    fb->createGraphicsProcessResources(kSnapshotOnlyCtxId);
+    fb->createGraphicsProcessResources(kLegacyPuid);
+
+    struct SavedSpec {
+        uint32_t ctxId;
+        MemStream stream;
+    };
+    std::vector<SavedSpec> specs;
+    specs.push_back({kSharedCtxId, saveRenderChannelStream(kSharedCtxId, std::nullopt)});
+    specs.push_back({kSharedCtxId, saveRenderChannelStream(kSharedCtxId, std::nullopt)});
+    specs.push_back(
+        {kSnapshotOnlyCtxId, saveRenderChannelStream(kSnapshotOnlyCtxId, std::nullopt)});
+    specs.push_back(
+        {kSnapshotOnlyCtxId, saveRenderChannelStream(kSnapshotOnlyCtxId, std::nullopt)});
+    specs.push_back({RenderThread::INVALID_CONTEXT_ID,
+                     saveRenderChannelStream(RenderThread::INVALID_CONTEXT_ID, kLegacyPuid)});
+    specs.push_back({RenderThread::INVALID_CONTEXT_ID,
+                     saveRenderChannelStream(RenderThread::INVALID_CONTEXT_ID, kLegacyPuid)});
+
+    MemStream fbStream;
+    auto textureSaverLoader = std::make_shared<InMemoryTextureSaverLoader>();
+    fb->onSave(&fbStream, textureSaverLoader);
+
+    fb->removeGraphicsProcessResources(kSnapshotOnlyCtxId);
+    std::weak_ptr<const ProcessResources> preLoadSharedWeak = fb->getProcessResources(kSharedCtxId);
+    std::weak_ptr<const ProcessResources> preLoadLegacyWeak = fb->getProcessResources(kLegacyPuid);
+    ASSERT_FALSE(preLoadSharedWeak.expired());
+    ASSERT_FALSE(preLoadLegacyWeak.expired());
+
+    // Start all restored RenderThreads (which call m_vkInfo.emplace() and tInfo->onLoad()
+    // asynchronously) immediately before FrameBuffer::onLoad() with no barrier so startup races
+    // directly with FrameBuffer::onLoad() under TSAN.
+    std::vector<RenderChannelGuard> restoredChannels;
+    restoredChannels.reserve(specs.size());
+    for (auto& spec : specs) {
+        spec.stream.rewind();
+        restoredChannels.emplace_back(
+            std::make_unique<RenderChannelImpl>(&spec.stream, spec.ctxId));
+    }
+
+    fbStream.rewind();
+    ASSERT_TRUE(fb->onLoad(&fbStream, textureSaverLoader));
+    textureSaverLoader->join();
+
+    // Resume every thread without sending any commands; doSnapshotOp() refreshes ProcessResources
+    // on the owning thread before resume() returns.
+    for (auto& guard : restoredChannels) {
+        guard.channel->renderThread()->resume();
+    }
+
+    const auto postLoadShared = fb->getProcessResources(kSharedCtxId);
+    const auto postLoadSnapshotOnly = fb->getProcessResources(kSnapshotOnlyCtxId);
+    const auto postLoadLegacy = fb->getProcessResources(kLegacyPuid);
+    ASSERT_NE(nullptr, postLoadShared);
+    ASSERT_NE(nullptr, postLoadSnapshotOnly);
+    ASSERT_NE(nullptr, postLoadLegacy);
+    EXPECT_TRUE(preLoadSharedWeak.expired());
+    EXPECT_TRUE(preLoadLegacyWeak.expired());
+
+    const auto byPuid = collectRenderThreadProcessResources(/*exclude=*/nullptr,
+                                                            /*verifyVkSync=*/true);
+    auto expectBindings = [&](uint64_t puid, const ProcessResources* expected, size_t count) {
+        const auto it = byPuid.find(puid);
+        ASSERT_NE(it, byPuid.end());
+        EXPECT_EQ(std::vector<const ProcessResources*>(count, expected), it->second);
+    };
+    expectBindings(kSharedCtxId, postLoadShared.get(), 2);
+    expectBindings(kSnapshotOnlyCtxId, postLoadSnapshotOnly.get(), 2);
+    expectBindings(kLegacyPuid, postLoadLegacy.get(), 2);
+
+    restoredChannels.clear();
+    fb->removeGraphicsProcessResources(kSharedCtxId);
+    fb->removeGraphicsProcessResources(kSnapshotOnlyCtxId);
+    fb->removeGraphicsProcessResources(kLegacyPuid);
+}
+
+// Guards live RenderThreads paused in saveSnapshot() across an in-place FrameBuffer::onLoad(),
+// verifying both resume() (including m_processName re-propagation) and cancelPausePreSnapshot().
+TEST_F(RenderThreadDeadlockTest, PausedRenderThreadRefreshesProcessResourcesOnResumeAndCancel) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationGl() || !fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Requires both GL and Vulkan emulation (b/585980063).";
+    }
+
+    constexpr uint32_t kPausedCtxId = 12363;
+    constexpr uint32_t kCancelPausedCtxId = 12364;
+    fb->createGraphicsProcessResources(kPausedCtxId);
+    fb->createGraphicsProcessResources(kCancelPausedCtxId);
+
+    RenderChannelGuard pausedChannel = startPausedRenderChannel(kPausedCtxId, "paused-proc");
+    RenderChannelGuard cancelPausedChannel = startPausedRenderChannel(kCancelPausedCtxId);
+
+    MemStream fbStream;
+    auto textureSaverLoader = std::make_shared<InMemoryTextureSaverLoader>();
+    fb->onSave(&fbStream, textureSaverLoader);
+
+    std::weak_ptr<const ProcessResources> preLoadPausedWeak = fb->getProcessResources(kPausedCtxId);
+    std::weak_ptr<const ProcessResources> preLoadCancelPausedWeak =
+        fb->getProcessResources(kCancelPausedCtxId);
+    ASSERT_FALSE(preLoadPausedWeak.expired());
+    ASSERT_FALSE(preLoadCancelPausedWeak.expired());
+
+    fbStream.rewind();
+    ASSERT_TRUE(fb->onLoad(&fbStream, textureSaverLoader));
+    textureSaverLoader->join();
+
+    pausedChannel.channel->renderThread()->resume();
+    cancelPausedChannel.channel->renderThread()->cancelPausePreSnapshot();
+
+    const auto postLoadPaused = fb->getProcessResources(kPausedCtxId);
+    const auto postLoadCancelPaused = fb->getProcessResources(kCancelPausedCtxId);
+    ASSERT_NE(nullptr, postLoadPaused);
+    ASSERT_NE(nullptr, postLoadCancelPaused);
+    EXPECT_TRUE(preLoadPausedWeak.expired());
+    EXPECT_TRUE(preLoadCancelPausedWeak.expired());
+    EXPECT_EQ(std::optional<std::string>("paused-proc"), postLoadPaused->getProcessName());
+
+    const auto byPuid = collectRenderThreadProcessResources(/*exclude=*/nullptr,
+                                                            /*verifyVkSync=*/true);
+    ASSERT_NE(byPuid.find(kPausedCtxId), byPuid.end());
+    EXPECT_EQ(std::vector<const ProcessResources*>{postLoadPaused.get()},
+              byPuid.at(kPausedCtxId));
+    ASSERT_NE(byPuid.find(kCancelPausedCtxId), byPuid.end());
+    EXPECT_EQ(std::vector<const ProcessResources*>{postLoadCancelPaused.get()},
+              byPuid.at(kCancelPausedCtxId));
+
+    pausedChannel.stopAndReset();
+    cancelPausedChannel.stopAndReset();
+    fb->removeGraphicsProcessResources(kPausedCtxId);
+    fb->removeGraphicsProcessResources(kCancelPausedCtxId);
+}
+
 namespace seqno_drain_test {
 
 constexpr auto kWaitTimeout = std::chrono::seconds(3);
@@ -3091,7 +3424,9 @@ TEST_F(FrameBufferTest, RenderThreadInfoOnLoadVulkanSnapshotsAndFallbacks) {
     mFb->removeGraphicsProcessResources(kVkCtxId);
 }
 
-TEST_F(FrameBufferTest, SnapshotLoadRefreshesPreloadedRenderThreadProcessResources) {
+// Guards idle RenderThreads restored before FrameBuffer::onLoad() (shared, snapshot-only,
+// preload-only, and virtio-gpu mContextId precedence), verifying cleanupGuestProcess() tracking.
+TEST_F(FrameBufferTest, SnapshotResumeRefreshesPreloadedRenderThreadProcessResources) {
     if (!mFb->hasEmulationGl()) {
         GTEST_SKIP() << "GL emulation not enabled (b/585980063).";
     }
@@ -3099,130 +3434,123 @@ TEST_F(FrameBufferTest, SnapshotLoadRefreshesPreloadedRenderThreadProcessResourc
     constexpr uint64_t kSharedPuid = 0x100000101ULL;
     constexpr uint64_t kSnapshotOnlyPuid = 0x100000102ULL;
     constexpr uint64_t kPreloadOnlyPuid = 0x100000103ULL;
-
-    auto makeThreadStream = [this](uint64_t puid) {
-        MemStream stream;
-        mRenderThreadInfo->setPuid(puid);
-        mRenderThreadInfo->onSave(&stream);
-        stream.rewind();
-        return stream;
-    };
+    constexpr uint32_t kVirtioCtxId = 12360u;
+    constexpr uint64_t kCollidingPipePuid = 77ULL;
 
     mFb->createGraphicsProcessResources(kSharedPuid);
     mFb->createGraphicsProcessResources(kSnapshotOnlyPuid);
-    MemStream sharedStream = makeThreadStream(kSharedPuid);
-    MemStream snapshotOnlyStream = makeThreadStream(kSnapshotOnlyPuid);
-    MemStream preloadOnlyStream = makeThreadStream(kPreloadOnlyPuid);
-    MemStream unrelatedStream = makeThreadStream(kSharedPuid);
-    mRenderThreadInfo->setPuid(0);
-    mRenderThreadInfo->setProcessResources(nullptr);
+    mFb->createGraphicsProcessResources(kPreloadOnlyPuid);
+    mFb->createGraphicsProcessResources(kVirtioCtxId);
+    mFb->createGraphicsProcessResources(kCollidingPipePuid);
 
+    MemStream sharedStream = saveRenderChannelStream(RenderThread::INVALID_CONTEXT_ID, kSharedPuid);
+    MemStream snapshotOnlyStream =
+        saveRenderChannelStream(RenderThread::INVALID_CONTEXT_ID, kSnapshotOnlyPuid);
+    MemStream preloadOnlyStream =
+        saveRenderChannelStream(RenderThread::INVALID_CONTEXT_ID, kPreloadOnlyPuid);
+    MemStream virtioStream = saveRenderChannelStream(kVirtioCtxId, kCollidingPipePuid);
+
+    // Exclude kPreloadOnlyPuid from the saved FrameBuffer snapshot.
+    mFb->removeGraphicsProcessResources(kPreloadOnlyPuid);
     saveSnapshot();
 
     // Mutate pre-load process map so kSnapshotOnlyPuid is absent and kPreloadOnlyPuid is stale.
     mFb->removeGraphicsProcessResources(kSnapshotOnlyPuid);
     mFb->createGraphicsProcessResources(kPreloadOnlyPuid);
-    int callbackKey = 0;
-    ASSERT_TRUE(mFb->registerProcessCleanupCallback(&callbackKey, kSharedPuid, [] {}));
 
     std::weak_ptr<const ProcessResources> preLoadSharedWeak;
     std::weak_ptr<const ProcessResources> preLoadOnlyWeak;
+    std::weak_ptr<const ProcessResources> preLoadVirtioWeak;
     const ProcessResources* preLoadSharedPtr = nullptr;
     const ProcessResources* preLoadOnlyPtr = nullptr;
+    const ProcessResources* preLoadVirtioPtr = nullptr;
     {
         auto sharedRes = mFb->getProcessResources(kSharedPuid);
         auto onlyRes = mFb->getProcessResources(kPreloadOnlyPuid);
+        auto virtioRes = mFb->getProcessResources(kVirtioCtxId);
         ASSERT_NE(nullptr, sharedRes);
         ASSERT_NE(nullptr, onlyRes);
+        ASSERT_NE(nullptr, virtioRes);
         preLoadSharedWeak = sharedRes;
         preLoadOnlyWeak = onlyRes;
+        preLoadVirtioWeak = virtioRes;
         preLoadSharedPtr = sharedRes.get();
         preLoadOnlyPtr = onlyRes.get();
+        preLoadVirtioPtr = virtioRes.get();
     }
 
-    struct PreloadedThread {
-        std::promise<void> loaded;
-        std::promise<void> release;
-        bool loadOk = false;
-        const ProcessResources* beforeFbLoad = nullptr;
-        std::shared_ptr<const ProcessResources> afterFbLoad;
-        bool released = false;
-        std::thread thread;
+    // Load all 4 RenderThreads BEFORE FrameBuffer::onLoad() and wait until each has completed
+    // RenderThreadInfo::onLoad() against the pre-load process map and reached Finished.
+    RenderChannelGuard sharedChannel(
+        std::make_unique<RenderChannelImpl>(&sharedStream, RenderThread::INVALID_CONTEXT_ID));
+    RenderChannelGuard snapshotOnlyChannel(
+        std::make_unique<RenderChannelImpl>(&snapshotOnlyStream, RenderThread::INVALID_CONTEXT_ID));
+    RenderChannelGuard preloadOnlyChannel(
+        std::make_unique<RenderChannelImpl>(&preloadOnlyStream, RenderThread::INVALID_CONTEXT_ID));
+    RenderChannelGuard virtioChannel(
+        std::make_unique<RenderChannelImpl>(&virtioStream, kVirtioCtxId));
 
-        PreloadedThread(MemStream* stream, std::shared_ptr<const ProcessResources> preAttached,
-                        std::optional<std::string> processName) {
-            auto releaseFuture = release.get_future();
-            thread = std::thread([this, stream, preAttached = std::move(preAttached),
-                                  processName = std::move(processName),
-                                  releaseFuture = std::move(releaseFuture)]() mutable {
-                RenderThreadInfo info;
-                info.m_processName = std::move(processName);
-                if (preAttached) {
-                    info.setProcessResources(std::move(preAttached));
-                }
-                loadOk = info.onLoad(stream);
-                beforeFbLoad = info.getProcessResources().get();
-                loaded.set_value();
-                releaseFuture.wait();
-                afterFbLoad = info.getProcessResources();
-            });
-            loaded.get_future().wait();
-        }
-
-        void finish() {
-            if (!released) {
-                released = true;
-                release.set_value();
-            }
-            if (thread.joinable()) {
-                thread.join();
-            }
-        }
-
-        ~PreloadedThread() { finish(); }
-    };
-
-    std::shared_ptr<ProcessResources> unrelated = ProcessResources::create();
-    PreloadedThread sharedThread(&sharedStream, nullptr, "shared-proc");
-    PreloadedThread snapshotOnlyThread(&snapshotOnlyStream, nullptr, std::nullopt);
-    PreloadedThread preloadOnlyThread(&preloadOnlyStream, nullptr, std::nullopt);
-    PreloadedThread unrelatedThread(&unrelatedStream, unrelated, std::nullopt);
-
-    ASSERT_TRUE(sharedThread.loadOk);
-    ASSERT_TRUE(snapshotOnlyThread.loadOk);
-    ASSERT_TRUE(preloadOnlyThread.loadOk);
-    ASSERT_TRUE(unrelatedThread.loadOk);
-    EXPECT_EQ(preLoadSharedPtr, sharedThread.beforeFbLoad);
-    EXPECT_EQ(nullptr, snapshotOnlyThread.beforeFbLoad);
-    EXPECT_EQ(preLoadOnlyPtr, preloadOnlyThread.beforeFbLoad);
-    EXPECT_EQ(unrelated.get(), unrelatedThread.beforeFbLoad);
+    ASSERT_TRUE(waitForRenderThreadBindings(
+        mRenderThreadInfo, {{kSharedPuid, preLoadSharedPtr},
+                            {kSnapshotOnlyPuid, nullptr},
+                            {kPreloadOnlyPuid, preLoadOnlyPtr},
+                            {kCollidingPipePuid, preLoadVirtioPtr}}));
+    // All 4 threads have passed setPuid() inside doSnapshotOp() (InProgress or Finished), so
+    // waitForPausePreSnapshot() deterministically waits for SnapshotState::Finished before
+    // FrameBuffer::onLoad() runs.
+    sharedChannel.channel->renderThread()->waitForPausePreSnapshot();
+    snapshotOnlyChannel.channel->renderThread()->waitForPausePreSnapshot();
+    preloadOnlyChannel.channel->renderThread()->waitForPausePreSnapshot();
+    virtioChannel.channel->renderThread()->waitForPausePreSnapshot();
 
     loadSnapshot();
     mSnapshotTextureSaverLoader->join();
 
-    sharedThread.finish();
-    snapshotOnlyThread.finish();
-    preloadOnlyThread.finish();
-    unrelatedThread.finish();
+    // Resume all 4 idle threads without sending any guest commands. Each owning RenderThread
+    // must swap out stale pre-load ProcessResources synchronously before resume() returns.
+    sharedChannel.channel->renderThread()->resume();
+    snapshotOnlyChannel.channel->renderThread()->resume();
+    preloadOnlyChannel.channel->renderThread()->resume();
+    virtioChannel.channel->renderThread()->resume();
 
     const auto postLoadShared = mFb->getProcessResources(kSharedPuid);
     const auto postLoadSnapshotOnly = mFb->getProcessResources(kSnapshotOnlyPuid);
+    const auto postLoadVirtio = mFb->getProcessResources(kVirtioCtxId);
     ASSERT_NE(nullptr, postLoadShared);
     ASSERT_NE(nullptr, postLoadSnapshotOnly);
+    ASSERT_NE(nullptr, postLoadVirtio);
     EXPECT_TRUE(preLoadSharedWeak.expired());
     EXPECT_TRUE(preLoadOnlyWeak.expired());
-    EXPECT_EQ(postLoadShared.get(), sharedThread.afterFbLoad.get());
-    EXPECT_EQ(std::optional<std::string>("shared-proc"), postLoadShared->getProcessName());
-    EXPECT_EQ(postLoadSnapshotOnly.get(), snapshotOnlyThread.afterFbLoad.get());
-    EXPECT_EQ(nullptr, preloadOnlyThread.afterFbLoad);
-    EXPECT_EQ(unrelated.get(), unrelatedThread.afterFbLoad.get());
+    EXPECT_TRUE(preLoadVirtioWeak.expired());
 
-    // Release locals before destroying process resources.
-    sharedThread.afterFbLoad.reset();
-    snapshotOnlyThread.afterFbLoad.reset();
-    unrelatedThread.afterFbLoad.reset();
-    mFb->removeGraphicsProcessResources(kSharedPuid);
+    const auto postByPuid = collectRenderThreadProcessResources(mRenderThreadInfo);
+    auto expectSingleBinding = [&](uint64_t puid, const ProcessResources* expected) {
+        const auto it = postByPuid.find(puid);
+        ASSERT_NE(it, postByPuid.end());
+        EXPECT_EQ(std::vector<const ProcessResources*>{expected}, it->second);
+    };
+    expectSingleBinding(kSharedPuid, postLoadShared.get());
+    expectSingleBinding(kSnapshotOnlyPuid, postLoadSnapshotOnly.get());
+    expectSingleBinding(kPreloadOnlyPuid, nullptr);
+    expectSingleBinding(kCollidingPipePuid, postLoadVirtio.get());
+
+    // An idle restored thread must be tracked by pointer in cleanupGuestProcess() immediately
+    // after resume(), without waiting for a first guest command.
+    mFb->signalGuestProcessDead(kSharedPuid);
+    EXPECT_FALSE(mFb->waitForAllPendingCleanups(kCleanupPendingCheckDelay));
+    sharedChannel.stopAndReset();
+    EXPECT_TRUE(mFb->waitForAllPendingCleanups(kCleanupWaitTimeout));
+
+    // Destroying the colliding pipe puid must not block on the virtio-gpu channel (keyed by
+    // kVirtioCtxId).
+    mFb->signalGuestProcessDead(kCollidingPipePuid);
+    EXPECT_TRUE(mFb->waitForAllPendingCleanups(kCleanupWaitTimeout));
+
+    snapshotOnlyChannel.stopAndReset();
+    preloadOnlyChannel.stopAndReset();
+    virtioChannel.stopAndReset();
     mFb->removeGraphicsProcessResources(kSnapshotOnlyPuid);
+    mFb->removeGraphicsProcessResources(kVirtioCtxId);
 }
 
 TEST_F(FrameBufferTest, RenderThreadLoopSkipsInvalidContextIdPuid) {
@@ -7590,44 +7918,6 @@ TEST_F(FrameBufferTest, DecodersRejectTruncatedPacketsAndInvalidRenderControlBuf
     }
 }
 
-
-// Builds a decoder wire packet: [opcode, packetLen, payload...], with packetLen patched in.
-class WirePacket {
-  public:
-    explicit WirePacket(uint32_t opcode) {
-        Put32(opcode);
-        Put32(0);
-    }
-    WirePacket& Put32(uint32_t v) {
-        const auto* p = reinterpret_cast<const uint8_t*>(&v);
-        mBytes.insert(mBytes.end(), p, p + sizeof(v));
-        Patch();
-        return *this;
-    }
-    WirePacket& PutBytes(const void* data, size_t len) {
-        const auto* p = static_cast<const uint8_t*>(data);
-        mBytes.insert(mBytes.end(), p, p + len);
-        Patch();
-        return *this;
-    }
-    // Appends a wire buffer: its 32-bit size followed by its bytes.
-    WirePacket& PutBuffer(const void* data, size_t len) {
-        Put32(static_cast<uint32_t>(len));
-        return PutBytes(data, len);
-    }
-    uint8_t* data() { return mBytes.data(); }
-    size_t size() const { return mBytes.size(); }
-
-  private:
-    void Patch() {
-        if (mBytes.size() < 8) {
-            return;
-        }
-        const uint32_t len = static_cast<uint32_t>(mBytes.size());
-        std::memcpy(mBytes.data() + 4, &len, sizeof(len));
-    }
-    std::vector<uint8_t> mBytes;
-};
 
 // A GLESv2Decoder with no host GL library behind it; tests stub the entry points they need.
 class StubGles2Decoder : public gl::GLESv2Decoder {

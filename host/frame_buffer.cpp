@@ -4675,19 +4675,13 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
             }
 
             std::vector<std::function<void()>> cleanupCallbacks;
-            std::vector<std::shared_ptr<GuestProcessResources>> evictedProcessResources;
-            std::unordered_set<const ProcessResources*> staleProcessResources;
             {
                 std::lock_guard<std::mutex> lockGuestProcessResources(m_guestProcessResourcesLock);
-                evictedProcessResources.reserve(m_guestProcessResources.size());
-                staleProcessResources.reserve(m_guestProcessResources.size());
                 for (auto& [_, processResources] : m_guestProcessResources) {
                     auto procCallbacks = processResources->takeCleanupCallbacks();
                     cleanupCallbacks.insert(cleanupCallbacks.end(),
                                             std::make_move_iterator(procCallbacks.begin()),
                                             std::make_move_iterator(procCallbacks.end()));
-                    staleProcessResources.insert(processResources.get());
-                    evictedProcessResources.push_back(std::move(processResources));
                 }
                 m_guestProcessResources.clear();
             }
@@ -4695,12 +4689,6 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
             performDelayedColorBufferCloseLocked(true);
 
             lock.unlock();
-
-            // Clear stale pre-load ProcessResources on threads that ran onLoad() before
-            // FrameBuffer::onLoad(). Keep evictedProcessResources alive across the sweep to
-            // avoid address reuse, then release them before running cleanup callbacks.
-            RenderThreadInfo::refreshProcessResourcesAfterLoad(staleProcessResources, {});
-            evictedProcessResources.clear();
 
             for (auto& cb : cleanupCallbacks) {
                 cb();
@@ -4937,20 +4925,6 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
         GFXSTREAM_ERROR("%s:%d - stream has errors: %s", __func__, __LINE__, stream->getErrors().value_or("unknown error").c_str());
         return false;
     }
-
-    std::unordered_map<uint64_t, std::shared_ptr<const ProcessResources>> restoredProcessResources;
-    {
-        std::lock_guard<std::mutex> lockGuestProcessResources(m_guestProcessResourcesLock);
-        restoredProcessResources.reserve(m_guestProcessResources.size());
-        for (const auto& [puid, processResources] : m_guestProcessResources) {
-            restoredProcessResources.emplace(puid, processResources);
-        }
-    }
-
-    // Re-attach restored ProcessResources outside m_lock and m_guestProcessResourcesLock so
-    // RenderThreadInfo registry and VkDecoderGlobalState metadata updates cannot invert locks.
-    lock.unlock();
-    RenderThreadInfo::refreshProcessResourcesAfterLoad({}, restoredProcessResources);
 
     GFXSTREAM_DEBUG("snapshot load: framebuffer loaded successfully");
 
