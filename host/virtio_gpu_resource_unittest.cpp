@@ -881,7 +881,23 @@ TEST(VirtioGpuResourceBlobOwnershipTest, UnifiedBlobDescriptorHandlesOwnedFdsAnd
     features.ExternalBlob.setEnabled(true);
     constexpr uint32_t kCtxId = 41u;
 
-    // Non-owning AHB handle passes through ExportBlob without closing and can be exported again.
+#if defined(__ANDROID__)
+    // Null ManagedAhb is rejected on ExportBlob without releasing.
+    ExternalObjectManager::get()->addBlobDescriptorInfo(
+        kCtxId, 1001u, ManagedAhb(nullptr), STREAM_HANDLE_TYPE_PLATFORM_AHB, 0, std::nullopt);
+    struct stream_renderer_create_blob ahbBlobArgs = {
+        .blob_mem = STREAM_BLOB_MEM_HOST3D,
+        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+        .blob_id = 1001u,
+        .size = 4096,
+    };
+    auto ahbResOpt =
+        VirtioGpuResource::Create(features, 4096, kCtxId, 2001u, nullptr, &ahbBlobArgs, nullptr);
+    ASSERT_TRUE(ahbResOpt.has_value());
+    struct stream_renderer_handle outAhb = {};
+    EXPECT_EQ(ahbResOpt->ExportBlob(&outAhb), -EINVAL);
+#else
+    // Non-owning AHB handle passes through ExportBlob on non-Android hosts without closing.
     constexpr ExternalHandleType kDummyAhb = 0x12345678LL;
     ExternalObjectManager::get()->addBlobDescriptorInfo(
         kCtxId, 1001u, kDummyAhb, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0, std::nullopt);
@@ -898,6 +914,7 @@ TEST(VirtioGpuResourceBlobOwnershipTest, UnifiedBlobDescriptorHandlesOwnedFdsAnd
     EXPECT_EQ(ahbResOpt->ExportBlob(&outAhb), 0);
     EXPECT_EQ(outAhb.os_handle, kDummyAhb);
     EXPECT_EQ(outAhb.handle_type, static_cast<uint32_t>(STREAM_HANDLE_TYPE_PLATFORM_AHB));
+#endif
 
 #if !defined(_WIN32)
     // Owned POSIX fd transfers ownership on first ExportBlob; second ExportBlob fails with -EINVAL.

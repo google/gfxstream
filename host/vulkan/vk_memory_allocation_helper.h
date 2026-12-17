@@ -116,20 +116,13 @@ using HostMemoryBacking = std::variant<
     gfxstream::base::SharedMemory,
     gfxstream::base::HeapMemory>;
 
-#if defined(__ANDROID__)
-struct AhbReleaser {
-    void operator()(AHardwareBuffer* buffer) const { AHardwareBuffer_release(buffer); }
-};
-using OwnedAhb = std::unique_ptr<AHardwareBuffer, AhbReleaser>;
-#endif
-
 // Owns the optional external memory import/export pNext node and any OS descriptor whose lifetime
 // must span the vkAllocateMemory call (e.g. Win32 NT handles, Android AHardwareBuffers, or POSIX
 // file descriptors until the driver takes ownership after a successful import).
 struct ExternalMemoryChainNode {
     ManagedDescriptor ownedDescriptor;
 #if defined(__ANDROID__)
-    OwnedAhb ownedAhb;
+    ManagedAhb ownedAhb;
 #endif
     std::variant<
         std::monostate,

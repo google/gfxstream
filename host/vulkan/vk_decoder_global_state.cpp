@@ -11270,11 +11270,7 @@ class VkDecoderGlobalState::Impl {
 
         std::optional<ExternalHandleInfo> dupColorBufferExtMemoryHandle(
             uint32_t colorBufferHandle) override {
-#if defined(__ANDROID__)
-            return mEmulation->acquireColorBufferExtMemoryHandle(colorBufferHandle);
-#else
             return mEmulation->dupColorBufferExtMemoryHandle(colorBufferHandle);
-#endif
         }
         void* getColorBufferHostPointer(uint32_t colorBufferHandle) override {
             return mEmulation->getColorBufferHostPointer(colorBufferHandle);
@@ -17715,7 +17711,7 @@ class VkDecoderGlobalState::Impl {
             case ExternalMemory::Mode::AndroidAHB: {
                 if (info && info->boundColorBuffer.has_value()) {
                     auto dupHandleOpt =
-                        m_vkEmulation->acquireColorBufferExtMemoryHandle(*info->boundColorBuffer);
+                        m_vkEmulation->dupColorBufferExtMemoryHandle(*info->boundColorBuffer);
                     if (!dupHandleOpt) {
                         return std::nullopt;
                     }
@@ -17744,7 +17740,7 @@ class VkDecoderGlobalState::Impl {
                     return std::nullopt;
                 }
 
-                ret.descriptor = reinterpret_cast<ExternalHandleType>(exportHandle);
+                ret.descriptor = ManagedAhb(exportHandle);
                 break;
             }
 #endif

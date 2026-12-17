@@ -229,10 +229,9 @@ VG_EXPORT int stream_renderer_create_blob(uint32_t ctx_id, uint32_t res_handle,
                                           const struct iovec* iovecs, uint32_t num_iovs,
                                           const struct stream_renderer_handle* handle);
 
-// Exports a handle for |res_handle| into |handle|. Owned OS descriptors (FDs/Win32 HANDLEs)
-// transfer ownership to the caller, while STREAM_HANDLE_TYPE_PLATFORM_AHB on Android is
-// borrowed for the lifetime of |res_handle| (callers retaining it past resource destruction
-// must call AHardwareBuffer_acquire()).
+// Exports a handle for |res_handle| into |handle|. Ownership of the exported handle (POSIX FDs,
+// Win32 HANDLEs, and STREAM_HANDLE_TYPE_PLATFORM_AHB on Android) transfers to the caller, who is
+// responsible for releasing it (e.g., close(), CloseHandle(), or AHardwareBuffer_release()).
 VG_EXPORT int stream_renderer_export_blob(uint32_t res_handle,
                                           struct stream_renderer_handle* handle);
 

@@ -26,6 +26,10 @@
 #include "gfxstream/ManagedDescriptor.h"
 #include "gfxstream/ThreadAnnotations.h"
 
+#if defined(__ANDROID__)
+#include <android/hardware_buffer.h>
+#endif
+
 // A global mapping from opaque host memory IDs to host virtual
 // addresses/sizes.  This is so that the guest doesn't have to know the host
 // virtual address to be able to map them. However, we do also provide a
@@ -66,7 +70,28 @@ namespace host {
 #define STREAM_HANDLE_TYPE_PLATFORM_AHB 0x03000000
 
 typedef int64_t ExternalHandleType;
+#if defined(__ANDROID__)
+struct PlatformTraitAhb {
+    using DescriptorType = AHardwareBuffer*;
+    void closeDescriptor(DescriptorType handle) {
+        if (handle != nullptr) {
+            AHardwareBuffer_release(handle);
+        }
+    }
+    std::optional<DescriptorType> dupDescriptor(DescriptorType handle) {
+        if (handle == nullptr) {
+            return std::nullopt;
+        }
+        AHardwareBuffer_acquire(handle);
+        return handle;
+    }
+};
+
+using ManagedAhb = gfxstream::base::ManagedDescriptorBase<PlatformTraitAhb>;
+using BlobDescriptorValueType = std::variant<ManagedDescriptor, ManagedAhb, ExternalHandleType>;
+#else
 using BlobDescriptorValueType = std::variant<ManagedDescriptor, ExternalHandleType>;
+#endif
 
 inline bool isPosixFdBlobStreamHandleType(uint32_t streamHandleType) {
     return streamHandleType == STREAM_HANDLE_TYPE_MEM_OPAQUE_FD ||
@@ -90,9 +115,20 @@ struct ExternalHandleInfo {
     ExternalHandleType dupFd() const { return static_cast<ExternalHandleType>(dup(getFd())); }
 #endif
 
+#if defined(__ANDROID__)
+    ManagedAhb toManagedAhb() const {
+        return ManagedAhb(
+            reinterpret_cast<AHardwareBuffer*>(static_cast<uintptr_t>(handle)));
+    }
+#endif
+
     BlobDescriptorValueType toBlobDescriptorValue() const {
         if (streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB) {
+#if defined(__ANDROID__)
+            return toManagedAhb();
+#else
             return handle;
+#endif
         }
         return toManagedDescriptor();
     }

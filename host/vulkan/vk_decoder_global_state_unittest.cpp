@@ -10125,7 +10125,15 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
 
 #if !defined(_WIN32)
 TEST(VkCommonOperationsExternalMemoryTest, DupExternalMemoryHandlesAhbAndPosixFds) {
-    // Non-owning AHB handle passes through unchanged without calling dup().
+#if defined(__ANDROID__)
+    // On Android, dupExternalMemory() acquires an AHB reference and rejects null handles.
+    EXPECT_FALSE(dupExternalMemory(ExternalHandleInfo{
+                                       .handle = 0,
+                                       .streamHandleType = STREAM_HANDLE_TYPE_PLATFORM_AHB,
+                                   })
+                     .has_value());
+#else
+    // On non-Android hosts, AHB handles pass through unchanged without calling dup().
     constexpr ExternalHandleType kDummyAhbPtr = 0x12345678LL;
     auto ahbDup = dupExternalMemory(ExternalHandleInfo{
         .handle = kDummyAhbPtr,
@@ -10134,6 +10142,7 @@ TEST(VkCommonOperationsExternalMemoryTest, DupExternalMemoryHandlesAhbAndPosixFd
     ASSERT_TRUE(ahbDup.has_value());
     EXPECT_EQ(ahbDup->handle, kDummyAhbPtr);
     EXPECT_EQ(ahbDup->streamHandleType, static_cast<uint32_t>(STREAM_HANDLE_TYPE_PLATFORM_AHB));
+#endif
 
     // POSIX fd blob handle types duplicate the underlying fd.
     for (uint32_t handleType : {

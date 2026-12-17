@@ -487,12 +487,6 @@ class VkEmulation {
     };
 
     std::optional<ExternalHandleInfo> dupColorBufferExtMemoryHandle(uint32_t colorBufferHandle);
-#if defined(__ANDROID__)
-    // Like dupColorBufferExtMemoryHandle(), but acquires an AHardwareBuffer reference while
-    // holding mMutex for STREAM_HANDLE_TYPE_PLATFORM_AHB handles. Callers must release the
-    // returned AHardwareBuffer reference once import completes.
-    std::optional<ExternalHandleInfo> acquireColorBufferExtMemoryHandle(uint32_t colorBufferHandle);
-#endif
     void* getColorBufferHostPointer(uint32_t colorBuffer);
 #ifdef __APPLE__
     MTLResource_id getColorBufferMetalMemoryHandle(uint32_t colorBufferHandle);
