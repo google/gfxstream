@@ -175,6 +175,7 @@ if (ENABLE_VKCEREAL_TESTS)
                    PathUtils_unittest.cpp
                    SharedMemory_unittest.cpp
                    StringFormat_unittest.cpp
+                   Thread_unittest.cpp
                    TypeTraits_unittest.cpp
                    WorkerThread_unittest.cpp
                    HybridEntityManager_unittest.cpp

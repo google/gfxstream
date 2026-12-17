@@ -164,6 +164,12 @@ void* Thread::thread_main(void* arg) {
 void Thread::maskAllSignals() {
     sigset_t set;
     sigfillset(&set);
+    // A fault on a thread that blocks the fault's signal ends the process
+    // without running the signal handler, so a crash reporter would never
+    // see it. Leave these open, as QEMU does for the threads it creates.
+    sigdelset(&set, SIGSEGV);
+    sigdelset(&set, SIGFPE);
+    sigdelset(&set, SIGILL);
     pthread_sigmask(SIG_SETMASK, &set, nullptr);
 }
 

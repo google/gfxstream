@@ -94,7 +94,9 @@ public:
     // NOTE: |exitStatus| can be NULL.
     bool tryWait(intptr_t *exitStatus);
 
-    // Mask all signals for the current thread
+    // Mask all signals for the current thread except SIGSEGV, SIGFPE and
+    // SIGILL, which stay open so that a fault on the thread reaches the
+    // signal handler (e.g. a crash reporter) instead of ending the process.
     // This is needed for the qemu guest to run properly
     // NB: noop for Win32
     static void maskAllSignals();

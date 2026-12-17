@@ -22,10 +22,6 @@
 #include "gfxstream/synchronization/MessageChannel.h"
 #include "gfxstream/threads/Thread.h"
 #include "gfxstream/common/logging.h"
-#ifndef _WIN32
-#include <signal.h>
-#include <pthread.h>
-#endif
 
 namespace gfxstream {
 namespace host {
@@ -365,11 +361,6 @@ public:
 
     virtual intptr_t main() {
         D("Entering render window thread thread");
-#ifndef _WIN32
-        sigset_t set;
-        sigfillset(&set);
-        pthread_sigmask(SIG_SETMASK, &set, NULL);
-#endif
         bool running = true;
         while (running) {
             RenderWindowMessage msg = {};
