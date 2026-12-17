@@ -2656,6 +2656,8 @@ class VkDecoderGlobalState::Impl {
                 (mutExtImageFormatInfo->handleType ==
                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
                  mutExtImageFormatInfo->handleType ==
+                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+                 mutExtImageFormatInfo->handleType ==
                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)) {
                 mutExtImageFormatInfo->handleType =
                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
@@ -2819,12 +2821,18 @@ class VkDecoderGlobalState::Impl {
             extImageFormatProps->externalMemoryProperties.externalMemoryFeatures |=
                 VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
             if (queriedFormatDmaBuf) {
+                // Include the default host handle type so
+                // transformExternalMemoryProperties_fromhost maps the fallback format back to the
+                // guest's external handle types (e.g. AHB).
+                const VkExternalMemoryHandleTypeFlags reportedHandleTypes =
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+                    m_vkEmulation->getDefaultExternalMemoryHandleType();
                 extImageFormatProps->externalMemoryProperties.externalMemoryFeatures |=
                     VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
                 extImageFormatProps->externalMemoryProperties.exportFromImportedHandleTypes |=
-                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    reportedHandleTypes;
                 extImageFormatProps->externalMemoryProperties.compatibleHandleTypes |=
-                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    reportedHandleTypes;
             }
         }
 
@@ -5372,65 +5380,91 @@ class VkDecoderGlobalState::Impl {
                 *pImage = anbInfo->getImage();
             }
         } else {
-            VkImageCreateInfo externalImageCreateInfo;
-            VkExternalMemoryImageCreateInfo externalImageCi = {
-                VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
-            const VkImageCreateInfo* hostImageCi = pCreateInfo;
-            if (needDecompression) {
-                // Intersect external handle types supported by both the decompressed output image
-                // and its compressed mipmap images since performBindImageMemory() binds both to the
-                // same guest VkDeviceMemory (VUID-vkBindImageMemory-memory-02728 / 02985).
-                VkImageCreateInfo mipmapBaseCi =
-                    cmpInfo->getCompressedMipmapCreateInfo(*pCreateInfo);
-                sharedCompressedHandleTypes = getSharedCompressedImageExternalHandleTypesLocked(
-                    *deviceInfo, pCreateInfo, &mipmapBaseCi);
-                hostImageCi = applyHostVisibleExternalImageHandleTypesLocked(
-                    pool, pCreateInfo, sharedCompressedHandleTypes, &externalImageCreateInfo,
-                    &externalImageCi);
-            } else {
-                hostImageCi = maybeAddHostVisibleExternalImageCreateInfoLocked(
-                    pool, *deviceInfo, pCreateInfo, &externalImageCreateInfo, &externalImageCi);
-            }
-            hostExternalHandleTypes = 0;
-            if (const auto* hostExtCi =
-                    vk_find_struct<VkExternalMemoryImageCreateInfo>(hostImageCi)) {
-                hostExternalHandleTypes = hostExtCi->handleTypes;
-            }
-            createRes = vk->vkCreateImage(device, hostImageCi, nullptr, pImage);
-            if (createRes != VK_SUCCESS && hostImageCi != pCreateInfo) {
-                sharedCompressedHandleTypes = 0;
-                hostExternalHandleTypes = externalHandleTypes;
-                createRes = vk->vkCreateImage(device, pCreateInfo, nullptr, pImage);
-            }
-            if (createRes != VK_SUCCESS && usesPerFormatDmaBufFallback(pCreateInfo->format) &&
-                (externalHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0) {
-                if (pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
-                    pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL && m_vkEmulation &&
-                    m_vkEmulation->getDmaBufFallbackTilingForFormat(pCreateInfo->format) ==
-                        VK_IMAGE_TILING_LINEAR) {
-                    VkImageCreateInfo linearCreateInfo = *pCreateInfo;
-                    linearCreateInfo.tiling = VK_IMAGE_TILING_LINEAR;
-                    linearCreateInfo.flags &=
-                        ~static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
-                    if (vk->vkCreateImage(device, &linearCreateInfo, nullptr, pImage) ==
-                        VK_SUCCESS) {
-                        createRes = VK_SUCCESS;
-                        effectiveCreateInfo = linearCreateInfo;
-                        pCreateInfo = &effectiveCreateInfo;
-                        hostExternalHandleTypes = externalHandleTypes;
-                    }
+            const bool useDmaBufFallback =
+                usesPerFormatDmaBufFallback(pCreateInfo->format) &&
+                (externalHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0;
+            const auto preferredFallbackTiling =
+                useDmaBufFallback
+                    ? m_vkEmulation->getDmaBufFallbackTilingForFormat(pCreateInfo->format)
+                    : std::nullopt;
+            if (!needDecompression &&
+                preferredFallbackTiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+                pCreateInfo->imageType == VK_IMAGE_TYPE_2D && pCreateInfo->mipLevels == 1 &&
+                pCreateInfo->arrayLayers == 1 && pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
+                pCreateInfo->extent.depth == 1 &&
+                pCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+                hasDeviceExtension(device, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) {
+                createRes = CreateImageWithLinearDrmModifierFallback(
+                    vk, device, *pCreateInfo, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                    pImage, &effectiveCreateInfo);
+                if (createRes == VK_SUCCESS) {
+                    externalHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    hostExternalHandleTypes = externalHandleTypes;
+                    pCreateInfo = &effectiveCreateInfo;
                 }
-                if (createRes != VK_SUCCESS &&
-                    pCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
-                    hasDeviceExtension(device, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) {
-                    const VkResult fallbackRes = CreateImageWithLinearDrmModifierFallback(
-                        vk, device, *pCreateInfo, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-                        pImage, &effectiveCreateInfo);
-                    if (fallbackRes == VK_SUCCESS) {
-                        createRes = VK_SUCCESS;
-                        externalHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-                        hostExternalHandleTypes = externalHandleTypes;
-                        pCreateInfo = &effectiveCreateInfo;
+            } else {
+                VkImageCreateInfo externalImageCreateInfo;
+                VkExternalMemoryImageCreateInfo externalImageCi = {
+                    VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+                const VkImageCreateInfo* hostImageCi = pCreateInfo;
+                if (needDecompression) {
+                    // Intersect external handle types supported by both the decompressed output
+                    // image and its compressed mipmap images since performBindImageMemory() binds
+                    // both to the same guest VkDeviceMemory (VUID-vkBindImageMemory-memory-02728 /
+                    // 02985).
+                    VkImageCreateInfo mipmapBaseCi =
+                        cmpInfo->getCompressedMipmapCreateInfo(*pCreateInfo);
+                    sharedCompressedHandleTypes =
+                        getSharedCompressedImageExternalHandleTypesLocked(*deviceInfo, pCreateInfo,
+                                                                          &mipmapBaseCi);
+                    hostImageCi = applyHostVisibleExternalImageHandleTypesLocked(
+                        pool, pCreateInfo, sharedCompressedHandleTypes, &externalImageCreateInfo,
+                        &externalImageCi);
+                } else {
+                    hostImageCi = maybeAddHostVisibleExternalImageCreateInfoLocked(
+                        pool, *deviceInfo, pCreateInfo, &externalImageCreateInfo, &externalImageCi);
+                }
+                hostExternalHandleTypes = 0;
+                if (const auto* hostExtCi =
+                        vk_find_struct<VkExternalMemoryImageCreateInfo>(hostImageCi)) {
+                    hostExternalHandleTypes = hostExtCi->handleTypes;
+                }
+                createRes = vk->vkCreateImage(device, hostImageCi, nullptr, pImage);
+                if (createRes != VK_SUCCESS && hostImageCi != pCreateInfo) {
+                    sharedCompressedHandleTypes = 0;
+                    hostExternalHandleTypes = externalHandleTypes;
+                    createRes = vk->vkCreateImage(device, pCreateInfo, nullptr, pImage);
+                }
+                if (createRes != VK_SUCCESS && useDmaBufFallback) {
+                    if (pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
+                        pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+                        preferredFallbackTiling == VK_IMAGE_TILING_LINEAR) {
+                        VkImageCreateInfo linearCreateInfo = *pCreateInfo;
+                        linearCreateInfo.tiling = VK_IMAGE_TILING_LINEAR;
+                        linearCreateInfo.flags &=
+                            ~static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+                        if (vk->vkCreateImage(device, &linearCreateInfo, nullptr, pImage) ==
+                            VK_SUCCESS) {
+                            createRes = VK_SUCCESS;
+                            effectiveCreateInfo = linearCreateInfo;
+                            pCreateInfo = &effectiveCreateInfo;
+                            hostExternalHandleTypes = externalHandleTypes;
+                        }
+                    }
+                    if (createRes != VK_SUCCESS &&
+                        pCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+                        hasDeviceExtension(device,
+                                           VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) {
+                        const VkResult fallbackRes = CreateImageWithLinearDrmModifierFallback(
+                            vk, device, *pCreateInfo,
+                            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, pImage,
+                            &effectiveCreateInfo);
+                        if (fallbackRes == VK_SUCCESS) {
+                            createRes = VK_SUCCESS;
+                            externalHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                            hostExternalHandleTypes = externalHandleTypes;
+                            pCreateInfo = &effectiveCreateInfo;
+                        }
                     }
                 }
             }
@@ -17699,6 +17733,20 @@ class VkDecoderGlobalState::Impl {
 #if defined(__unix__) && !defined(__ANDROID__)
             case ExternalMemory::Mode::OpaqueFd:
             case ExternalMemory::Mode::DmaBuf: {
+                if (info && info->boundColorBuffer.has_value()) {
+                    auto dupHandleOpt =
+                        m_vkEmulation->dupColorBufferExtMemoryHandle(*info->boundColorBuffer);
+                    if (!dupHandleOpt) {
+                        GFXSTREAM_ERROR(
+                            "%s: Failed to duplicate external memory handle for ColorBuffer %u.",
+                            __func__, *info->boundColorBuffer);
+                        return std::nullopt;
+                    }
+                    return BlobDescriptorType{
+                        .descriptor = dupHandleOpt->toBlobDescriptorValue(),
+                        .streamHandleType = dupHandleOpt->streamHandleType,
+                    };
+                }
                 if (!vk->vkGetMemoryFdKHR) {
                     GFXSTREAM_ERROR("%s: External memory function not supported.", __func__);
                     return std::nullopt;

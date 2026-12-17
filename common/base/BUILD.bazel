@@ -66,25 +66,28 @@ cc_library(
         "StringFormat.cpp",
         "System.cpp",
         "Tracing.cpp",
-        "UdmabufCreator_stub.cpp",
         "heap_memory.cpp",
     ] + select({
         "@platforms//os:android": [
             "SharedMemory_posix.cpp",
             "Thread_pthread.cpp",
+            "UdmabufCreator_linux.cpp",
         ],
         "@platforms//os:windows": [
             "SharedMemory_win32.cpp",
             "Thread_win32.cpp",
+            "UdmabufCreator_stub.cpp",
             "Win32UnicodeString.cpp",
         ],
         "@platforms//os:macos": [
             "SharedMemory_posix.cpp",
             "Thread_pthread.cpp",
+            "UdmabufCreator_stub.cpp",
         ],
         "@platforms//os:linux": [
             "SharedMemory_posix.cpp",
             "Thread_pthread.cpp",
+            "UdmabufCreator_linux.cpp",
         ],
     }),
     hdrs = glob(
