@@ -168,6 +168,49 @@ TEST(VkGuestMemoryUtilsTest, SystemBlobDeviceLocalTypeWhenEverythingIsHostVisibl
     EXPECT_EQ(requirements.memoryTypeBits, 0b001u);
 }
 
+TEST(VkGuestMemoryUtilsTest, CoherentTransportDeviceLocalTypeWhenEverythingIsHostVisible) {
+    const VkPhysicalDeviceMemoryProperties hostMemoryProperties = {
+        .memoryTypeCount = 1,
+        .memoryTypes =
+            {
+                {.propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_CACHED_BIT},
+            },
+        .memoryHeapCount = 1,
+        .memoryHeaps = {{.size = 0x1000000, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT}},
+    };
+
+    for (auto feature :
+         {&gfxstream::host::FeatureSet::GlDirectMem, &gfxstream::host::FeatureSet::VirtioGpuNext}) {
+        gfxstream::host::FeatureSet features;
+        (features.*feature).setEnabled(true);
+        EmulatedPhysicalDeviceMemoryProperties helper(hostMemoryProperties, 0, features);
+
+        // Synthetic DEVICE_LOCAL-only type precedes the unified host-visible type.
+        ASSERT_EQ(helper.getGuestMemoryProperties().memoryTypeCount, 2u);
+        EXPECT_EQ(helper.getGuestMemoryProperties().memoryTypes[0].propertyFlags,
+                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        EXPECT_EQ(helper.getGuestMemoryProperties().memoryTypes[1].propertyFlags,
+                  hostMemoryProperties.memoryTypes[0].propertyFlags);
+        EXPECT_THAT(
+            helper.getHostMemoryInfoFromGuestMemoryTypeIndex(0),
+            Optional(EqsHostMemoryInfo(EmulatedPhysicalDeviceMemoryProperties::HostMemoryInfo{
+                .index = 0,
+                .memoryType = {.propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT},
+            })));
+
+        VkMemoryRequirements optimalReqs = {.memoryTypeBits = 0b1};
+        helper.transformToGuestImageMemoryRequirements(VK_IMAGE_TILING_OPTIMAL, &optimalReqs);
+        EXPECT_EQ(optimalReqs.memoryTypeBits, 0b01u);
+
+        VkMemoryRequirements linearReqs = {.memoryTypeBits = 0b1};
+        helper.transformToGuestImageMemoryRequirements(VK_IMAGE_TILING_LINEAR, &linearReqs);
+        EXPECT_EQ(linearReqs.memoryTypeBits, 0b11u);
+    }
+}
+
 TEST(VkGuestMemoryUtilsTest, FilterCompatibleMemoryPropertyFlagsRelaxesOnlyWhenUnmatched) {
     const VkPhysicalDeviceMemoryProperties memProps = {
         .memoryTypeCount = 2,

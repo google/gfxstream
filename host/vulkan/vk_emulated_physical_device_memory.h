@@ -95,9 +95,10 @@ class EmulatedPhysicalDeviceMemoryProperties {
     // (e.g. vkGetAndroidHardwareBufferPropertiesANDROID()).
     uint32_t mGuestColorBufferMemoryTypeIndex;
 
-    // The memory type index reported to the guest for tiled images when
-    // SystemBlob is enabled and all host memory types are host visible:
-    // device local only, so that the host never imports shared memory for them.
+    // The memory type index reported to the guest for optimal-tiled images when all host memory
+    // types are host-visible and SystemBlob, GlDirectMem, or VirtioGpuNext is enabled:
+    // device local only, so the host never imports shared memory for them (SystemBlob) and the
+    // guest does not suballocate them from 4 KiB-aligned CoherentMemory pools.
     std::optional<uint32_t> mGuestSystemBlobImageMemoryTypeIndex;
 };
 
