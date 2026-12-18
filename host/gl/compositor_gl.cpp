@@ -103,6 +103,7 @@ Compositor::CompositionFinishedWaitable CompositorGl::compose(
     m_textureDraw->cleanupForDrawLayer();
 
     targetCbGl->setSync();
+    targetCb->flushFromBackend(Backend::GL);
 
     // Note: This should be returning a future when all work, both CPU and GPU, is
     // complete but is currently only returning a future when all CPU work is completed.

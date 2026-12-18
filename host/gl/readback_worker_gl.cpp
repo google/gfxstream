@@ -113,6 +113,10 @@ ReadbackWorkerGl::DoNextReadbackResult ReadbackWorkerGl::doNextReadback(uint32_t
 
     DoNextReadbackResult ret = DoNextReadbackResult::OK_NOT_READY_FOR_READ;
 
+    if (cb) {
+        cb->invalidateForBackend(Backend::GL);
+    }
+
     // Mailbox-style triple buffering setup:
     // We want to avoid glReadPixels while in the middle of doing
     // memcpy to the consumer, but also want to avoid latency while
@@ -197,6 +201,7 @@ void ReadbackWorkerGl::doNextReadbackSync(IColorBuffer* colorBuffer, void* fbIma
         return;
     }
 
+    colorBuffer->invalidateForBackend(Backend::GL);
     ColorBufferGl* colorBufferGl = colorBuffer->getColorBufferGl();
     if (!colorBufferGl) {
         GFXSTREAM_ERROR("Failed to get ColorBufferGl");

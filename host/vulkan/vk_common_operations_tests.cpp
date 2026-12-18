@@ -1963,6 +1963,103 @@ TEST_F(VkEmulationBufferTransferTest, SetShuttingDownClearsMissingResourceCallba
     EXPECT_EQ(st.callsA.load(), 1);
 }
 
+TEST_F(VkEmulationBufferTransferTest, ReplaceMissingResourceCallbackClearsBeforeDraining) {
+    constexpr uint32_t kHandleA = 274;
+    constexpr uint32_t kHandleB = 275;
+    constexpr uint32_t kHandleC = 276;
+
+    struct ReplaceState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool enteredA = false;
+        bool releaseA = false;
+        std::atomic<bool> replaceFinished{false};
+        std::atomic<int> oldCalls{0};
+        std::atomic<int> newCalls{0};
+    } st;
+
+    auto cbOld = [](void* userData, uint32_t handle) -> int {
+        auto* s = static_cast<ReplaceState*>(userData);
+        ++s->oldCalls;
+        if (handle == kHandleA) {
+            std::unique_lock<std::mutex> lock(s->mu);
+            s->enteredA = true;
+            s->cv.notify_all();
+            s->cv.wait(lock, [s]() { return s->releaseA; });
+        }
+        return -ENOENT;
+    };
+    auto cbNew = [](void* userData, uint32_t) -> int {
+        auto* s = static_cast<ReplaceState*>(userData);
+        ++s->newCalls;
+        return -ENOENT;
+    };
+
+    mVkEmu->setMissingResourceCallback(cbOld, &st);
+
+    std::thread threadA([&]() { (void)mVkEmu->tryImportMissingResource(kHandleA); });
+    std::thread replaceThread;
+    struct Cleanup {
+        ReplaceState& s;
+        VkEmulation* vkEmu;
+        std::thread& tA;
+        std::thread& tReplace;
+        ~Cleanup() {
+            {
+                std::lock_guard<std::mutex> lock(s.mu);
+                s.releaseA = true;
+                s.cv.notify_all();
+            }
+            if (tReplace.joinable()) {
+                tReplace.join();
+            }
+            if (tA.joinable()) {
+                tA.join();
+            }
+            vkEmu->setMissingResourceCallback(nullptr, nullptr);
+        }
+    } cleanup{st, mVkEmu.get(), threadA, replaceThread};
+
+    {
+        std::unique_lock<std::mutex> lock(st.mu);
+        ASSERT_TRUE(st.cv.wait_for(lock, std::chrono::seconds(5), [&]() { return st.enteredA; }));
+    }
+
+    replaceThread = std::thread([&]() {
+        mVkEmu->setMissingResourceCallback(cbNew, &st);
+        st.replaceFinished.store(true);
+    });
+
+    // Wait until setMissingResourceCallback() has entered wait() and cleared cbOld, then confirm
+    // cbNew is not invoked while cbOld is still in flight.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool observedCleared = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const int beforeOld = st.oldCalls.load();
+        EXPECT_FALSE(mVkEmu->tryImportMissingResource(kHandleB));
+        EXPECT_EQ(st.newCalls.load(), 0);
+        if (st.oldCalls.load() == beforeOld) {
+            observedCleared = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    EXPECT_TRUE(observedCleared);
+    EXPECT_FALSE(st.replaceFinished.load());
+
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.releaseA = true;
+        st.cv.notify_all();
+    }
+    replaceThread.join();
+    threadA.join();
+    EXPECT_TRUE(st.replaceFinished.load());
+
+    // Once the old callback has drained, cbNew is active.
+    EXPECT_FALSE(mVkEmu->tryImportMissingResource(kHandleC));
+    EXPECT_EQ(st.newCalls.load(), 1);
+}
 
 struct BarrierRecordingDispatch {
     static inline PFN_vkGetInstanceProcAddr sRealGetInstanceProcAddr = nullptr;

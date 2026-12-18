@@ -543,12 +543,15 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     void createTrivialContext(HandleType shared, HandleType* contextOut,
                               HandleType* surfOut) NO_THREAD_SAFETY_ANALYSIS;
 
-    void setShuttingDown() {
-        m_shuttingDown.store(true, std::memory_order_release);
-        FrameBuffer::signalInitializationFailed();
+    void setVkShuttingDown() {
         if (m_emulationVk) {
             m_emulationVk->setShuttingDown();
         }
+    }
+    void setShuttingDown() {
+        m_shuttingDown.store(true, std::memory_order_release);
+        FrameBuffer::signalInitializationFailed();
+        setVkShuttingDown();
     }
     bool isShuttingDown() const { return m_shuttingDown; }
     bool compose(uint32_t bufferSize, void* buffer, bool post = true);
@@ -6359,6 +6362,7 @@ void FrameBuffer::createTrivialContext(HandleType shared, HandleType* contextOut
 }
 
 void FrameBuffer::setShuttingDown() { mImpl->setShuttingDown(); }
+void FrameBuffer::setVkShuttingDown() { mImpl->setVkShuttingDown(); }
 
 bool FrameBuffer::isShuttingDown() { return mImpl->isShuttingDown(); }
 

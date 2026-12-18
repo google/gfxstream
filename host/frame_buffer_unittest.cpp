@@ -8814,6 +8814,16 @@ TEST_F(FrameBufferTest, OnSavePreservesGracePeriodWhenRefCountPipeDisabled) {
     mFb->closeColorBuffer(liveHandle);
 }
 
+TEST_F(FrameBufferTest, SetVkShuttingDownDoesNotSetFrameBufferShuttingDown) {
+    FrameBuffer* fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    EXPECT_FALSE(fb->isShuttingDown());
+    fb->setVkShuttingDown();
+    EXPECT_FALSE(fb->isShuttingDown());
+    fb->setShuttingDown();
+    EXPECT_TRUE(fb->isShuttingDown());
+}
+
 class GuardedReplyStream : public IOStream {
    public:
     static constexpr size_t kGuardSize = 64;

@@ -2783,6 +2783,8 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
         }
 
         vk_append_struct(&allocInfoChain, &exportAi);
+        info->opaqueFdExportable =
+            (exportAi.handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) != 0;
     }
 
     bool memoryAllocated = false;
@@ -3354,12 +3356,14 @@ void VkEmulation::setShuttingDown() {
 
 void VkEmulation::setMissingResourceCallback(MissingResourceCallback cb, void* userData) {
     std::unique_lock<std::mutex> lock(mMissingResourceMutex);
-    mMissingResourceCallback = cb;
-    mMissingResourceUserData = cb ? userData : nullptr;
+    mMissingResourceCallback = nullptr;
+    mMissingResourceUserData = nullptr;
     mMissingResourceCv.wait(lock, [this]() {
         gfxstream::base::ScopedLockAssertion lockAssertion(mMissingResourceMutex);
         return mInFlightMissingResourceCalls == 0;
     });
+    mMissingResourceCallback = cb;
+    mMissingResourceUserData = cb ? userData : nullptr;
 }
 
 bool VkEmulation::tryImportMissingResource(uint32_t handle) {
@@ -3971,10 +3975,43 @@ std::optional<VkEmulation::VkColorBufferMemoryExport> VkEmulation::exportColorBu
         return std::nullopt;
     }
 
-    auto dupHandle = dupExternalMemory(handleInfo);
-    if (!dupHandle) {
-        GFXSTREAM_ERROR("Could not dup external memory handle: 0x%x, with handleType: %d",
-                        handleInfo->handle, handleInfo->streamHandleType);
+#ifdef _WIN32
+    constexpr uint32_t kGlHandleType = STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32;
+#else
+    constexpr uint32_t kGlHandleType = STREAM_HANDLE_TYPE_MEM_OPAQUE_FD;
+#endif
+    std::optional<ExternalHandleInfo> dupHandle;
+    if (handleInfo->streamHandleType == kGlHandleType) {
+        dupHandle = dupExternalMemory(handleInfo);
+        if (!dupHandle) {
+            GFXSTREAM_ERROR("Could not dup external memory handle: 0x%x, with handleType: %d",
+                            handleInfo->handle, handleInfo->streamHandleType);
+            return std::nullopt;
+        }
+#ifndef _WIN32
+    } else if (handleInfo->streamHandleType == STREAM_HANDLE_TYPE_MEM_DMABUF &&
+               mDeviceInfo.externalMemoryMode == ExternalMemory::Mode::OpaqueFd &&
+               !info->useDmaBufBacking && info->memory.opaqueFdExportable &&
+               info->memory.memory != VK_NULL_HANDLE && mDvk && mDvk->vkGetMemoryFdKHR) {
+        VkMemoryGetFdInfoKHR getFdInfo = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+            .pNext = nullptr,
+            .memory = info->memory.memory,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+        };
+        int exportFd = -1;
+        VkResult res = mDvk->vkGetMemoryFdKHR(mDevice, &getFdInfo, &exportFd);
+        if (res != VK_SUCCESS || exportFd < 0) {
+            GFXSTREAM_ERROR("Could not export OPAQUE_FD handle for ColorBuffer %u: %s",
+                            colorBufferHandle, string_VkResult(res));
+            return std::nullopt;
+        }
+        dupHandle = ExternalHandleInfo{
+            .handle = exportFd,
+            .streamHandleType = STREAM_HANDLE_TYPE_MEM_OPAQUE_FD,
+        };
+#endif
+    } else {
         return std::nullopt;
     }
 
