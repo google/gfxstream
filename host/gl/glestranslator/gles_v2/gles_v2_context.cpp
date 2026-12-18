@@ -816,7 +816,7 @@ ProgramData* GLESv2Context::getUseProgram() {
 }
 
 
-static void InitExtensionString(GLSupport& glSupport, std::string& ext) {
+static void InitExtensionString(GLSupport& glSupport, bool isGles31, std::string& ext) {
     ext =
         "GL_OES_EGL_sync GL_OES_EGL_image GL_OES_EGL_image_external GL_OES_depth24 GL_OES_depth32 "
         "GL_OES_element_index_uint "
@@ -840,10 +840,11 @@ static void InitExtensionString(GLSupport& glSupport, std::string& ext) {
     if (glSupport.GL_EXT_TEXTURE_FORMAT_BGRA8888) {
         ext += "GL_EXT_texture_format_BGRA8888 GL_APPLE_texture_format_BGRA8888 ";
     }
-    if (glSupport.ext_GL_EXT_texture_buffer) {
+    // GL_EXT_texture_buffer and GL_OES_texture_buffer require OpenGL ES 3.1.
+    if (isGles31 && glSupport.ext_GL_EXT_texture_buffer) {
         ext += "GL_EXT_texture_buffer ";
     }
-    if (glSupport.ext_GL_OES_texture_buffer) {
+    if (isGles31 && glSupport.ext_GL_OES_texture_buffer) {
         ext += "GL_OES_texture_buffer ";
     }
     if (glSupport.ext_GL_EXT_draw_buffers_indexed) {
@@ -859,13 +860,13 @@ void GLESv2Context::initExtensionString() {
         if (s_glExtensionsGles31Initialized) return;
         initCapsLocked((const GLubyte*)getHostExtensionsString(&s_glDispatch).c_str(),
                        m_nativeTextureDecompressionEnabled, s_glSupportGles31);
-        InitExtensionString(s_glSupportGles31, *s_glExtensionsGles31);
+        InitExtensionString(s_glSupportGles31, /*isGles31=*/true, *s_glExtensionsGles31);
         s_glExtensionsGles31Initialized = true;
     } else {
         if (s_glExtensionsInitialized) return;
         initCapsLocked((const GLubyte*)getHostExtensionsString(&s_glDispatch).c_str(),
                        m_nativeTextureDecompressionEnabled, s_glSupport);
-        InitExtensionString(s_glSupport, *s_glExtensions);
+        InitExtensionString(s_glSupport, /*isGles31=*/false, *s_glExtensions);
         s_glExtensionsInitialized = true;
     }
 }

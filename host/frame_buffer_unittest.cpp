@@ -61,6 +61,7 @@
 #include "host/gl/color_buffer_gl.h"
 #include "host/gl/emulated_egl_fence_sync.h"
 #include "host/gl/emulation_gl.h"
+#include "host/gl/gles_version_detector.h"
 #include "host/gl/yuv_converter.h"
 #include "host/vulkan/trivial_stream.h"
 #include "goldfish_vk_marshaling.h"
@@ -4762,6 +4763,179 @@ TEST_F(FrameBufferTest, Gles2DetachShaderWithProgramHandleDoesNotConfuseTypes) {
     EXPECT_TRUE(mFb->bindContext(0, 0, 0));
     mFb->destroyEmulatedEglContext(ctx);
     mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
+// Verifies that guest API levels below 34 (before GL2Encoder added GL_TEXTURE_BUFFER support in
+// Android 14 / API 34) strip both GL_EXT_texture_buffer and GL_OES_texture_buffer while keeping
+// unrelated extensions intact.
+TEST(GlesExtensionFilterTest, StripsTextureBufferExtensionsBelowApi34) {
+    const std::string kHostExts =
+        "GL_OES_EGL_sync GL_EXT_texture_buffer GL_OES_depth24 GL_OES_texture_buffer "
+        "GL_EXT_shader_framebuffer_fetch ";
+    for (const int apiLevel : {24, 28, 32, 33}) {
+        EXPECT_EQ(gl::filterExtensionsBasedOnGuestApiLevel(apiLevel, kHostExts),
+                  "GL_OES_EGL_sync GL_OES_depth24 GL_EXT_shader_framebuffer_fetch ")
+            << "API " << apiLevel;
+    }
+}
+
+// Verifies that Android 14+ guests (API >= 34) and unknown/unset guest API levels (<= 0, default
+// -1) preserve GL_EXT_texture_buffer and GL_OES_texture_buffer unchanged.
+TEST(GlesExtensionFilterTest, PreservesTextureBufferExtensionsFromApi34AndWhenUnset) {
+    const std::string kHostExts =
+        "GL_OES_EGL_sync GL_EXT_texture_buffer GL_OES_depth24 GL_OES_texture_buffer "
+        "GL_EXT_shader_framebuffer_fetch ";
+    for (const int apiLevel : {-1, 0, 34, 35, 36}) {
+        EXPECT_EQ(gl::filterExtensionsBasedOnGuestApiLevel(apiLevel, kHostExts), kHostExts)
+            << "API " << apiLevel;
+    }
+}
+
+// Verifies exact-token matching so extensions that only share a prefix (such as
+// GL_EXT_texture_buffer_object) are preserved, and empty strings are handled safely.
+TEST(GlesExtensionFilterTest, UsesExactTokenMatchingAndHandlesEmptyInput) {
+    EXPECT_EQ(gl::filterExtensionsBasedOnGuestApiLevel(
+                  28,
+                  "GL_EXT_texture_buffer_object GL_EXT_texture_buffer "
+                  "GL_EXT_texture_buffer_object_rgb32 GL_OES_texture_buffer "),
+              "GL_EXT_texture_buffer_object GL_EXT_texture_buffer_object_rgb32 ");
+    EXPECT_EQ(gl::filterExtensionsBasedOnGuestApiLevel(28, ""), "");
+}
+
+// Verifies both end-to-end extension gating rules in EmulationGl::getGlString(GL_EXTENSIONS):
+// (1) ES 2.0 and ES 3.0 contexts omit GL_EXT_texture_buffer and GL_OES_texture_buffer even on
+// API >= 34 or unset API levels, and (2) ES 3.1 contexts strip both extensions for guest API < 34
+// while preserving host-supported texture_buffer extensions for API >= 34 and unset (-1).
+TEST(FrameBufferInitTest, TextureBufferExtensionsGatedOnGles31AndGuestApi34) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment());
+    if (!gfxstream::testing::IsGraphicsTestEnvironmentProvidingGlesDriver()) {
+        GTEST_SKIP() << "Requires a GLES driver.";
+    }
+    ASSERT_NE(nullptr, LazyLoadedEGLDispatch::get());
+    ASSERT_NE(nullptr, LazyLoadedGLESv2Dispatch::get());
+
+    const int savedApiLevel = get_gfxstream_guest_android_api_level();
+    struct ApiLevelGuard {
+        int level;
+        ~ApiLevelGuard() { set_gfxstream_guest_android_api_level(level); }
+    } apiLevelGuard{savedApiLevel};
+
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_HEADLESS", "1");
+    FeatureSet features = {};
+    features.EglOnEgl.setEnabled(!shouldUseHostGpu());
+    features.GlesDynamicVersion.setEnabled(true);
+
+    const bool initialized = FrameBuffer::initialize(256, 256, features, /*useSubWindow=*/false);
+    struct ScopedFrameBufferFinalize {
+        bool active = false;
+        ~ScopedFrameBufferFinalize() {
+            if (active) {
+                FrameBuffer::finalize();
+            }
+        }
+    } fbGuard{initialized};
+    ASSERT_TRUE(initialized);
+
+    FrameBuffer* fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    ASSERT_NE(nullptr, fb->getEmulationGl());
+
+    auto rti = std::make_unique<RenderThreadInfo>();
+    rti->initGl(fb->getEmulationGl());
+
+    const HandleType surf = fb->createEmulatedEglWindowSurface(0, 16, 16);
+    ASSERT_NE(0u, surf);
+    struct ScopedSurfaceCleanup {
+        FrameBuffer* fb = nullptr;
+        HandleType surf = 0;
+        ~ScopedSurfaceCleanup() {
+            if (surf != 0) {
+                fb->destroyEmulatedEglWindowSurface(surf);
+            }
+        }
+    } surfGuard{fb, surf};
+
+    auto withBoundContext = [&](gl::GLESApi api, auto&& fn) {
+        const HandleType ctx = fb->createEmulatedEglContext(0, 0, api);
+        ASSERT_NE(0u, ctx);
+        struct ScopedContextCleanup {
+            FrameBuffer* fb = nullptr;
+            HandleType ctx = 0;
+            bool bound = false;
+            ~ScopedContextCleanup() {
+                if (bound) {
+                    EXPECT_TRUE(fb->bindContext(0, 0, 0));
+                }
+                if (ctx != 0) {
+                    fb->destroyEmulatedEglContext(ctx);
+                }
+            }
+        } ctxGuard{fb, ctx, false};
+        ASSERT_TRUE(fb->bindContext(ctx, surf, surf));
+        ctxGuard.bound = true;
+        fn();
+    };
+
+    const gl::GLESDispatchMaxVersion maxVersion = fb->getEmulationGl()->getGlesMaxDispatchVersion();
+
+    // (1) ES 2.0 and ES 3.0 contexts must never advertise texture_buffer extensions, even when the
+    // guest API level is >= 34 or unset (-1).
+    for (const gl::GLESApi api : {gl::GLESApi_2, gl::GLESApi_3_0}) {
+        if (api == gl::GLESApi_3_0 && maxVersion < gl::GLES_DISPATCH_MAX_VERSION_3_0) {
+            continue;
+        }
+        withBoundContext(api, [&]() {
+            for (const int apiLevel : {-1, 34}) {
+                set_gfxstream_guest_android_api_level(apiLevel);
+                const std::string exts = fb->getGlString(GL_EXTENSIONS);
+                EXPECT_FALSE(gfxstream::HasExtension(exts, "GL_EXT_texture_buffer"))
+                    << "GLESApi=" << static_cast<int>(api) << " API=" << apiLevel;
+                EXPECT_FALSE(gfxstream::HasExtension(exts, "GL_OES_texture_buffer"))
+                    << "GLESApi=" << static_cast<int>(api) << " API=" << apiLevel;
+            }
+        });
+    }
+
+    // (2) ES 3.1 contexts strip texture_buffer extensions for guest API < 34 and preserve any
+    // host-supported texture_buffer extensions for API >= 34 and unset (-1).
+    if (maxVersion >= gl::GLES_DISPATCH_MAX_VERSION_3_1) {
+        withBoundContext(gl::GLESApi_3_1, [&]() {
+            GLDispatch& hostDispatch = GLEScontext::dispatcher();
+            const std::string hostExts = getHostExtensionsString(&hostDispatch);
+            const bool hostHasExtTextureBuffer =
+                gfxstream::HasExtension(hostExts, "GL_EXT_texture_buffer");
+            const bool hostHasOesTextureBuffer =
+                gfxstream::HasExtension(hostExts, "GL_OES_texture_buffer");
+
+            for (const int apiLevel : {28, 32, 33}) {
+                set_gfxstream_guest_android_api_level(apiLevel);
+                const std::string exts = fb->getGlString(GL_EXTENSIONS);
+                EXPECT_FALSE(gfxstream::HasExtension(exts, "GL_EXT_texture_buffer"))
+                    << "API=" << apiLevel;
+                EXPECT_FALSE(gfxstream::HasExtension(exts, "GL_OES_texture_buffer"))
+                    << "API=" << apiLevel;
+            }
+
+            set_gfxstream_guest_android_api_level(-1);
+            const std::string extsUnset = fb->getGlString(GL_EXTENSIONS);
+            set_gfxstream_guest_android_api_level(34);
+            const std::string extsApi34 = fb->getGlString(GL_EXTENSIONS);
+            EXPECT_EQ(extsUnset, extsApi34);
+
+            for (const int apiLevel : {-1, 34, 35}) {
+                set_gfxstream_guest_android_api_level(apiLevel);
+                const std::string exts = fb->getGlString(GL_EXTENSIONS);
+                if (hostHasExtTextureBuffer) {
+                    EXPECT_TRUE(gfxstream::HasExtension(exts, "GL_EXT_texture_buffer"))
+                        << "API=" << apiLevel;
+                }
+                if (hostHasOesTextureBuffer) {
+                    EXPECT_TRUE(gfxstream::HasExtension(exts, "GL_OES_texture_buffer"))
+                        << "API=" << apiLevel;
+                }
+            }
+        });
+    }
 }
 
 TEST_F(FrameBufferTest, Gles2RawArrayOfPointersOpcodesRejectedWithInvalidOperation) {

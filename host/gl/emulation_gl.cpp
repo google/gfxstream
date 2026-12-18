@@ -34,6 +34,7 @@
 #include "gfxstream/host/framework_formats.h"
 #include "gfxstream/host/gfxstream_format.h"
 #include "gfxstream/host/global_state.h"
+#include "gfxstream/host/guest_operations.h"
 #include "gfxstream/host/renderer_operations.h"
 #include "gfxstream/host/stream_utils.h"
 #include "gfxstream/misc/StringUtils.h"
@@ -766,6 +767,8 @@ std::string EmulationGl::getGlString(EGLenum name) {
     // Filter extensions by name to match guest-side support
     if (name == GL_EXTENSIONS) {
         str = gl::filterExtensionsBasedOnMaxVersion(mFeatures, mGlesDispatchMaxVersion, str);
+        str =
+            gl::filterExtensionsBasedOnGuestApiLevel(get_gfxstream_guest_android_api_level(), str);
     }
 
     return str;
