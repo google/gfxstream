@@ -50,6 +50,7 @@ std::shared_future<void> DisplayGl::post(const Post& post) {
     bool hasDrawLayer = false;
     for (const PostLayer& layer : post.layers) {
         if (!layer.colorBuffer) continue;
+        layer.colorBuffer->invalidateForBackend(Backend::GL);
         auto cbGl = layer.colorBuffer->getColorBufferGl();
         if (!cbGl) continue;
 

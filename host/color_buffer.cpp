@@ -48,16 +48,6 @@ bool shouldAttemptExternalMemorySharing(GfxstreamFormat format) {
     return !gfxstream::host::IsYuvFormat(format) && format != GfxstreamFormat::R8G8B8_UNORM;
 }
 
-// ColorBufferGl::importMemory() only imports GL_HANDLE_TYPE_OPAQUE_WIN32_EXT on
-// Windows and GL_HANDLE_TYPE_OPAQUE_FD_EXT on POSIX (never DMA-BUF handles).
-bool isGlImportableExternalHandleType(uint32_t streamHandleType) {
-#ifdef _WIN32
-    return streamHandleType == STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32;
-#else
-    return streamHandleType == STREAM_HANDLE_TYPE_MEM_OPAQUE_FD;
-#endif
-}
-
 // Converts 4-bpp RGBA bytes (promoted by VkEmulation for R8G8B8_UNORM, or uploaded by legacy
 // API 33-35 ranchu gralloc RGBX_8888 callers) to tightly packed 3-bpp RGB bytes.
 bool maybeConvertVkRgbaToGlRgb(GfxstreamFormat format, uint32_t width, uint32_t height,
@@ -447,11 +437,9 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::create(
         colorBuffer->touch();
         auto memoryExport = emulationVk->exportColorBufferMemory(handle);
         if (memoryExport) {
-            if (!isGlImportableExternalHandleType(memoryExport->handleInfo.streamHandleType)) {
-                (void)memoryExport->handleInfo.toBlobDescriptorValue();
-            } else if (colorBuffer->mColorBufferGl->importMemory(
-                           memoryExport->handleInfo.toManagedDescriptor(), memoryExport->size,
-                           memoryExport->dedicatedAllocation, memoryExport->linearTiling)) {
+            if (colorBuffer->mColorBufferGl->importMemory(
+                    memoryExport->handleInfo.toManagedDescriptor(), memoryExport->size,
+                    memoryExport->dedicatedAllocation, memoryExport->linearTiling)) {
                 colorBuffer->mGlAndVkAreSharingExternalMemory = true;
                 emulationVk->setColorBufferGlExported(handle, true);
             } else {
@@ -541,19 +529,14 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::import(
                 colorBuffer->mColorBufferGl->disableFormatCheck();
             }
             if (shouldAttemptExternalMemorySharing(format) &&
-                isGlImportableExternalHandleType(importHandle->handle_type) &&
                 emulationGl->isGlesVulkanInteropSupported() &&
                 emulationVk->isGlInteropSupported()) {
                 auto memoryExport = emulationVk->exportColorBufferMemory(handle);
                 if (memoryExport) {
-                    if (!isGlImportableExternalHandleType(
-                            memoryExport->handleInfo.streamHandleType)) {
-                        (void)memoryExport->handleInfo.toBlobDescriptorValue();
-                    } else if (colorBuffer->mColorBufferGl->importMemory(
-                                   memoryExport->handleInfo.toManagedDescriptor(),
-                                   memoryExport->size, memoryExport->dedicatedAllocation,
-                                   memoryExport->linearTiling,
-                                   /*preserveContents=*/false)) {
+                    if (colorBuffer->mColorBufferGl->importMemory(
+                            memoryExport->handleInfo.toManagedDescriptor(), memoryExport->size,
+                            memoryExport->dedicatedAllocation, memoryExport->linearTiling,
+                            /*preserveContents=*/false)) {
                         colorBuffer->mGlAndVkAreSharingExternalMemory = true;
                         emulationVk->setColorBufferGlExported(handle, true);
                     } else {
@@ -931,7 +914,8 @@ bool ColorBuffer::Impl::updateFromBytes(int x, int y, int width, int height,
                 mHandle);
             return false;
         }
-        if (!isPartialUpdate && pixelsSize.has_value() && pixelsFormat == mFormat) {
+        if (!isPartialUpdate && pixelsSize.has_value() &&
+            (pixelsFormat == mFormat || isYuvPayloadFormat)) {
             const size_t requiredBytes = mColorBufferGl->getRequiredDataSize();
             if (*pixelsSize < requiredBytes) {
                 GFXSTREAM_ERROR(

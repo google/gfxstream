@@ -336,6 +336,7 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     void createTrivialContext(HandleType shared, HandleType* contextOut, HandleType* surfOut);
 
     void setShuttingDown();
+    void setVkShuttingDown();
     bool isShuttingDown();
     bool compose(uint32_t bufferSize, void* buffer, bool post = true);
     // When false is returned, the callback won't be called. The callback will

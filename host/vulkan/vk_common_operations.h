@@ -385,6 +385,7 @@ class VkEmulation {
         void* hostAllocationPtr = nullptr;
 
         bool dedicatedAllocation = false;
+        bool opaqueFdExportable = false;
     };
 
     enum class VulkanMode {
@@ -501,6 +502,8 @@ class VkEmulation {
         bool linearTiling = false;
         bool dedicatedAllocation = false;
     };
+    // Exports a GL-importable external memory handle (OPAQUE_WIN32 on Windows,
+    // OPAQUE_FD on POSIX), or std::nullopt if unavailable or not GL-importable.
     std::optional<VkColorBufferMemoryExport> exportColorBufferMemory(uint32_t colorBufferHandle);
     void setColorBufferGlExported(uint32_t colorBufferHandle, bool glExported);
 

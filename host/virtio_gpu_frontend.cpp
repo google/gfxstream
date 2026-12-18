@@ -119,7 +119,7 @@ void VirtioGpuFrontend::teardown() {
     // waiters before tearing down contexts and stopping renderer threads, so
     // teardown never deadlocks with a callback waiting on the VMM thread.
     if (auto* fb = FrameBuffer::getFB()) {
-        fb->setShuttingDown();
+        fb->setVkShuttingDown();
     }
     destroyVirtioGpuObjects();
 
