@@ -233,6 +233,33 @@ std::string filterExtensionsBasedOnMaxVersion(const gfxstream::host::FeatureSet&
     return filteredExtensions;
 }
 
+// Guest GL2Encoder support for GL_TEXTURE_BUFFER and glTexBuffer*() shipped in
+// Android 14 (API 34, b/206367167). Android 13 (API 33, tm-release through
+// tm-qpr3-release) and earlier guest encoders reject GL_TEXTURE_BUFFER with
+// GL_INVALID_ENUM before anything reaches the host.
+static constexpr int kMinGuestApiLevelForTextureBuffer = 34;
+
+std::string filterExtensionsBasedOnGuestApiLevel(int guestApiLevel, const std::string& exts) {
+    if (guestApiLevel <= 0 || guestApiLevel >= kMinGuestApiLevelForTextureBuffer) {
+        return exts;
+    }
+
+    std::string filteredExtensions;
+    filteredExtensions.reserve(exts.size());
+    auto add = [&filteredExtensions](const std::string& hostExt) {
+        if (hostExt.empty() || hostExt == "GL_EXT_texture_buffer" ||
+            hostExt == "GL_OES_texture_buffer") {
+            return;
+        }
+        filteredExtensions += hostExt;
+        filteredExtensions += " ";
+    };
+
+    gfxstream::base::split<std::string>(exts, " ", add);
+
+    return filteredExtensions;
+}
+
 }  // namespace gl
 }  // namespace host
 }  // namespace gfxstream

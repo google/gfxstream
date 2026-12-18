@@ -38,6 +38,10 @@ bool shouldEnableCoreProfile();
 std::string filterExtensionsBasedOnMaxVersion(const gfxstream::host::FeatureSet& features,
                                               GLESDispatchMaxVersion ver, const std::string& exts);
 
+// Removes GL extensions that the guest GLES encoder for |guestApiLevel| does
+// not implement. Returns |exts| unchanged when |guestApiLevel| is unknown (<= 0).
+std::string filterExtensionsBasedOnGuestApiLevel(int guestApiLevel, const std::string& exts);
+
 }  // namespace gl
 }  // namespace host
 }  // namespace gfxstream
