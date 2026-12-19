@@ -412,10 +412,24 @@ class CompositorVkTest : public ::testing::Test {
             .queueCount = 1,
             .pQueuePriorities = &queuePriority,
         };
-        const VkPhysicalDeviceFeatures2 features = {
+        VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcrFeatures = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,
+            .pNext = nullptr,
+        };
+        VkPhysicalDeviceFeatures2 features = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
             .pNext = nullptr,
         };
+        if (k_vk->vkGetPhysicalDeviceFeatures2) {
+            VkPhysicalDeviceFeatures2 supportedFeatures = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                .pNext = &ycbcrFeatures,
+            };
+            k_vk->vkGetPhysicalDeviceFeatures2(m_vkPhysicalDevice, &supportedFeatures);
+            if (ycbcrFeatures.samplerYcbcrConversion == VK_TRUE) {
+                features.pNext = &ycbcrFeatures;
+            }
+        }
         const VkDeviceCreateInfo deviceCi = {
             .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .pNext = &features,
