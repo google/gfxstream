@@ -203,33 +203,6 @@ static void testDeviceCreation(const VulkanDispatch* vk,
     std::vector<uint32_t> physDevsWithGraphicsOnly;
 
     for (uint32_t i = 0; i < physicalDeviceCount; i++) {
-        uint32_t deviceExtensionCount;
-        std::vector<VkExtensionProperties> deviceExtensionProperties;
-        vk->vkEnumerateDeviceExtensionProperties(
-            physicalDevices[i],
-            nullptr,
-            &deviceExtensionCount,
-            nullptr);
-
-        deviceExtensionProperties.resize(deviceExtensionCount);
-        vk->vkEnumerateDeviceExtensionProperties(
-            physicalDevices[i],
-            nullptr,
-            &deviceExtensionCount,
-            deviceExtensionProperties.data());
-
-        bool hasSwapchainExtension = false;
-
-        fprintf(stderr, "%s: check swapchain ext\n", __func__);
-        for (uint32_t j = 0; j < deviceExtensionCount; j++) {
-            std::string ext = deviceExtensionProperties[j].extensionName;
-            if (ext == "VK_KHR_swapchain") {
-                hasSwapchainExtension = true;
-            }
-        }
-
-        if (!hasSwapchainExtension) continue;
-
         vk->vkGetPhysicalDeviceProperties(
             physicalDevices[i],
             physicalDeviceProps.data() + i);
@@ -353,20 +326,16 @@ static void testDeviceCreation(const VulkanDispatch* vk,
         queueCis.push_back(dqci);
     }
 
-    const char* exts[] = {
-        "VK_KHR_swapchain",
-    };
-
     VkDeviceCreateInfo ci = {
         VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, 0, 0,
         (uint32_t)queueCis.size(),
         queueCis.data(),
         0, nullptr,
-        arraySize(exts), exts,
+        0, nullptr,
         nullptr,
     };
 
-    VkDevice device;
+    VkDevice device = VK_NULL_HANDLE;
     EXPECT_EQ(VK_SUCCESS,
         vk->vkCreateDevice(bestPhysicalDevice, &ci, nullptr, &device));
 
@@ -377,8 +346,12 @@ static void testDeviceCreation(const VulkanDispatch* vk,
 static void teardownVulkanTest(const VulkanDispatch* vk,
                                VkDevice dev,
                                VkInstance instance) {
-    vk->vkDestroyDevice(dev, nullptr);
-    vk->vkDestroyInstance(instance, nullptr);
+    if (dev != VK_NULL_HANDLE) {
+        vk->vkDestroyDevice(dev, nullptr);
+    }
+    if (instance != VK_NULL_HANDLE) {
+        vk->vkDestroyInstance(instance, nullptr);
+    }
 }
 
 class VulkanTest : public ::testing::Test {
@@ -395,18 +368,21 @@ class VulkanTest : public ::testing::Test {
         mVk = *dispatch;
 
         testInstanceCreation(&mVk, &mInstance);
+        ASSERT_NE(mInstance, VK_NULL_HANDLE);
         init_vulkan_dispatch_from_instance(dispatch, mInstance, &mVk);
         testDeviceCreation(&mVk, mInstance, &mPhysicalDevice, &mDevice);
+        ASSERT_NE(mPhysicalDevice, VK_NULL_HANDLE);
+        ASSERT_NE(mDevice, VK_NULL_HANDLE);
     }
 
     void TearDown() override {
         teardownVulkanTest(&mVk, mDevice, mInstance);
     }
 
-    VulkanDispatch mVk;
-    VkInstance mInstance;
-    VkPhysicalDevice mPhysicalDevice;
-    VkDevice mDevice;
+    VulkanDispatch mVk = {};
+    VkInstance mInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice mPhysicalDevice = VK_NULL_HANDLE;
+    VkDevice mDevice = VK_NULL_HANDLE;
 };
 
 // Basic Vulkan instance/device setup.
