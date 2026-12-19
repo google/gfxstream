@@ -89,22 +89,6 @@ class GfxstreamEnd2EndVkTest : public GfxstreamEnd2EndTest {
         };
         auto image = device->createImageUnique(imageCreateInfo).value;
 
-        vkhpp::MemoryRequirements imageMemoryRequirements{};
-        device->getImageMemoryRequirements(*image, &imageMemoryRequirements);
-
-        const uint32_t imageMemoryIndex = utils::getMemoryType(
-            physicalDevice, imageMemoryRequirements, vkhpp::MemoryPropertyFlagBits::eDeviceLocal);
-        ASSERT_THAT(imageMemoryIndex, Not(Eq(-1)));
-
-        const vkhpp::MemoryAllocateInfo imageMemoryAllocateInfo = {
-            .allocationSize = imageMemoryRequirements.size,
-            .memoryTypeIndex = imageMemoryIndex,
-        };
-
-        auto imageMemory = device->allocateMemoryUnique(imageMemoryAllocateInfo).value;
-        ASSERT_THAT(imageMemory, IsValidHandle());
-        ASSERT_THAT(device->bindImageMemory(*image, *imageMemory, 0), IsVkSuccess());
-
         vkhpp::UniqueFence fence;
         if (withFence) {
             fence = device->createFenceUnique(vkhpp::FenceCreateInfo()).value;
@@ -1331,22 +1315,6 @@ TEST_P(GfxstreamEnd2EndVkTest, ImportAHB) {
     };
     auto image = device->createImageUnique(imageCreateInfo).value;
 
-    vkhpp::MemoryRequirements imageMemoryRequirements{};
-    device->getImageMemoryRequirements(*image, &imageMemoryRequirements);
-
-    const uint32_t imageMemoryIndex = utils::getMemoryType(
-        physicalDevice, imageMemoryRequirements, vkhpp::MemoryPropertyFlagBits::eDeviceLocal);
-    ASSERT_THAT(imageMemoryIndex, Not(Eq(-1)));
-
-    const vkhpp::MemoryAllocateInfo imageMemoryAllocateInfo = {
-        .allocationSize = imageMemoryRequirements.size,
-        .memoryTypeIndex = imageMemoryIndex,
-    };
-
-    auto imageMemory = device->allocateMemoryUnique(imageMemoryAllocateInfo).value;
-    ASSERT_THAT(imageMemory, IsValidHandle());
-    ASSERT_THAT(device->bindImageMemory(*image, *imageMemory, 0), IsVkSuccess());
-
     const vkhpp::BufferCreateInfo bufferCreateInfo = {
         .size = static_cast<VkDeviceSize>(12 * 1024 * 1024),
         .usage = vkhpp::BufferUsageFlagBits::eTransferDst |
@@ -2302,11 +2270,13 @@ TEST_P(GfxstreamEnd2EndVkTest, UseDoubleQueuesAndSynchronizeCorrectly) {
 
     const VkDeviceSize kBufferSize = 1024;
     auto sourceBufferWithMemoryResult = CreateBuffer(
-        vk, kBufferSize, vkhpp::BufferUsageFlagBits::eTransferSrc,
+        vk, kBufferSize,
+        vkhpp::BufferUsageFlagBits::eTransferSrc | vkhpp::BufferUsageFlagBits::eTransferDst,
         vkhpp::MemoryPropertyFlagBits::eHostVisible | vkhpp::MemoryPropertyFlagBits::eHostCoherent);
     if (!sourceBufferWithMemoryResult.ok()) {
         GTEST_SKIP()
-            << "Couldn't create hostVisible, hostCoherent, TransferSrc buffer. Skipping test...";
+            << "Couldn't create hostVisible, hostCoherent, TransferSrc|TransferDst buffer. "
+               "Skipping test...";
         return;
     }
     auto sourceBufferWithMemory = std::move(sourceBufferWithMemoryResult.value());
@@ -2422,22 +2392,6 @@ TEST_P(GfxstreamEnd2EndVkTest, GetFenceStatusOnExternalFence) {
         .initialLayout = vkhpp::ImageLayout::eUndefined,
     };
     auto image = device->createImageUnique(imageCreateInfo).value;
-
-    vkhpp::MemoryRequirements imageMemoryRequirements{};
-    device->getImageMemoryRequirements(*image, &imageMemoryRequirements);
-
-    const uint32_t imageMemoryIndex = utils::getMemoryType(
-        physicalDevice, imageMemoryRequirements, vkhpp::MemoryPropertyFlagBits::eDeviceLocal);
-    ASSERT_THAT(imageMemoryIndex, Not(Eq(-1)));
-
-    const vkhpp::MemoryAllocateInfo imageMemoryAllocateInfo = {
-        .allocationSize = imageMemoryRequirements.size,
-        .memoryTypeIndex = imageMemoryIndex,
-    };
-
-    auto imageMemory = device->allocateMemoryUnique(imageMemoryAllocateInfo).value;
-    ASSERT_THAT(imageMemory, IsValidHandle());
-    ASSERT_THAT(device->bindImageMemory(*image, *imageMemory, 0), IsVkSuccess());
 
     auto vkQueueSignalReleaseImageANDROID = PFN_vkQueueSignalReleaseImageANDROID(
         device->getProcAddr("vkQueueSignalReleaseImageANDROID"));

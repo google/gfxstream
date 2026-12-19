@@ -391,6 +391,18 @@ class VkDecoderGlobalState::Impl {
     // Resets all internal tracking info.
     // Assumes that the heavyweight cleanup operations have already happened.
     void clearLocked() REQUIRES(mMutex) {
+        // Destroy debug messengers before mInstanceInfo.clear() frees their VVLContext user data
+        // and before sBoxedHandleManager.clear() invalidates the boxed instance dispatch tables.
+        for (auto& [instance, instanceInfo] : mInstanceInfo) {
+            if (instanceInfo.debugMessenger != VK_NULL_HANDLE) {
+                auto* vk = dispatch_VkInstance(instanceInfo.boxed);
+                if (vk && vk->vkDestroyDebugUtilsMessengerEXT) {
+                    vk->vkDestroyDebugUtilsMessengerEXT(instance, instanceInfo.debugMessenger,
+                                                        nullptr);
+                }
+                instanceInfo.debugMessenger = VK_NULL_HANDLE;
+            }
+        }
         mInstanceInfo.clear();
         mPhysdevInfo.clear();
         mDeviceInfo.clear();
@@ -3554,6 +3566,25 @@ class VkDecoderGlobalState::Impl {
                                                                       pPropertyCount, pProperties);
     }
 
+    VkExternalMemoryHandleTypeFlags getImplicitHostVisibleExternalMemoryHandleTypes() const {
+        if (!m_vkEmulation) return 0;
+        const auto& features = m_vkEmulation->getFeatures();
+        if (features.VulkanAllocateHostVisibleAsUdmabuf.enabled()) {
+            return VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        }
+        if (features.SystemBlob.enabled()) {
+            return VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        }
+        if (features.ExternalBlob.enabled()) {
+            return static_cast<VkExternalMemoryHandleTypeFlags>(
+                m_vkEmulation->getDefaultExternalMemoryHandleType());
+        }
+        if (features.VulkanAllocateHostMemory.enabled()) {
+            return VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        }
+        return 0;
+    }
+
     void on_vkGetDeviceBufferMemoryRequirements(gfxstream::base::BumpPool* pool,
                                                 VkSnapshotApiCallHandle apiCallHandle,
                                                 Boxed<VkDevice> boxed_device,
@@ -3576,10 +3607,14 @@ class VkDecoderGlobalState::Impl {
 
         VkExternalMemoryBufferCreateInfo externalCI = {
             VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled()) {
+        const VkExternalMemoryHandleTypeFlags implicitExternalHandleTypes =
+            getImplicitHostVisibleExternalMemoryHandleTypes();
+        if (implicitExternalHandleTypes != 0 &&
+            (pInfo->pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) == 0 &&
+            vk_find_struct<VkExternalMemoryBufferCreateInfo>(pInfo->pCreateInfo) == nullptr) {
             localInfo = *pInfo;
             localCreateInfo = *pInfo->pCreateInfo;
-            externalCI.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+            externalCI.handleTypes = implicitExternalHandleTypes;
             externalCI.pNext = localCreateInfo.pNext;
             localCreateInfo.pNext = &externalCI;
             localInfo.pCreateInfo = &localCreateInfo;
@@ -3940,6 +3975,26 @@ class VkDecoderGlobalState::Impl {
             queryInfo.pCreateInfo = &snapshotCreateInfo;
         }
 
+        VkImageCreateInfo implicitExternalCreateInfo;
+        VkExternalMemoryImageCreateInfo implicitExternalCI = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        };
+        const VkExternalMemoryHandleTypeFlags implicitExternalHandleTypes =
+            getImplicitHostVisibleExternalMemoryHandleTypes();
+        if (!needDecompression && implicitExternalHandleTypes != 0 &&
+            implicitExternalHandleTypes !=
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID &&
+            vk_find_struct<VkNativeBufferANDROID>(queryInfo.pCreateInfo) == nullptr &&
+            (queryInfo.pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) == 0 &&
+            (queryInfo.pCreateInfo->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) == 0 &&
+            vk_find_struct<VkExternalMemoryImageCreateInfo>(queryInfo.pCreateInfo) == nullptr) {
+            implicitExternalCreateInfo = *queryInfo.pCreateInfo;
+            implicitExternalCI.pNext = implicitExternalCreateInfo.pNext;
+            implicitExternalCI.handleTypes = implicitExternalHandleTypes;
+            implicitExternalCreateInfo.pNext = &implicitExternalCI;
+            queryInfo.pCreateInfo = &implicitExternalCreateInfo;
+        }
+
         if (vk->vkGetDeviceImageMemoryRequirements) {
             vk->vkGetDeviceImageMemoryRequirements(device, &queryInfo, pMemoryRequirements);
         } else if (vk->vkGetDeviceImageMemoryRequirementsKHR) {
@@ -4099,22 +4154,32 @@ class VkDecoderGlobalState::Impl {
             pCreateInfo = &localCreateInfo;
         }
 
+        const VkBufferCreateInfo* fallbackCreateInfo = pCreateInfo;
         VkExternalMemoryBufferCreateInfo externalCI = {
             VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled()) {
+        bool addedImplicitExternalCI = false;
+        const VkExternalMemoryHandleTypeFlags implicitExternalHandleTypes =
+            getImplicitHostVisibleExternalMemoryHandleTypes();
+        if (implicitExternalHandleTypes != 0 &&
+            (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) == 0 &&
+            vk_find_struct<VkExternalMemoryBufferCreateInfo>(pCreateInfo) == nullptr) {
             localCreateInfo = *pCreateInfo;
-            // Hint that we 'may' use host allocation for this buffer. This will only be used for
-            // host visible memory.
-            externalCI.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+            // Hint that we 'may' bind host-visible external memory for this buffer.
+            externalCI.handleTypes = implicitExternalHandleTypes;
 
             // Insert the new struct to the chain
             externalCI.pNext = localCreateInfo.pNext;
             localCreateInfo.pNext = &externalCI;
 
             pCreateInfo = &localCreateInfo;
+            addedImplicitExternalCI = true;
         }
 
         VkResult result = vk->vkCreateBuffer(device, pCreateInfo, nullptr, pBuffer);
+        if (result != VK_SUCCESS && addedImplicitExternalCI) {
+            pCreateInfo = fallbackCreateInfo;
+            result = vk->vkCreateBuffer(device, pCreateInfo, nullptr, pBuffer);
+        }
 
         if (result == VK_SUCCESS) {
             std::lock_guard<std::mutex> lock(mMutex);
@@ -4341,7 +4406,33 @@ class VkDecoderGlobalState::Impl {
                 *pImage = anbInfo->getImage();
             }
         } else {
-            createRes = vk->vkCreateImage(device, pCreateInfo, nullptr, pImage);
+            const VkImageCreateInfo* hostCreateInfo = pCreateInfo;
+            VkImageCreateInfo implicitExternalCreateInfo;
+            VkExternalMemoryImageCreateInfo implicitExternalCI = {
+                .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            };
+            bool addedImplicitExternalCI = false;
+            const VkExternalMemoryHandleTypeFlags implicitExternalHandleTypes =
+                getImplicitHostVisibleExternalMemoryHandleTypes();
+            if (implicitExternalHandleTypes != 0 &&
+                implicitExternalHandleTypes !=
+                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID &&
+                externalHandleTypes == 0 &&
+                (pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) == 0 &&
+                (pCreateInfo->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) == 0 &&
+                vk_find_struct<VkExternalMemoryImageCreateInfo>(pCreateInfo) == nullptr) {
+                implicitExternalCreateInfo = *pCreateInfo;
+                implicitExternalCI.pNext = implicitExternalCreateInfo.pNext;
+                implicitExternalCI.handleTypes = implicitExternalHandleTypes;
+                implicitExternalCreateInfo.pNext = &implicitExternalCI;
+                hostCreateInfo = &implicitExternalCreateInfo;
+                addedImplicitExternalCI = true;
+            }
+
+            createRes = vk->vkCreateImage(device, hostCreateInfo, nullptr, pImage);
+            if (createRes != VK_SUCCESS && addedImplicitExternalCI) {
+                createRes = vk->vkCreateImage(device, pCreateInfo, nullptr, pImage);
+            }
             if (createRes != VK_SUCCESS && usesPerFormatDmaBufFallback(pCreateInfo->format) &&
                 (externalHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0) {
                 if (pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
@@ -4945,6 +5036,14 @@ class VkDecoderGlobalState::Impl {
 
         auto* imageInfo = gfxstream::base::find(mImageInfo, image);
         if (!imageInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+        if (imageInfo->anbInfo) {
+            GFXSTREAM_WARNING(
+                "%s: Ignoring bindImageMemory on VkImage %p already bound via "
+                "VkNativeBufferANDROID",
+                __func__, image);
+            return VK_SUCCESS;
+        }
 
         if (needsShadowImageBindLocked(vk, device, memoryInfo, image, imageInfo)) {
             if (!performShadowImageBindLocked(vk, device, deviceInfo, memoryInfo, &image,
@@ -12744,8 +12843,52 @@ class VkDecoderGlobalState::Impl {
 
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
+
+        VkSamplerYcbcrConversionCreateInfo localCreateInfo;
+        const VkSamplerYcbcrConversionCreateInfo* hostCreateInfo = pCreateInfo;
+        if (pCreateInfo->format != VK_FORMAT_UNDEFINED &&
+            (pCreateInfo->xChromaOffset == VK_CHROMA_LOCATION_MIDPOINT ||
+             pCreateInfo->yChromaOffset == VK_CHROMA_LOCATION_MIDPOINT)) {
+            VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
+            VulkanDispatch* instanceDispatch = m_vk;
+            {
+                std::lock_guard<std::mutex> lock(mMutex);
+                if (auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device)) {
+                    physicalDevice = deviceInfo->physicalDevice;
+                    if (auto* physdevInfo =
+                            gfxstream::base::find(mPhysdevInfo, deviceInfo->physicalDevice)) {
+                        if (auto* instanceInfo =
+                                gfxstream::base::find(mInstanceInfo, physdevInfo->instance)) {
+                            if (auto* ivk = dispatch_VkInstance(instanceInfo->boxed)) {
+                                instanceDispatch = ivk;
+                            }
+                        }
+                    }
+                }
+            }
+            if (physicalDevice != VK_NULL_HANDLE && instanceDispatch &&
+                instanceDispatch->vkGetPhysicalDeviceFormatProperties) {
+                VkFormatProperties formatProps = {};
+                instanceDispatch->vkGetPhysicalDeviceFormatProperties(
+                    physicalDevice, pCreateInfo->format, &formatProps);
+                if ((formatProps.optimalTilingFeatures &
+                     VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT) == 0 &&
+                    (formatProps.optimalTilingFeatures &
+                     VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT) != 0) {
+                    localCreateInfo = *pCreateInfo;
+                    if (localCreateInfo.xChromaOffset == VK_CHROMA_LOCATION_MIDPOINT) {
+                        localCreateInfo.xChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+                    }
+                    if (localCreateInfo.yChromaOffset == VK_CHROMA_LOCATION_MIDPOINT) {
+                        localCreateInfo.yChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+                    }
+                    hostCreateInfo = &localCreateInfo;
+                }
+            }
+        }
+
         VkResult res =
-            vk->vkCreateSamplerYcbcrConversion(device, pCreateInfo, nullptr, pYcbcrConversion);
+            vk->vkCreateSamplerYcbcrConversion(device, hostCreateInfo, nullptr, pYcbcrConversion);
         if (res != VK_SUCCESS) {
             return res;
         }
@@ -13970,6 +14113,10 @@ class VkDecoderGlobalState::Impl {
             VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
             VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
             VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
+            // VK_KHR_sampler_ycbcr_conversion depends on these three extensions on Vulkan 1.0.
+            VK_KHR_MAINTENANCE1_EXTENSION_NAME,
+            VK_KHR_BIND_MEMORY_2_EXTENSION_NAME,
+            VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
             VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
         };
 
