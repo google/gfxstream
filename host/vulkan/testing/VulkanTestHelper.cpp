@@ -249,8 +249,6 @@ void VulkanTestHelper::initialize(const InitializationOptions& options) {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &queueCreateInfo,
-        .enabledLayerCount = layerFound ? 1u : 0u,
-        .ppEnabledLayerNames = layerFound ? &validationLayer : nullptr,
         .pEnabledFeatures = &options.deviceFeatures,
     };
     VK_CHECK(vk().vkCreateDevice(mPhysicalDevice, &deviceCreateInfo, nullptr, &mDevice));
