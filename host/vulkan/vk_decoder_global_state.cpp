@@ -4958,6 +4958,14 @@ class VkDecoderGlobalState::Impl {
         auto* imageInfo = gfxstream::base::find(mImageInfo, image);
         if (!imageInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
+        if (imageInfo->anbInfo) {
+            GFXSTREAM_WARNING(
+                "%s: Ignoring bindImageMemory on VkImage %p already bound via "
+                "VkNativeBufferANDROID",
+                __func__, image);
+            return VK_SUCCESS;
+        }
+
         if (needsShadowImageBindLocked(vk, device, memoryInfo, image, imageInfo)) {
             if (!performShadowImageBindLocked(vk, device, deviceInfo, memoryInfo, &image,
                                               &imageInfo, memory, memoryOffset)) {
