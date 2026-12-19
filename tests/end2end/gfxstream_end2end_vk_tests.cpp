@@ -2270,11 +2270,13 @@ TEST_P(GfxstreamEnd2EndVkTest, UseDoubleQueuesAndSynchronizeCorrectly) {
 
     const VkDeviceSize kBufferSize = 1024;
     auto sourceBufferWithMemoryResult = CreateBuffer(
-        vk, kBufferSize, vkhpp::BufferUsageFlagBits::eTransferSrc,
+        vk, kBufferSize,
+        vkhpp::BufferUsageFlagBits::eTransferSrc | vkhpp::BufferUsageFlagBits::eTransferDst,
         vkhpp::MemoryPropertyFlagBits::eHostVisible | vkhpp::MemoryPropertyFlagBits::eHostCoherent);
     if (!sourceBufferWithMemoryResult.ok()) {
         GTEST_SKIP()
-            << "Couldn't create hostVisible, hostCoherent, TransferSrc buffer. Skipping test...";
+            << "Couldn't create hostVisible, hostCoherent, TransferSrc|TransferDst buffer. "
+               "Skipping test...";
         return;
     }
     auto sourceBufferWithMemory = std::move(sourceBufferWithMemoryResult.value());
