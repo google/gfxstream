@@ -9268,6 +9268,149 @@ TEST_F(VkDecoderGlobalStateTest, BindImageMemorySkipsRebindForNativeBufferAndroi
                               nullptr);
 }
 
+TEST_F(VkDecoderGlobalStateTest, ExternalBlobAddsImplicitExternalMemoryCreateInfoAndFallsBack) {
+    gfxstream::host::FeatureSet features;
+    features.GlDirectMem.setEnabled(true);
+    features.VirtioGpuNext.setEnabled(true);
+    features.ExternalBlob.setEnabled(true);
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+
+    auto vkEmu = VkEmulation::create(mVk, {}, features);
+    ASSERT_NE(vkEmu, nullptr);
+    const VkExternalMemoryHandleTypeFlags expectedHandleType =
+        static_cast<VkExternalMemoryHandleTypeFlags>(vkEmu->getDefaultExternalMemoryHandleType());
+    ASSERT_NE(0u, expectedHandleType);
+
+    VkDecoderGlobalState::reset();
+    VkDecoderGlobalState::initialize(vkEmu.get());
+    mState = VkDecoderGlobalState::get();
+    ASSERT_NE(mState, nullptr);
+    createInstanceAndDevice();
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(deviceVk, nullptr);
+    PFN_vkCreateBuffer realCreateBuffer = deviceVk->vkCreateBuffer;
+    PFN_vkCreateImage realCreateImage = deviceVk->vkCreateImage;
+
+    static std::vector<VkExternalMemoryHandleTypeFlags> sBufferHandleTypes;
+    static std::vector<VkExternalMemoryHandleTypeFlags> sImageHandleTypes;
+    static bool sRejectExternalBuffer = false;
+    static bool sRejectExternalImage = false;
+    static PFN_vkCreateBuffer sRealCreateBuffer = nullptr;
+    static PFN_vkCreateImage sRealCreateImage = nullptr;
+    sBufferHandleTypes.clear();
+    sImageHandleTypes.clear();
+    sRejectExternalBuffer = false;
+    sRejectExternalImage = false;
+    sRealCreateBuffer = realCreateBuffer;
+    sRealCreateImage = realCreateImage;
+
+    deviceVk->vkCreateBuffer = [](VkDevice dev, const VkBufferCreateInfo* ci,
+                                  const VkAllocationCallbacks* alloc, VkBuffer* buf) -> VkResult {
+        const auto* ext = vk_find_struct<VkExternalMemoryBufferCreateInfo>(ci);
+        sBufferHandleTypes.push_back(ext ? ext->handleTypes : 0);
+        if (sRejectExternalBuffer && ext != nullptr) {
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        return sRealCreateBuffer(dev, ci, alloc, buf);
+    };
+    deviceVk->vkCreateImage = [](VkDevice dev, const VkImageCreateInfo* ci,
+                                 const VkAllocationCallbacks* alloc, VkImage* img) -> VkResult {
+        const auto* ext = vk_find_struct<VkExternalMemoryImageCreateInfo>(ci);
+        sImageHandleTypes.push_back(ext ? ext->handleTypes : 0);
+        if (sRejectExternalImage && ext != nullptr) {
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        return sRealCreateImage(dev, ci, alloc, img);
+    };
+
+    const VkBufferCreateInfo bufCi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 256,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer buf1 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateBuffer(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    mBoxedDevice, &bufCi, nullptr, &buf1));
+    ASSERT_EQ(1u, sBufferHandleTypes.size());
+    EXPECT_EQ(expectedHandleType, sBufferHandleTypes[0]);
+
+    // Guest-supplied VkExternalMemoryBufferCreateInfo is preserved without duplication.
+    VkExternalMemoryBufferCreateInfo guestBufExt = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = expectedHandleType,
+    };
+    VkBufferCreateInfo bufCiWithExt = bufCi;
+    bufCiWithExt.pNext = &guestBufExt;
+    sBufferHandleTypes.clear();
+    VkBuffer buf2 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateBuffer(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    mBoxedDevice, &bufCiWithExt, nullptr, &buf2));
+    ASSERT_EQ(1u, sBufferHandleTypes.size());
+    EXPECT_EQ(expectedHandleType, sBufferHandleTypes[0]);
+
+    // Driver rejection falls back to creating the buffer without the implicit struct.
+    sBufferHandleTypes.clear();
+    sRejectExternalBuffer = true;
+    VkBuffer buf3 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateBuffer(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    mBoxedDevice, &bufCi, nullptr, &buf3));
+    ASSERT_EQ(2u, sBufferHandleTypes.size());
+    EXPECT_EQ(expectedHandleType, sBufferHandleTypes[0]);
+    EXPECT_EQ(0u, sBufferHandleTypes[1]);
+
+    const VkImageCreateInfo imgCi = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = {16, 16, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VkImage img1 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedDevice, &imgCi, nullptr, &img1));
+    ASSERT_EQ(1u, sImageHandleTypes.size());
+    EXPECT_EQ(expectedHandleType, sImageHandleTypes[0]);
+
+    sImageHandleTypes.clear();
+    sRejectExternalImage = true;
+    VkImage img2 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   mBoxedDevice, &imgCi, nullptr, &img2));
+    ASSERT_EQ(2u, sImageHandleTypes.size());
+    EXPECT_EQ(expectedHandleType, sImageHandleTypes[0]);
+    EXPECT_EQ(0u, sImageHandleTypes[1]);
+
+    deviceVk->vkCreateBuffer = realCreateBuffer;
+    deviceVk->vkCreateImage = realCreateImage;
+    mState->on_vkDestroyBuffer(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                               unbox_VkBuffer(Boxed<VkBuffer>(buf1)), nullptr);
+    mState->on_vkDestroyBuffer(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                               unbox_VkBuffer(Boxed<VkBuffer>(buf2)), nullptr);
+    mState->on_vkDestroyBuffer(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                               unbox_VkBuffer(Boxed<VkBuffer>(buf3)), nullptr);
+    mState->on_vkDestroyImage(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                              unbox_VkImage(Boxed<VkImage>(img1)), nullptr);
+    mState->on_vkDestroyImage(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                              unbox_VkImage(Boxed<VkImage>(img2)), nullptr);
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+    mBoxedDevice = VK_NULL_HANDLE;
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance, nullptr);
+    mBoxedInstance = VK_NULL_HANDLE;
+    VkDecoderGlobalState::reset();
+    vkEmu.reset();
+    mState = nullptr;
+    VkDecoderGlobalState::initialize(mVkEmu.get());
+    mState = VkDecoderGlobalState::get();
+}
+
 class VkDecoderGlobalStateVirtualQueueTimelineTest : public ::testing::Test {
    protected:
     static void SetUpTestSuite() {
