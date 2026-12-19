@@ -12843,8 +12843,52 @@ class VkDecoderGlobalState::Impl {
 
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
+
+        VkSamplerYcbcrConversionCreateInfo localCreateInfo;
+        const VkSamplerYcbcrConversionCreateInfo* hostCreateInfo = pCreateInfo;
+        if (pCreateInfo->format != VK_FORMAT_UNDEFINED &&
+            (pCreateInfo->xChromaOffset == VK_CHROMA_LOCATION_MIDPOINT ||
+             pCreateInfo->yChromaOffset == VK_CHROMA_LOCATION_MIDPOINT)) {
+            VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
+            VulkanDispatch* instanceDispatch = m_vk;
+            {
+                std::lock_guard<std::mutex> lock(mMutex);
+                if (auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device)) {
+                    physicalDevice = deviceInfo->physicalDevice;
+                    if (auto* physdevInfo =
+                            gfxstream::base::find(mPhysdevInfo, deviceInfo->physicalDevice)) {
+                        if (auto* instanceInfo =
+                                gfxstream::base::find(mInstanceInfo, physdevInfo->instance)) {
+                            if (auto* ivk = dispatch_VkInstance(instanceInfo->boxed)) {
+                                instanceDispatch = ivk;
+                            }
+                        }
+                    }
+                }
+            }
+            if (physicalDevice != VK_NULL_HANDLE && instanceDispatch &&
+                instanceDispatch->vkGetPhysicalDeviceFormatProperties) {
+                VkFormatProperties formatProps = {};
+                instanceDispatch->vkGetPhysicalDeviceFormatProperties(
+                    physicalDevice, pCreateInfo->format, &formatProps);
+                if ((formatProps.optimalTilingFeatures &
+                     VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT) == 0 &&
+                    (formatProps.optimalTilingFeatures &
+                     VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT) != 0) {
+                    localCreateInfo = *pCreateInfo;
+                    if (localCreateInfo.xChromaOffset == VK_CHROMA_LOCATION_MIDPOINT) {
+                        localCreateInfo.xChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+                    }
+                    if (localCreateInfo.yChromaOffset == VK_CHROMA_LOCATION_MIDPOINT) {
+                        localCreateInfo.yChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+                    }
+                    hostCreateInfo = &localCreateInfo;
+                }
+            }
+        }
+
         VkResult res =
-            vk->vkCreateSamplerYcbcrConversion(device, pCreateInfo, nullptr, pYcbcrConversion);
+            vk->vkCreateSamplerYcbcrConversion(device, hostCreateInfo, nullptr, pYcbcrConversion);
         if (res != VK_SUCCESS) {
             return res;
         }

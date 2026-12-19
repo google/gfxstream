@@ -9411,6 +9411,88 @@ TEST_F(VkDecoderGlobalStateTest, ExternalBlobAddsImplicitExternalMemoryCreateInf
     mState = VkDecoderGlobalState::get();
 }
 
+TEST_F(VkDecoderGlobalStateTest, CreateSamplerYcbcrConversionClampsUnsupportedMidpointChroma) {
+    createInstanceAndDevice();
+
+    VulkanDispatch* instVk = dispatch_VkInstance(Boxed<VkInstance>(mBoxedInstance));
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(instVk, nullptr);
+    ASSERT_NE(deviceVk, nullptr);
+
+    PFN_vkGetPhysicalDeviceFormatProperties realGetProps =
+        instVk->vkGetPhysicalDeviceFormatProperties;
+    PFN_vkCreateSamplerYcbcrConversion realCreate = deviceVk->vkCreateSamplerYcbcrConversion;
+
+    static VkFormatFeatureFlags sOptimalFeatures = 0;
+    static VkChromaLocation sObservedX = VK_CHROMA_LOCATION_MIDPOINT;
+    static VkChromaLocation sObservedY = VK_CHROMA_LOCATION_MIDPOINT;
+    static bool sUseFakeCreate = false;
+    static PFN_vkCreateSamplerYcbcrConversion sRealCreate = nullptr;
+    sUseFakeCreate = false;
+    sRealCreate = realCreate;
+
+    instVk->vkGetPhysicalDeviceFormatProperties = [](VkPhysicalDevice, VkFormat,
+                                                     VkFormatProperties* props) {
+        *props = {};
+        props->optimalTilingFeatures = sOptimalFeatures;
+    };
+    deviceVk->vkCreateSamplerYcbcrConversion =
+        [](VkDevice dev, const VkSamplerYcbcrConversionCreateInfo* ci,
+           const VkAllocationCallbacks* alloc, VkSamplerYcbcrConversion* out) -> VkResult {
+        sObservedX = ci->xChromaOffset;
+        sObservedY = ci->yChromaOffset;
+        if (sUseFakeCreate) {
+            *out = reinterpret_cast<VkSamplerYcbcrConversion>(0x5555'0001ULL);
+            return VK_SUCCESS;
+        }
+        return sRealCreate(dev, ci, alloc, out);
+    };
+
+    const VkSamplerYcbcrConversionCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,
+        .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+        .ycbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+        .ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
+        .xChromaOffset = VK_CHROMA_LOCATION_MIDPOINT,
+        .yChromaOffset = VK_CHROMA_LOCATION_MIDPOINT,
+        .chromaFilter = VK_FILTER_NEAREST,
+    };
+
+    // Only cosited chroma supported: MIDPOINT is clamped to COSITED_EVEN.
+    sOptimalFeatures = VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
+    VkSamplerYcbcrConversion conv1 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateSamplerYcbcrConversion(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, &ci, nullptr,
+                              &conv1));
+    EXPECT_EQ(VK_CHROMA_LOCATION_COSITED_EVEN, sObservedX);
+    EXPECT_EQ(VK_CHROMA_LOCATION_COSITED_EVEN, sObservedY);
+
+    // Midpoint supported: MIDPOINT is preserved. Use a fake handle so the real driver (e.g.
+    // Lavapipe, which only supports cosited chroma) does not emit a validation error.
+    sOptimalFeatures =
+        VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT | VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT;
+    sUseFakeCreate = true;
+    VkSamplerYcbcrConversion conv2 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateSamplerYcbcrConversion(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, &ci, nullptr,
+                              &conv2));
+    EXPECT_EQ(VK_CHROMA_LOCATION_MIDPOINT, sObservedX);
+    EXPECT_EQ(VK_CHROMA_LOCATION_MIDPOINT, sObservedY);
+
+    PFN_vkDestroySamplerYcbcrConversion realDestroy = deviceVk->vkDestroySamplerYcbcrConversion;
+    instVk->vkGetPhysicalDeviceFormatProperties = realGetProps;
+    deviceVk->vkCreateSamplerYcbcrConversion = realCreate;
+    mState->on_vkDestroySamplerYcbcrConversion(
+        &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+        unbox_VkSamplerYcbcrConversion(Boxed<VkSamplerYcbcrConversion>(conv1)), nullptr);
+    deviceVk->vkDestroySamplerYcbcrConversion = [](VkDevice, VkSamplerYcbcrConversion,
+                                                   const VkAllocationCallbacks*) {};
+    mState->on_vkDestroySamplerYcbcrConversion(
+        &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+        unbox_VkSamplerYcbcrConversion(Boxed<VkSamplerYcbcrConversion>(conv2)), nullptr);
+    deviceVk->vkDestroySamplerYcbcrConversion = realDestroy;
+}
+
 class VkDecoderGlobalStateVirtualQueueTimelineTest : public ::testing::Test {
    protected:
     static void SetUpTestSuite() {
