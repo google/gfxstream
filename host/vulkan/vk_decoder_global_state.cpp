@@ -391,6 +391,18 @@ class VkDecoderGlobalState::Impl {
     // Resets all internal tracking info.
     // Assumes that the heavyweight cleanup operations have already happened.
     void clearLocked() REQUIRES(mMutex) {
+        // Destroy debug messengers before mInstanceInfo.clear() frees their VVLContext user data
+        // and before sBoxedHandleManager.clear() invalidates the boxed instance dispatch tables.
+        for (auto& [instance, instanceInfo] : mInstanceInfo) {
+            if (instanceInfo.debugMessenger != VK_NULL_HANDLE) {
+                auto* vk = dispatch_VkInstance(instanceInfo.boxed);
+                if (vk && vk->vkDestroyDebugUtilsMessengerEXT) {
+                    vk->vkDestroyDebugUtilsMessengerEXT(instance, instanceInfo.debugMessenger,
+                                                        nullptr);
+                }
+                instanceInfo.debugMessenger = VK_NULL_HANDLE;
+            }
+        }
         mInstanceInfo.clear();
         mPhysdevInfo.clear();
         mDeviceInfo.clear();
