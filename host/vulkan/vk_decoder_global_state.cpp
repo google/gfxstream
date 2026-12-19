@@ -14113,6 +14113,10 @@ class VkDecoderGlobalState::Impl {
             VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
             VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
             VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
+            // VK_KHR_sampler_ycbcr_conversion depends on these three extensions on Vulkan 1.0.
+            VK_KHR_MAINTENANCE1_EXTENSION_NAME,
+            VK_KHR_BIND_MEMORY_2_EXTENSION_NAME,
+            VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
             VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
         };
 

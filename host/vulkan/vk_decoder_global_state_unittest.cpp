@@ -9493,6 +9493,77 @@ TEST_F(VkDecoderGlobalStateTest, CreateSamplerYcbcrConversionClampsUnsupportedMi
     deviceVk->vkDestroySamplerYcbcrConversion = realDestroy;
 }
 
+TEST_F(VkDecoderGlobalStateTest, CreateDeviceEnablesYcbcrConversionDependenciesOnVulkan10) {
+    const VkApplicationInfo appInfo = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "VkDecoderGlobalStateTest",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .pEngineName = "gfxstream",
+        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion = VK_API_VERSION_1_0,
+    };
+    const VkInstanceCreateInfo instanceCi = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &appInfo,
+    };
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateInstance(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      &instanceCi, nullptr, &mBoxedInstance));
+    ASSERT_NE(VK_NULL_HANDLE, mBoxedInstance);
+
+    uint32_t physDevCount = 0;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkEnumeratePhysicalDevices(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance, &physDevCount,
+                              nullptr));
+    ASSERT_GT(physDevCount, 0u);
+    std::vector<VkPhysicalDevice> physDevs(physDevCount, VK_NULL_HANDLE);
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkEnumeratePhysicalDevices(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance, &physDevCount,
+                              physDevs.data()));
+    mBoxedPhysDev = physDevs[0];
+
+    VulkanDispatch* instVk = dispatch_VkInstance(Boxed<VkInstance>(mBoxedInstance));
+    ASSERT_NE(instVk, nullptr);
+    PFN_vkCreateDevice realCreateDevice = instVk->vkCreateDevice;
+    static std::vector<std::string> sEnabledExts;
+    static PFN_vkCreateDevice sRealCreateDevice = nullptr;
+    sEnabledExts.clear();
+    sRealCreateDevice = realCreateDevice;
+
+    instVk->vkCreateDevice = [](VkPhysicalDevice physDev, const VkDeviceCreateInfo* ci,
+                                const VkAllocationCallbacks* alloc, VkDevice* dev) -> VkResult {
+        sEnabledExts.clear();
+        for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
+            sEnabledExts.emplace_back(ci->ppEnabledExtensionNames[i]);
+        }
+        return sRealCreateDevice(physDev, ci, alloc, dev);
+    };
+
+    const float queuePriority = 1.0f;
+    const VkDeviceQueueCreateInfo queueCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = 0,
+        .queueCount = 1,
+        .pQueuePriorities = &queuePriority,
+    };
+    const VkDeviceCreateInfo deviceCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queueCi,
+    };
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateDevice(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    mBoxedPhysDev, &deviceCi, nullptr,
+                                                    &mBoxedDevice));
+    instVk->vkCreateDevice = realCreateDevice;
+
+    if (std::find(sEnabledExts.begin(), sEnabledExts.end(),
+                  VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME) != sEnabledExts.end()) {
+        EXPECT_THAT(sEnabledExts, ::testing::Contains(VK_KHR_MAINTENANCE1_EXTENSION_NAME));
+        EXPECT_THAT(sEnabledExts, ::testing::Contains(VK_KHR_BIND_MEMORY_2_EXTENSION_NAME));
+        EXPECT_THAT(sEnabledExts,
+                    ::testing::Contains(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME));
+    }
+}
+
 class VkDecoderGlobalStateVirtualQueueTimelineTest : public ::testing::Test {
    protected:
     static void SetUpTestSuite() {
