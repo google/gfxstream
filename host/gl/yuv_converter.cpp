@@ -16,9 +16,9 @@
 
 #include "yuv_converter.h"
 
-#include <assert.h>
 #include <stdio.h>
 
+#include <algorithm>
 #include <string>
 
 #include "OpenGLESDispatch/DispatchTables.h"
@@ -40,7 +40,7 @@ static GLint getGlTextureFormat(GfxstreamFormat format, YuvPlane plane) {
                 case YuvPlane::V:
                     return GL_R8;
                 default:
-                    GFXSTREAM_FATAL("Invalid plane for format:%d", format);
+                    GFXSTREAM_ERROR("Invalid plane for format:%d", static_cast<int>(format));
                     return 0;
             }
         }
@@ -52,7 +52,7 @@ static GLint getGlTextureFormat(GfxstreamFormat format, YuvPlane plane) {
                 case YuvPlane::UV:
                     return GL_RG8;
                 default:
-                    GFXSTREAM_FATAL("Invalid plane for format:%d", format);
+                    GFXSTREAM_ERROR("Invalid plane for format:%d", static_cast<int>(format));
                     return 0;
             }
         }
@@ -63,12 +63,12 @@ static GLint getGlTextureFormat(GfxstreamFormat format, YuvPlane plane) {
                 case YuvPlane::UV:
                     return GL_RG16UI;
                 default:
-                    GFXSTREAM_FATAL("Invalid plane for format:%d", format);
+                    GFXSTREAM_ERROR("Invalid plane for format:%d", static_cast<int>(format));
                     return 0;
             }
         }
         default: {
-            GFXSTREAM_FATAL("Invalid format:%d", format);
+            GFXSTREAM_ERROR("Invalid format:%d", static_cast<int>(format));
             return 0;
         }
     }
@@ -84,7 +84,7 @@ static GLenum getGlPixelFormat(GfxstreamFormat format, YuvPlane plane) {
                 case YuvPlane::V:
                     return GL_RED;
                 default:
-                    GFXSTREAM_FATAL("Invalid plane for format:%d", format);
+                    GFXSTREAM_ERROR("Invalid plane for format:%d", static_cast<int>(format));
                     return 0;
             }
         }
@@ -96,7 +96,7 @@ static GLenum getGlPixelFormat(GfxstreamFormat format, YuvPlane plane) {
                 case YuvPlane::UV:
                     return GL_RG;
                 default:
-                    GFXSTREAM_FATAL("Invalid plane for format:%d", format);
+                    GFXSTREAM_ERROR("Invalid plane for format:%d", static_cast<int>(format));
                     return 0;
             }
         }
@@ -107,12 +107,12 @@ static GLenum getGlPixelFormat(GfxstreamFormat format, YuvPlane plane) {
                 case YuvPlane::UV:
                     return GL_RG_INTEGER;
                 default:
-                    GFXSTREAM_FATAL("Invalid plane for format:%d", format);
+                    GFXSTREAM_ERROR("Invalid plane for format:%d", static_cast<int>(format));
                     return 0;
             }
         }
         default: {
-            GFXSTREAM_FATAL("Invalid format:%d", format);
+            GFXSTREAM_ERROR("Invalid format:%d", static_cast<int>(format));
             return 0;
         }
     }
@@ -128,7 +128,7 @@ static GLsizei getGlPixelType(GfxstreamFormat format, YuvPlane plane) {
                 case YuvPlane::V:
                     return GL_UNSIGNED_BYTE;
                 default:
-                    GFXSTREAM_FATAL("Invalid plane for format:%d", format);
+                    GFXSTREAM_ERROR("Invalid plane for format:%d", static_cast<int>(format));
                     return 0;
             }
         }
@@ -139,7 +139,7 @@ static GLsizei getGlPixelType(GfxstreamFormat format, YuvPlane plane) {
                 case YuvPlane::UV:
                     return GL_UNSIGNED_BYTE;
                 default:
-                    GFXSTREAM_FATAL("Invalid plane for format:%d", format);
+                    GFXSTREAM_ERROR("Invalid plane for format:%d", static_cast<int>(format));
                     return 0;
             }
         }
@@ -149,12 +149,12 @@ static GLsizei getGlPixelType(GfxstreamFormat format, YuvPlane plane) {
                 case YuvPlane::UV:
                     return GL_UNSIGNED_SHORT;
                 default:
-                    GFXSTREAM_FATAL("Invalid plane for format:%d", format);
+                    GFXSTREAM_ERROR("Invalid plane for format:%d", static_cast<int>(format));
                     return 0;
             }
         }
         default: {
-            GFXSTREAM_FATAL("Invalid format:%d", format);
+            GFXSTREAM_ERROR("Invalid format:%d", static_cast<int>(format));
             return 0;
         }
     }
@@ -196,7 +196,7 @@ inline uint32_t alignToPower2(uint32_t val, uint32_t align) {
 // |yOffsetBytes|: offset into |yv12| of the start of the Y component
 // |uOffsetBytes|: offset into |yv12| of the start of the U component
 // |vOffsetBytes|: offset into |yv12| of the start of the V component
-static void getYUVOffsets(int width,
+static bool getYUVOffsets(int width,
                           int height,
                           GfxstreamFormat format,
                           uint32_t* yWidth,
@@ -259,7 +259,8 @@ static void getYUVOffsets(int width,
             *vStrideBytes = (*vStridePixels);
             break;
         }
-        case GfxstreamFormat::NV12: {
+        case GfxstreamFormat::NV12:
+        case GfxstreamFormat::NV21: {
             *yWidth = width;
             *yHeight = height;
             *yOffsetBytes = 0;
@@ -268,15 +269,22 @@ static void getYUVOffsets(int width,
 
             *uWidth = width / 2;
             *uHeight = height / 2;
-            *uOffsetBytes = (*yStrideBytes) * (*yHeight);
             *uStridePixels = (*yStridePixels) / 2;
             *uStrideBytes = *uStridePixels;
 
             *vWidth = width / 2;
             *vHeight = height / 2;
-            *vOffsetBytes = (*uOffsetBytes) + 1;
             *vStridePixels = (*yStridePixels) / 2;
             *vStrideBytes = (*vStridePixels);
+
+            const uint32_t uvBaseBytes = (*yStrideBytes) * (*yHeight);
+            if (format == GfxstreamFormat::NV12) {
+                *uOffsetBytes = uvBaseBytes;
+                *vOffsetBytes = uvBaseBytes + 1;
+            } else {
+                *vOffsetBytes = uvBaseBytes;
+                *uOffsetBytes = uvBaseBytes + 1;
+            }
             break;
         }
         case GfxstreamFormat::P010: {
@@ -300,10 +308,11 @@ static void getYUVOffsets(int width,
             break;
         }
         default: {
-            GFXSTREAM_FATAL("Unknown format: 0x%x", format);
-            break;
+            GFXSTREAM_ERROR("Unknown format: 0x%x", static_cast<uint32_t>(format));
+            return false;
         }
     }
+    return true;
 }
 
 // Allocates an OpenGL texture that is large enough for a single plane of
@@ -315,6 +324,15 @@ void YUVConverter::createYUVGLTex(GLenum textureUnit,
                                   GfxstreamFormat format,
                                   YuvPlane plane,
                                   GLuint* outTextureName) {
+    const GLint textureFormat = getGlTextureFormat(format, plane);
+    const GLenum pixelFormat = getGlPixelFormat(format, plane);
+    const GLenum pixelType = getGlPixelType(format, plane);
+    if (textureFormat == 0 || pixelFormat == 0 || pixelType == 0) {
+        if (outTextureName) {
+            *outTextureName = 0;
+        }
+        return;
+    }
     s_gles2.glActiveTexture(textureUnit);
     s_gles2.glGenTextures(1, outTextureName);
     s_gles2.glBindTexture(GL_TEXTURE_2D, *outTextureName);
@@ -323,16 +341,18 @@ void YUVConverter::createYUVGLTex(GLenum textureUnit,
     GLint unprevAlignment = 0;
     s_gles2.glGetIntegerv(GL_UNPACK_ALIGNMENT, &unprevAlignment);
     s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    const GLint textureFormat = getGlTextureFormat(format, plane);
-    const GLenum pixelFormat = getGlPixelFormat(format, plane);
-    const GLenum pixelType = getGlPixelType(format, plane);
     s_gles2.glTexImage2D(GL_TEXTURE_2D, 0, textureFormat, width, height, 0, pixelFormat, pixelType, NULL);
     s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, unprevAlignment);
     s_gles2.glActiveTexture(GL_TEXTURE0);
 }
 
-static void readYUVTex(GLuint tex, GfxstreamFormat format,
+static bool readYUVTex(GLuint tex, GfxstreamFormat format,
                        YuvPlane plane, void* pixels, uint32_t pixelsStride) {
+    const GLenum pixelFormat = getGlPixelFormat(format, plane);
+    const GLenum pixelType = getGlPixelType(format, plane);
+    if (pixelFormat == 0 || pixelType == 0) {
+        return false;
+    }
     GLuint prevTexture = 0;
     s_gles2.glGetIntegerv(GL_TEXTURE_BINDING_2D, (GLint*)&prevTexture);
     s_gles2.glBindTexture(GL_TEXTURE_2D, tex);
@@ -343,8 +363,6 @@ static void readYUVTex(GLuint tex, GfxstreamFormat format,
     s_gles2.glGetIntegerv(GL_PACK_ROW_LENGTH, &prevStride);
     s_gles2.glPixelStorei(GL_PACK_ROW_LENGTH, pixelsStride);
 
-    const GLenum pixelFormat = getGlPixelFormat(format, plane);
-    const GLenum pixelType = getGlPixelType(format,plane);
     if (s_gles2.glGetTexImage) {
         s_gles2.glGetTexImage(GL_TEXTURE_2D, 0, pixelFormat, pixelType, pixels);
     }
@@ -352,6 +370,7 @@ static void readYUVTex(GLuint tex, GfxstreamFormat format,
     s_gles2.glPixelStorei(GL_PACK_ROW_LENGTH, prevStride);
     s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, prevAlignment);
     s_gles2.glBindTexture(GL_TEXTURE_2D, prevTexture);
+    return true;
 }
 
 // Updates a given YUV buffer's plane texture at the coordinates
@@ -369,6 +388,9 @@ static void subUpdateYUVGLTex(GLenum texture_unit,
                               const void* pixels) {
     const GLenum pixelFormat = getGlPixelFormat(format, plane);
     const GLenum pixelType = getGlPixelType(format, plane);
+    if (pixelFormat == 0 || pixelType == 0) {
+        return;
+    }
 
     s_gles2.glActiveTexture(texture_unit);
     s_gles2.glBindTexture(GL_TEXTURE_2D, tex);
@@ -570,7 +592,9 @@ void main(void) {
                 auto chromaOrderingOpt = GetYuvChromaOrdering(mFormat);
                 if (!chromaOrderingOpt) {
                     const std::string formatString = ToString(mFormat);
-                    GFXSTREAM_FATAL("Failed to get chroma ordering for format %s", formatString.c_str());
+                    GFXSTREAM_ERROR("Failed to get chroma ordering for format %s",
+                                    formatString.c_str());
+                    return;
                 }
                 auto chromaOrdering = *chromaOrderingOpt;
                 if (chromaOrdering == YuvChromaOrdering::UV) {
@@ -589,7 +613,7 @@ void main(void) {
             break;
         }
         default: {
-            GFXSTREAM_FATAL("%s: invalid format:%d", __FUNCTION__, mFormat);
+            GFXSTREAM_ERROR("%s: invalid format:%d", __FUNCTION__, static_cast<int>(mFormat));
             return;
         }
     }
@@ -730,40 +754,77 @@ YUVConverter::YUVConverter(int width, int height, GfxstreamFormat format)
       mFormat(format),
       mColorBufferFormat(format) {}
 
-void YUVConverter::init(int width, int height, GfxstreamFormat format) {
-    uint32_t yWidth, yHeight = 0, yOffsetBytes, yStridePixels = 0, yStrideBytes;
-    uint32_t uWidth, uHeight = 0, uOffsetBytes, uStridePixels = 0, uStrideBytes;
-    uint32_t vWidth, vHeight = 0, vOffsetBytes, vStridePixels = 0, vStrideBytes;
-    getYUVOffsets(width, height, mFormat,
-                  &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
-                  &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
-                  &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes);
+static bool isSupportedConverterFormat(GfxstreamFormat format) {
+    switch (format) {
+        case GfxstreamFormat::YV12:
+        case GfxstreamFormat::YV21:
+        case GfxstreamFormat::NV12:
+        case GfxstreamFormat::NV21:
+        case GfxstreamFormat::P010:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool YUVConverter::init(int width, int height, GfxstreamFormat format) {
+    uint32_t yWidth = 0, yHeight = 0, yOffsetBytes = 0, yStridePixels = 0, yStrideBytes = 0;
+    uint32_t uWidth = 0, uHeight = 0, uOffsetBytes = 0, uStridePixels = 0, uStrideBytes = 0;
+    uint32_t vWidth = 0, vHeight = 0, vOffsetBytes = 0, vStridePixels = 0, vStrideBytes = 0;
+    if (!getYUVOffsets(width, height, format,
+                       &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
+                       &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
+                       &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes)) {
+        return false;
+    }
+
+    int glesMajor = 0;
+    int glesMinor = 0;
+    get_gfxstream_gles_version(&glesMajor, &glesMinor);
+    mHasGlsl3Support = glesMajor >= 3;
+    if (format == GfxstreamFormat::P010 && !mHasGlsl3Support) {
+        // TODO: perhaps fallback to just software conversion.
+        GFXSTREAM_ERROR("P010 requires GLES 3 support (have %d.%d).", glesMajor, glesMinor);
+        return false;
+    }
+
+    mFormat = format;
     mWidth = width;
     mHeight = height;
     if (!mTextureY) {
-        createYUVGLTex(GL_TEXTURE0, yStridePixels, yHeight, mFormat, YuvPlane::Y, &mTextureY);
+        createYUVGLTex(GL_TEXTURE0, yStridePixels, yHeight, format, YuvPlane::Y, &mTextureY);
     }
-    if (IsInterleavedChromaYuvFormat(mFormat)) {
+    if (IsInterleavedChromaYuvFormat(format)) {
         if (!mTextureU) {
-            createYUVGLTex(GL_TEXTURE1, uStridePixels, uHeight, mFormat, YuvPlane::UV, &mTextureU);
+            createYUVGLTex(GL_TEXTURE1, uStridePixels, uHeight, format, YuvPlane::UV, &mTextureU);
             mTextureV = mTextureU;
         }
     } else {
         if (!mTextureU) {
-            createYUVGLTex(GL_TEXTURE1, uStridePixels, uHeight, mFormat, YuvPlane::U, &mTextureU);
+            createYUVGLTex(GL_TEXTURE1, uStridePixels, uHeight, format, YuvPlane::U, &mTextureU);
         }
         if (!mTextureV) {
-            createYUVGLTex(GL_TEXTURE2, vStridePixels, vHeight, mFormat, YuvPlane::V, &mTextureV);
+            createYUVGLTex(GL_TEXTURE2, vStridePixels, vHeight, format, YuvPlane::V, &mTextureV);
         }
     }
+    if (!mTextureY || !mTextureU || (!IsInterleavedChromaYuvFormat(format) && !mTextureV)) {
+        reset();
+        return false;
+    }
 
-    int glesMajor;
-    int glesMinor;
-    get_gfxstream_gles_version(&glesMajor, &glesMinor);
-    mHasGlsl3Support = glesMajor >= 3;
-
+    if (mProgram) {
+        s_gles2.glDeleteProgram(mProgram);
+        mProgram = 0;
+    }
     createYUVGLShader();
-    createYUVGLFullscreenQuad();
+    if (mProgram == 0) {
+        reset();
+        return false;
+    }
+    if (!mQuadVertexBuffer || !mQuadIndexBuffer) {
+        createYUVGLFullscreenQuad();
+    }
+    return true;
 }
 
 void YUVConverter::saveGLState() {
@@ -788,39 +849,47 @@ uint32_t YUVConverter::getDataSize() {
     uint32_t yWidth = 0, yHeight = 0, yOffsetBytes = 0, yStridePixels = 0, yStrideBytes = 0;
     uint32_t uWidth = 0, uHeight = 0, uOffsetBytes = 0, uStridePixels = 0, uStrideBytes = 0;
     uint32_t vWidth = 0, vHeight = 0, vOffsetBytes = 0, vStridePixels = 0, vStrideBytes = 0;
-    getYUVOffsets(mWidth, mHeight, mFormat,
-                  &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
-                  &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
-                  &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes);
+    if (!getYUVOffsets(mWidth, mHeight, mFormat,
+                       &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
+                       &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
+                       &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes)) {
+        return 0;
+    }
 
     return yStrideBytes * yHeight + uStrideBytes * uHeight + vStrideBytes * vHeight;
 }
 
-void YUVConverter::readPixels(uint8_t* pixels, uint32_t pixels_size) {
-    const uint32_t needed = getDataSize();
+bool YUVConverter::readPixels(uint8_t* pixels, uint32_t pixels_size) {
+    uint32_t yWidth = 0, yHeight = 0, yOffsetBytes = 0, yStridePixels = 0, yStrideBytes = 0;
+    uint32_t uWidth = 0, uHeight = 0, uOffsetBytes = 0, uStridePixels = 0, uStrideBytes = 0;
+    uint32_t vWidth = 0, vHeight = 0, vOffsetBytes = 0, vStridePixels = 0, vStrideBytes = 0;
+    if (!getYUVOffsets(mWidth, mHeight, mFormat,
+                       &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
+                       &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
+                       &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes)) {
+        return false;
+    }
+
+    const uint32_t needed = yStrideBytes * yHeight + uStrideBytes * uHeight + vStrideBytes * vHeight;
     if (pixels_size < needed) {
         const std::string formatString = ToString(mFormat);
         GFXSTREAM_ERROR(
             "YUVConverter::readPixels failed for %dx%d (%s): output buffer size %u bytes is "
             "smaller than required %u bytes.",
             mWidth, mHeight, formatString.c_str(), pixels_size, needed);
-        return;
+        return false;
     }
 
-    uint32_t yWidth, yHeight, yOffsetBytes, yStridePixels, yStrideBytes;
-    uint32_t uWidth, uHeight, uOffsetBytes, uStridePixels, uStrideBytes;
-    uint32_t vWidth, vHeight, vOffsetBytes, vStridePixels, vStrideBytes;
-    getYUVOffsets(mWidth, mHeight, mFormat,
-                  &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
-                  &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
-                  &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes);
-
     if (IsInterleavedChromaYuvFormat(mFormat)) {
-        readYUVTex(mTextureV, mFormat, YuvPlane::UV, pixels + std::min(uOffsetBytes, vOffsetBytes),
-                   uStridePixels);
+        if (!readYUVTex(mTextureV, mFormat, YuvPlane::UV,
+                        pixels + std::min(uOffsetBytes, vOffsetBytes), uStridePixels)) {
+            return false;
+        }
     } else {
-        readYUVTex(mTextureU, mFormat, YuvPlane::U, pixels + uOffsetBytes, uStridePixels);
-        readYUVTex(mTextureV, mFormat, YuvPlane::V, pixels + vOffsetBytes, vStridePixels);
+        if (!readYUVTex(mTextureU, mFormat, YuvPlane::U, pixels + uOffsetBytes, uStridePixels) ||
+            !readYUVTex(mTextureV, mFormat, YuvPlane::V, pixels + vOffsetBytes, vStridePixels)) {
+            return false;
+        }
     }
 
     if (mFormat == GfxstreamFormat::NV12 && mColorBufferFormat == GfxstreamFormat::YV21) {
@@ -828,15 +897,31 @@ void YUVConverter::readPixels(uint8_t* pixels, uint32_t pixels_size) {
     }
 
     // Read the Y plane last because so that we can use it as a scratch space.
-    readYUVTex(mTextureY, mFormat, YuvPlane::Y, pixels + yOffsetBytes, yStridePixels);
+    return readYUVTex(mTextureY, mFormat, YuvPlane::Y, pixels + yOffsetBytes, yStridePixels);
 }
 
 void YUVConverter::swapTextures(GfxstreamFormat format, GLuint* textures, void* metadata) {
+    if (!textures) {
+        GFXSTREAM_ERROR("YUVConverter::swapTextures: null textures.");
+        return;
+    }
+    if (!isSupportedConverterFormat(format)) {
+        GFXSTREAM_ERROR("YUVConverter::swapTextures: unsupported format 0x%x",
+                        static_cast<uint32_t>(format));
+        return;
+    }
+    const bool wasInterleaved = (mTextureV == mTextureU);
     if (IsInterleavedChromaYuvFormat(format)) {
         std::swap(textures[0], mTextureY);
         std::swap(textures[1], mTextureU);
+        if (!wasInterleaved && mTextureV) {
+            s_gles2.glDeleteTextures(1, &mTextureV);
+        }
         mTextureV = mTextureU;
     } else {
+        if (wasInterleaved) {
+            mTextureV = 0;
+        }
         std::swap(textures[0], mTextureY);
         std::swap(textures[1], mTextureU);
         std::swap(textures[2], mTextureV);
@@ -847,8 +932,11 @@ void YUVConverter::swapTextures(GfxstreamFormat format, GLuint* textures, void* 
     const bool needToUpdateConversionShader = checkAndUpdateColorAspectsChanged(metadata);
     if (needToUpdateConversionShader) {
         saveGLState();
-        reset();
-        init(mWidth, mHeight, mFormat);
+        if (!init(mWidth, mHeight, mFormat)) {
+            GFXSTREAM_ERROR("YUVConverter::swapTextures: failed to reinitialize shader for 0x%x",
+                            static_cast<uint32_t>(mFormat));
+        }
+        restoreGLState();
     }
 
     mTexturesSwapped = true;
@@ -862,45 +950,64 @@ void YUVConverter::drawConvert(int x, int y, int width, int height, const char* 
     drawConvertFromFormat(mFormat, x, y, width, height, pixels);
 }
 
-void YUVConverter::drawConvertFromFormat(GfxstreamFormat format, int x, int y, int width,
+bool YUVConverter::drawConvertFromFormat(GfxstreamFormat format, int x, int y, int width,
                                          int height, const char* pixels, void* metadata) {
+    const bool uploadFormatChanged = !mTexturesSwapped && pixels && (format != mFormat);
+    const GfxstreamFormat targetFormat = uploadFormatChanged ? format : mFormat;
+
+    if (!pixels && targetFormat != GfxstreamFormat::NV12) {
+        // special case: draw from texture, only support NV12 for now
+        // as cuvid's native format is NV12.
+        // TODO: add more formats if there are such needs in the future.
+        GFXSTREAM_ERROR("Unsupported YUV format for texture draw: 0x%x",
+                        static_cast<uint32_t>(targetFormat));
+        return false;
+    }
+
+    uint32_t yWidth = 0, yHeight = 0, yOffsetBytes = 0, yStridePixels = 0, yStrideBytes = 0;
+    uint32_t uWidth = 0, uHeight = 0, uOffsetBytes = 0, uStridePixels = 0, uStrideBytes = 0;
+    uint32_t vWidth = 0, vHeight = 0, vOffsetBytes = 0, vStridePixels = 0, vStrideBytes = 0;
+    if (!getYUVOffsets(width, height, targetFormat,
+                       &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
+                       &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
+                       &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes)) {
+        return false;
+    }
+
+    if (targetFormat == GfxstreamFormat::P010) {
+        int glesMajor = 0;
+        int glesMinor = 0;
+        get_gfxstream_gles_version(&glesMajor, &glesMinor);
+        mHasGlsl3Support = glesMajor >= 3;
+        if (!mHasGlsl3Support) {
+            // TODO: perhaps fallback to just software conversion.
+            return false;
+        }
+    }
+
     saveGLState();
     const bool needToUpdateConversionShader = checkAndUpdateColorAspectsChanged(metadata);
+    const bool dimensionsChanged = pixels && (width != mWidth || height != mHeight);
 
-    if (pixels && (width != mWidth || height != mHeight)) {
+    if (dimensionsChanged || uploadFormatChanged) {
         reset();
     }
 
-    bool uploadFormatChanged = !mTexturesSwapped && pixels && (format != mFormat);
-    bool initNeeded = (mProgram == 0) || uploadFormatChanged || needToUpdateConversionShader;
-
-    if (initNeeded) {
-        if (uploadFormatChanged) {
-            mFormat = format;
-            reset();
-        }
-        init(width, height, mFormat);
+    const bool initNeeded = (mProgram == 0) || uploadFormatChanged || needToUpdateConversionShader;
+    if (initNeeded && !init(width, height, targetFormat)) {
+        restoreGLState();
+        return false;
     }
-
-    if (mFormat == GfxstreamFormat::P010 && !mHasGlsl3Support) {
-        // TODO: perhaps fallback to just software conversion.
-        return;
-    }
-
-    uint32_t yWidth = 0, yHeight = 0, yOffsetBytes, yStridePixels = 0, yStrideBytes;
-    uint32_t uWidth = 0, uHeight = 0, uOffsetBytes, uStridePixels = 0, uStrideBytes;
-    uint32_t vWidth = 0, vHeight = 0, vOffsetBytes, vStridePixels = 0, vStrideBytes;
-    getYUVOffsets(width, height, mFormat,
-                  &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
-                  &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
-                  &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes);
 
     s_gles2.glViewport(x, y, width, height);
 
-    updateCutoffs(static_cast<float>(yWidth),
-                  static_cast<float>(yStridePixels),
-                  static_cast<float>(uWidth),
-                  static_cast<float>(uStridePixels));
+    if (!updateCutoffs(static_cast<float>(yWidth),
+                       static_cast<float>(yStridePixels),
+                       static_cast<float>(uWidth),
+                       static_cast<float>(uStridePixels))) {
+        restoreGLState();
+        return false;
+    }
 
     if (pixels) {
         subUpdateYUVGLTex(GL_TEXTURE0, mTextureY, x, y, yStridePixels, yHeight, mFormat, YuvPlane::Y, pixels + yOffsetBytes);
@@ -910,11 +1017,6 @@ void YUVConverter::drawConvertFromFormat(GfxstreamFormat format, int x, int y, i
             subUpdateYUVGLTex(GL_TEXTURE1, mTextureU, x, y, uStridePixels, uHeight, mFormat, YuvPlane::U, pixels + uOffsetBytes);
             subUpdateYUVGLTex(GL_TEXTURE2, mTextureV, x, y, vStridePixels, vHeight, mFormat, YuvPlane::V, pixels + vOffsetBytes);
         }
-    } else {
-        // special case: draw from texture, only support NV12 for now
-        // as cuvid's native format is NV12.
-        // TODO: add more formats if there are such needs in the future.
-        assert(mFormat == GfxstreamFormat::NV12);
     }
 
     s_gles2.glActiveTexture(GL_TEXTURE0);
@@ -938,24 +1040,26 @@ void YUVConverter::drawConvertFromFormat(GfxstreamFormat format, int x, int y, i
                         mUVWidthCutoff);
 
     restoreGLState();
+    return true;
 }
 
-void YUVConverter::updateCutoffs(float yWidth, float yStridePixels,
+bool YUVConverter::updateCutoffs(float yWidth, float yStridePixels,
                                  float uvWidth, float uvStridePixels) {
     switch (mFormat) {
         case GfxstreamFormat::YV12:
         case GfxstreamFormat::YV21:
             mYWidthCutoff = yWidth / yStridePixels;
             mUVWidthCutoff = uvWidth / uvStridePixels;
-            break;
+            return true;
         case GfxstreamFormat::NV12:
         case GfxstreamFormat::NV21:
         case GfxstreamFormat::P010:
             mYWidthCutoff = 1.0f;
             mUVWidthCutoff = 1.0f;
-            break;
+            return true;
         default:
-            GFXSTREAM_FATAL("Input not a YUV format!");
+            GFXSTREAM_ERROR("Input not a YUV format: 0x%x", static_cast<uint32_t>(mFormat));
+            return false;
     }
 }
 
@@ -964,12 +1068,8 @@ void YUVConverter::reset() {
     if (mQuadVertexBuffer) s_gles2.glDeleteBuffers(1, &mQuadVertexBuffer);
     if (mProgram) s_gles2.glDeleteProgram(mProgram);
     if (mTextureY) s_gles2.glDeleteTextures(1, &mTextureY);
-    if (IsInterleavedChromaYuvFormat(mFormat)) {
-        if (mTextureU) s_gles2.glDeleteTextures(1, &mTextureU);
-    } else {
-        if (mTextureU) s_gles2.glDeleteTextures(1, &mTextureU);
-        if (mTextureV) s_gles2.glDeleteTextures(1, &mTextureV);
-    }
+    if (mTextureU) s_gles2.glDeleteTextures(1, &mTextureU);
+    if (mTextureV && mTextureV != mTextureU) s_gles2.glDeleteTextures(1, &mTextureV);
     mQuadIndexBuffer = 0;
     mQuadVertexBuffer = 0;
     mProgram = 0;

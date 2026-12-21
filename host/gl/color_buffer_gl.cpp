@@ -763,9 +763,7 @@ bool ColorBufferGl::readPixelsYUVCached(int x, int y, int width, int height, voi
         return false;
     }
 
-    m_yuv_converter->readPixels((uint8_t*)pixels, pixels_size);
-
-    return true;
+    return m_yuv_converter->readPixels((uint8_t*)pixels, pixels_size);
 }
 
 void ColorBufferGl::reformat(GfxstreamFormat format) {
@@ -808,14 +806,22 @@ void ColorBufferGl::reformat(GfxstreamFormat format) {
     m_numBytes = formatOpenglParams.bpp * m_width * m_height;
 }
 
-void ColorBufferGl::swapYUVTextures(GfxstreamFormat format, uint32_t* textures) {
-    if (format == GfxstreamFormat::NV12) {
-        m_yuv_converter->swapTextures(format, textures);
-        return;
+bool ColorBufferGl::swapYUVTextures(GfxstreamFormat format, uint32_t* textures) {
+    if (!textures) {
+        GFXSTREAM_ERROR("ColorBufferGl::swapYUVTextures: null textures.");
+        return false;
     }
-
-    const std::string formatString = ToString(format);
-    GFXSTREAM_ERROR("Unsupported format %s", formatString.c_str());
+    if (!m_yuv_converter || format != GfxstreamFormat::NV12) {
+        const std::string formatString = ToString(format);
+        GFXSTREAM_ERROR("Unsupported format %s", formatString.c_str());
+        return false;
+    }
+    RecursiveScopedContextBind context(m_helper);
+    if (!context.isOk()) {
+        return false;
+    }
+    m_yuv_converter->swapTextures(format, textures);
+    return true;
 }
 
 bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
@@ -836,6 +842,12 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
     }
 
     if (isYuvColorBuffer) {
+        if (!m_yuv_converter) {
+            const std::string formatString = ToString(m_format);
+            GFXSTREAM_ERROR("ColorBufferGl::subUpdate missing YUVConverter for %s.",
+                            formatString.c_str());
+            return false;
+        }
         // This FBO will convert the YUV frame to RGB and render it to |m_tex|.
         bindFbo(&m_yuv_conversion_fbo, m_tex, m_needFboReattach);
 
@@ -849,12 +861,16 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
         //
         // tests which seem to sometimes upload RGB data and sometimes upload
         // YUV data.
-        m_yuv_converter->drawConvertFromFormat(m_format, x, y, width, height, (char*)pixels, metadata);
+        const bool converted = m_yuv_converter->drawConvertFromFormat(
+            m_format, x, y, width, height, (char*)pixels, metadata);
 
         unbindFbo();
 
         // |m_tex| still needs to be bound afterwards
         s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
+        if (!converted) {
+            return false;
+        }
     } else {
         auto formatOpenglParamsOpt = GetFormatOpenglParameters(pixelsFormat);
         if (!formatOpenglParamsOpt) {
@@ -881,6 +897,14 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
 
 bool ColorBufferGl::replaceContents(const void* newContents, size_t numBytes) {
     const size_t needed = m_yuv_converter ? m_yuv_converter->getDataSize() : m_numBytes;
+    if (m_yuv_converter && needed == 0 && m_width > 0 && m_height > 0) {
+        const std::string formatString = ToString(m_format);
+        GFXSTREAM_ERROR(
+            "ColorBufferGl::replaceContents failed for ColorBuffer:%d (%ux%u, %s): unsupported "
+            "YUV format.",
+            mHndl, m_width, m_height, formatString.c_str());
+        return false;
+    }
     if (numBytes < needed) {
         const std::string formatString = ToString(m_format);
         GFXSTREAM_ERROR(
@@ -896,6 +920,9 @@ bool ColorBufferGl::readContents(std::vector<uint8_t>* outContents) {
     if (m_yuv_converter) {
         // common code path for vk & gles
         size_t needed = m_yuv_converter->getDataSize();
+        if (needed == 0 && m_width > 0 && m_height > 0) {
+            return false;
+        }
         outContents->resize(needed);
         return readPixelsYUVCached(0, 0, 0, 0, outContents->data(), outContents->size());
     } else {
@@ -1228,7 +1255,12 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::onLoad(gfxstream::Stream* stream,
     HandleType hndl = static_cast<HandleType>(stream->getBe32());
     GLuint width = static_cast<GLuint>(stream->getBe32());
     GLuint height = static_cast<GLuint>(stream->getBe32());
-    GfxstreamFormat format = static_cast<GfxstreamFormat>(stream->getBe32());
+    const uint32_t rawFormat = stream->getBe32();
+    if (!IsValidGfxstreamFormat(rawFormat)) {
+        GFXSTREAM_ERROR("ColorBufferGl::onLoad failed: invalid format 0x%x.", rawFormat);
+        return nullptr;
+    }
+    GfxstreamFormat format = static_cast<GfxstreamFormat>(rawFormat);
 
     EGLImageKHR eglImage = reinterpret_cast<EGLImageKHR>(stream->getBe32());
     EGLImageKHR blitEGLImage = reinterpret_cast<EGLImageKHR>(stream->getBe32());

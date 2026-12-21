@@ -342,6 +342,7 @@ inline bool IsYuvFormat(GfxstreamFormat format) {
         case GfxstreamFormat::UNKNOWN:
             return false;
     }
+    return false;
 }
 
 inline bool IsInterleavedChromaYuvFormat(GfxstreamFormat format) {
@@ -380,6 +381,7 @@ inline bool IsInterleavedChromaYuvFormat(GfxstreamFormat format) {
         case GfxstreamFormat::A8_UNORM:
             return false;
     }
+    return false;
 }
 
 enum class YuvChromaOrdering {
@@ -425,6 +427,7 @@ inline std::optional<YuvChromaOrdering> GetYuvChromaOrdering(GfxstreamFormat for
         case GfxstreamFormat::A8_UNORM:
             return std::nullopt;
     }
+    return std::nullopt;
 }
 
 enum class YuvPlane {
@@ -500,6 +503,7 @@ inline std::string ToString(GfxstreamFormat format) {
         case GfxstreamFormat::A8_UNORM:
             return "A8_UNORM";
     }
+    return "UNKNOWN";
 }
 
 inline std::optional<uint32_t> GetBpp(GfxstreamFormat format) {
@@ -566,6 +570,7 @@ inline std::optional<uint32_t> GetBpp(GfxstreamFormat format) {
         case GfxstreamFormat::A8_UNORM:
             return 1;
     }
+    return std::nullopt;
 }
 
 inline std::optional<GfxstreamFormat> GetGfxstreamFormatFromDrmFormat(uint32_t drm_fourcc) {

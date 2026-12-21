@@ -124,7 +124,7 @@ class ColorBufferGl {
                              void* pixels,
                              uint32_t pixels_size);
 
-    void swapYUVTextures(GfxstreamFormat texture_type, GLuint* textures);
+    bool swapYUVTextures(GfxstreamFormat texture_type, GLuint* textures);
 
     // Update the ColorBufferGl instance's pixel values from host memory.
     // |p_format / p_type| are the desired OpenGL color buffer format

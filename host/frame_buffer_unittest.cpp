@@ -42,6 +42,7 @@
 #include "common/gles_pointer.h"
 #include "host/gl/gles2_dec/gles2_opcodes.h"
 #undef OP_last
+#include "host/gl/context_helper.h"
 #include "host/gl/emulated_egl_fence_sync.h"
 #include "host/gl/emulation_gl.h"
 #include "host/gl/yuv_converter.h"
@@ -392,6 +393,75 @@ TEST_F(FrameBufferTest, ColorBufferGlReplaceContentsRejectsUndersizedBuffer) {
 
     std::vector<uint8_t> fullBuf(yv12NeededBytes, 0);
     EXPECT_TRUE(yv12Cb->replaceContents(fullBuf.data(), fullBuf.size()));
+}
+
+TEST_F(FrameBufferTest, YuvConverterHandlesNv21AndRejectsUnsupportedFormats) {
+    // NV21 (0x18) is supported end-to-end by YUVConverter (packed 4:2:0, 1.5 bytes/pixel).
+    gl::YUVConverter nv21Converter(16, 16, GfxstreamFormat::NV21);
+    EXPECT_EQ(nv21Converter.getDataSize(), 16u * 16u * 3u / 2u);
+
+    // Unsupported formats (e.g. out-of-range enum or P210, which is not yet wired into
+    // YUVConverter::getYUVOffsets) must fail cleanly without aborting or triggering UB.
+    const GfxstreamFormat unsupportedFormats[] = {
+        GfxstreamFormat::P210,
+        static_cast<GfxstreamFormat>(0xFF),
+    };
+    EXPECT_FALSE(IsYuvFormat(static_cast<GfxstreamFormat>(0xFF)));
+    EXPECT_FALSE(IsInterleavedChromaYuvFormat(static_cast<GfxstreamFormat>(0xFF)));
+    EXPECT_EQ(ToString(static_cast<GfxstreamFormat>(0xFF)), "UNKNOWN");
+    for (GfxstreamFormat format : unsupportedFormats) {
+        gl::YUVConverter converter(16, 16, format);
+        EXPECT_EQ(converter.getDataSize(), 0u);
+        std::vector<uint8_t> buf(16 * 16 * 4, 0);
+        EXPECT_FALSE(converter.readPixels(buf.data(), buf.size()));
+    }
+
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    // Valid-to-invalid transition on an initialized YUVConverter must fail without
+    // corrupting its format/state or breaking subsequent valid conversions.
+    {
+        gl::RecursiveScopedContextBind context(
+            mFb->getEmulationGl()->getPbufferSurfaceContextHelper());
+        ASSERT_TRUE(context.isOk());
+        gl::YUVConverter conv(16, 16, GfxstreamFormat::YV12);
+        const uint32_t expectedSize = conv.getDataSize();
+        ASSERT_GT(expectedSize, 0u);
+        std::vector<char> yv12Chars(expectedSize, 0x40);
+        std::vector<char> p210Chars(16 * 16 * 4, 0x20);
+        ASSERT_TRUE(conv.drawConvertFromFormat(
+            GfxstreamFormat::YV12, 0, 0, 16, 16, yv12Chars.data()));
+        EXPECT_FALSE(conv.drawConvertFromFormat(
+            GfxstreamFormat::P210, 0, 0, 16, 16, p210Chars.data()));
+        EXPECT_EQ(conv.getDataSize(), expectedSize);
+        EXPECT_TRUE(conv.drawConvertFromFormat(
+            GfxstreamFormat::YV12, 0, 0, 16, 16, yv12Chars.data()));
+    }
+
+    // Verify ColorBufferGl accepts YV12/NV21 and rejects unsupported P210 without aborting.
+    auto yv12Cb = mFb->getEmulationGl()->createColorBuffer(
+        16, 16, GfxstreamFormat::YV12, /*handle=*/1002);
+    ASSERT_NE(nullptr, yv12Cb);
+    gl::YUVConverter yv12Converter(16, 16, GfxstreamFormat::YV12);
+    std::vector<uint8_t> yv12Buf(yv12Converter.getDataSize(), 0x40);
+    EXPECT_TRUE(yv12Cb->replaceContents(yv12Buf.data(), yv12Buf.size()));
+
+    auto p210Cb = mFb->getEmulationGl()->createColorBuffer(
+        16, 16, GfxstreamFormat::P210, /*handle=*/1003);
+    ASSERT_NE(nullptr, p210Cb);
+    std::vector<uint8_t> buf(16 * 16 * 4, 0);
+    EXPECT_FALSE(p210Cb->replaceContents(buf.data(), buf.size()));
+    EXPECT_FALSE(p210Cb->subUpdate(0, 0, 16, 16, GfxstreamFormat::P210, buf.data()));
+    std::vector<uint8_t> out;
+    EXPECT_FALSE(p210Cb->readContents(&out));
+
+    auto nv21Cb = mFb->getEmulationGl()->createColorBuffer(
+        16, 16, GfxstreamFormat::NV21, /*handle=*/1004);
+    ASSERT_NE(nullptr, nv21Cb);
+    std::vector<uint8_t> nv21Buf(16 * 16 * 3 / 2, 0x80);
+    EXPECT_TRUE(nv21Cb->replaceContents(nv21Buf.data(), nv21Buf.size()));
 }
 
 TEST_F(FrameBufferTest, CreateOpenUpdateCloseColorBuffer_RGB888ReadAsRGBA) {
