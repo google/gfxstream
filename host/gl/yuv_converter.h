@@ -60,13 +60,13 @@ class YUVConverter {
     // the host color buffer
     // (rcUpdateColorBuffer)
     void drawConvert(int x, int y, int width, int height, const char* pixels);
-    void drawConvertFromFormat(GfxstreamFormat format, int x, int y, int width, int height,
+    bool drawConvertFromFormat(GfxstreamFormat format, int x, int y, int width, int height,
                                const char* pixels, void* metadata = nullptr);
 
     uint32_t getDataSize();
     // read YUV data into pixels, exactly pixels_size bytes;
-    // if size mismatches, will read nothing.
-    void readPixels(uint8_t* pixels, uint32_t pixels_size);
+    // if size mismatches or format is unsupported, returns false and reads nothing.
+    bool readPixels(uint8_t* pixels, uint32_t pixels_size);
 
     void swapTextures(GfxstreamFormat format, GLuint* textures, void* metadata = nullptr);
 
@@ -78,14 +78,14 @@ class YUVConverter {
                                YuvPlane plane,
                                GLuint* outTextureName);
 private:
-    void init(int w, int h, GfxstreamFormat format);
+    bool init(int w, int h, GfxstreamFormat format);
     void reset();
 
     void createYUVGLShader();
     void createYUVGLFullscreenQuad();
 
     // For dealing with n-pixel-aligned buffers
-    void updateCutoffs(float yWidth, float yStridePixels,
+    bool updateCutoffs(float yWidth, float yStridePixels,
                        float uvWidth, float uvStridePixels);
 
     int mWidth = 0;
