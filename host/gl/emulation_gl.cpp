@@ -1777,11 +1777,13 @@ void EmulationGl::swapTexturesAndUpdateColorBuffer(IColorBuffer* colorBuffer, ui
         return;
     }
 
-    colorBufferGl->swapYUVTextures(texturesFormat, textures);
-    colorBufferGl->subUpdate(0, 0, colorBuffer->getWidth(), colorBuffer->getHeight(),
-                             texturesFormat, nullptr);
-
-    colorBuffer->flushFromBackend(Backend::GL);
+    if (!colorBufferGl->swapYUVTextures(texturesFormat, textures)) {
+        return;
+    }
+    if (colorBufferGl->subUpdate(0, 0, colorBuffer->getWidth(), colorBuffer->getHeight(),
+                                 texturesFormat, nullptr)) {
+        colorBuffer->flushFromBackend(Backend::GL);
+    }
 }
 
 }  // namespace gl
