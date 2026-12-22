@@ -928,6 +928,7 @@ struct DescriptorSetInfo {
     VkDevice device;
     VkDescriptorPool pool;
     VkDescriptorSetLayout unboxedLayout = 0;
+    uint64_t generation = 0;
     bool hasUpdateAfterBind = false;
     bool hasUpdateAfterBindStorageImage = false;
     std::vector<std::unordered_map<uint32_t, DescriptorWrite>> allWrites;
@@ -957,11 +958,14 @@ struct PipelineCacheInfo {
 struct PipelineLayoutInfo {
     VkDevice device;
     Boxed<VkPipelineLayout> boxed;
+    uint64_t generation = 0;
 };
 
 struct PipelineInfo {
     VkDevice device;
     Boxed<VkPipeline> boxed;
+    VkPipelineBindPoint bindPoint = VK_PIPELINE_BIND_POINT_MAX_ENUM;
+    uint64_t generation = 0;
 };
 
 struct RenderPassInfo {
@@ -1062,9 +1066,12 @@ struct CommandBufferInfo {
     // Most recently bound compute pipeline and descriptor sets. We save it here so that we can
     // restore it after doing emulated texture decompression.
     VkPipeline computePipeline = VK_NULL_HANDLE;
+    uint64_t computePipelineGeneration = 0;
     uint32_t firstSet = 0;
     VkPipelineLayout descriptorLayout = VK_NULL_HANDLE;
+    uint64_t descriptorLayoutGeneration = 0;
     std::vector<VkDescriptorSet> currentDescriptorSets;
+    std::vector<uint64_t> currentDescriptorSetGenerations;
     std::unordered_set<VkDescriptorSet> allDescriptorSets;
     std::vector<uint32_t> dynamicOffsets;
     std::unordered_set<HandleType> acquiredColorBuffers;
@@ -1087,16 +1094,27 @@ struct CommandBufferInfo {
     std::unordered_set<VkEvent> eventsSet;
     std::unordered_set<VkEvent> eventsReset;
 
+    void clearComputePipelineBinding() {
+        computePipeline = VK_NULL_HANDLE;
+        computePipelineGeneration = 0;
+    }
+
+    void clearComputeDescriptorBindings() {
+        firstSet = 0;
+        descriptorLayout = VK_NULL_HANDLE;
+        descriptorLayoutGeneration = 0;
+        currentDescriptorSets.clear();
+        currentDescriptorSetGenerations.clear();
+        dynamicOffsets.clear();
+    }
+
     void reset() {
         subCmds.clear();
         inRenderPassContinue = false;
         hasBoundUpdateAfterBindStorageImage = false;
-        computePipeline = VK_NULL_HANDLE;
-        firstSet = 0;
-        descriptorLayout = VK_NULL_HANDLE;
-        currentDescriptorSets.clear();
+        clearComputePipelineBinding();
+        clearComputeDescriptorBindings();
         allDescriptorSets.clear();
-        dynamicOffsets.clear();
         acquiredColorBuffers.clear();
         releasedColorBuffers.clear();
         renderedShadowImages.clear();

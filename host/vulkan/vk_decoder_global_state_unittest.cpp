@@ -7686,6 +7686,952 @@ TEST_F(VkDecoderGlobalStateCmdBindDescriptorSetsTest,
                         /*dynamicOffset=*/128);
 }
 
+class VkDecoderGlobalStateComputeRebindLifetimeTest : public ::testing::Test {
+   protected:
+    struct RecordedPipelineBind {
+        VkPipelineBindPoint bindPoint = VK_PIPELINE_BIND_POINT_MAX_ENUM;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
+
+    struct RecordedDescriptorBind {
+        VkPipelineBindPoint bindPoint = VK_PIPELINE_BIND_POINT_MAX_ENUM;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        uint32_t firstSet = 0;
+        std::vector<VkDescriptorSet> sets;
+        std::vector<uint32_t> dynamicOffsets;
+    };
+
+    enum class DecompressionTrigger {
+        kPipelineBarrier,
+        kPipelineBarrier2,
+        kWaitEvents,
+    };
+
+    struct TestEnv {
+        uint64_t baselineHandles = 0;
+        RecordingGlobalState globalState;
+        std::unique_ptr<VkEmulation> vkEmu;
+        VkDecoderGlobalState* state = nullptr;
+        std::optional<RenderThreadInfoVk> threadInfo;
+        gfxstream::base::BumpPool pool;
+        VkInstance boxedInstance = VK_NULL_HANDLE;
+        VkDevice boxedDevice = VK_NULL_HANDLE;
+        VulkanDispatch* deviceVk = nullptr;
+        VkImage unboxedEtc2Img = VK_NULL_HANDLE;
+        VkCommandBuffer boxedCmdBuf = VK_NULL_HANDLE;
+        VkCommandBuffer unboxedCmdBuf = VK_NULL_HANDLE;
+        VkEvent unboxedEvent = VK_NULL_HANDLE;
+        VkDescriptorSetLayout unboxedSetLayout = VK_NULL_HANDLE;
+        VkShaderModule unboxedShader = VK_NULL_HANDLE;
+
+        ~TestEnv() {
+            if (state && boxedDevice != VK_NULL_HANDLE) {
+                state->on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                          nullptr);
+            }
+            if (state && boxedInstance != VK_NULL_HANDLE) {
+                state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle, boxedInstance,
+                                            nullptr);
+            }
+            threadInfo.reset();
+            if (state) {
+                VkDecoderGlobalState::reset();
+                EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+            }
+        }
+    };
+
+    static inline std::mutex sRecordMutex;
+    static inline std::vector<RecordedPipelineBind> sPipelineBinds;
+    static inline std::vector<RecordedDescriptorBind> sDescriptorBinds;
+
+    void initEnv(TestEnv& env) {
+        ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+            << "Failed to configure graphics test environment";
+        VulkanDispatch* globalVk =
+            vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+        ASSERT_NE(globalVk, nullptr);
+
+        env.baselineHandles = sBoxedHandleManager.getHandlesCount();
+
+        gfxstream::host::FeatureSet features;
+        features.GlDirectMem.setEnabled(true);
+        features.VulkanEtc2Emulation.setEnabled(true);
+        gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+        env.vkEmu = VkEmulation::create(globalVk, &env.globalState, features);
+        ASSERT_NE(env.vkEmu, nullptr);
+
+        VkDecoderGlobalState::initialize(env.vkEmu.get());
+        env.state = VkDecoderGlobalState::get();
+        ASSERT_NE(env.state, nullptr);
+        env.threadInfo.emplace();
+        env.threadInfo->ctx_id = 1;
+
+        const VkApplicationInfo appInfo = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "ComputeRebindLifetimeTest",
+            .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+            .pEngineName = "gfxstream",
+            .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+            .apiVersion = VK_API_VERSION_1_3,
+        };
+        const VkInstanceCreateInfo instanceCi = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &appInfo,
+        };
+        ASSERT_EQ(VK_SUCCESS,
+                  env.state->on_vkCreateInstance(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                 &instanceCi, nullptr, &env.boxedInstance));
+
+        uint32_t physDevCount = 0;
+        ASSERT_EQ(VK_SUCCESS, env.state->on_vkEnumeratePhysicalDevices(
+                                  &env.pool, kInvalidSnapshotApiCallHandle, env.boxedInstance,
+                                  &physDevCount, nullptr));
+        ASSERT_GT(physDevCount, 0u);
+        std::vector<VkPhysicalDevice> physDevs(physDevCount, VK_NULL_HANDLE);
+        ASSERT_EQ(VK_SUCCESS, env.state->on_vkEnumeratePhysicalDevices(
+                                  &env.pool, kInvalidSnapshotApiCallHandle, env.boxedInstance,
+                                  &physDevCount, physDevs.data()));
+
+        VulkanDispatch* instanceVk = dispatch_VkInstance(Boxed<VkInstance>(env.boxedInstance));
+        ASSERT_NE(instanceVk, nullptr);
+        static PFN_vkGetPhysicalDeviceFeatures sRealGetFeatures = nullptr;
+        sRealGetFeatures = instanceVk->vkGetPhysicalDeviceFeatures;
+        instanceVk->vkGetPhysicalDeviceFeatures = [](VkPhysicalDevice pd,
+                                                     VkPhysicalDeviceFeatures* pFeatures) {
+            if (sRealGetFeatures) {
+                sRealGetFeatures(pd, pFeatures);
+            } else {
+                *pFeatures = {};
+            }
+            pFeatures->textureCompressionETC2 = VK_FALSE;
+        };
+
+        const float queuePriority = 1.0f;
+        const VkDeviceQueueCreateInfo queueCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = 0,
+            .queueCount = 1,
+            .pQueuePriorities = &queuePriority,
+        };
+        const VkDeviceCreateInfo deviceCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount = 1,
+            .pQueueCreateInfos = &queueCi,
+        };
+        ASSERT_EQ(VK_SUCCESS,
+                  env.state->on_vkCreateDevice(&env.pool, kInvalidSnapshotApiCallHandle,
+                                               physDevs[0], &deviceCi, nullptr, &env.boxedDevice));
+
+        env.deviceVk = dispatch_VkDevice(Boxed<VkDevice>(env.boxedDevice));
+        ASSERT_NE(env.deviceVk, nullptr);
+        {
+            std::lock_guard<std::mutex> lock(sRecordMutex);
+            sPipelineBinds.clear();
+            sDescriptorBinds.clear();
+        }
+        env.deviceVk->vkCmdBindPipeline = [](VkCommandBuffer, VkPipelineBindPoint bindPoint,
+                                             VkPipeline pipeline) {
+            std::lock_guard<std::mutex> lock(sRecordMutex);
+            sPipelineBinds.push_back({bindPoint, pipeline});
+        };
+        env.deviceVk->vkCmdBindDescriptorSets =
+            [](VkCommandBuffer, VkPipelineBindPoint bindPoint, VkPipelineLayout layout,
+               uint32_t firstSet, uint32_t descriptorSetCount,
+               const VkDescriptorSet* pDescriptorSets, uint32_t dynamicOffsetCount,
+               const uint32_t* pDynamicOffsets) {
+                RecordedDescriptorBind rec;
+                rec.bindPoint = bindPoint;
+                rec.layout = layout;
+                rec.firstSet = firstSet;
+                rec.sets.assign(pDescriptorSets, pDescriptorSets + descriptorSetCount);
+                rec.dynamicOffsets.assign(pDynamicOffsets, pDynamicOffsets + dynamicOffsetCount);
+                std::lock_guard<std::mutex> lock(sRecordMutex);
+                sDescriptorBinds.push_back(std::move(rec));
+            };
+        env.deviceVk->vkCmdPipelineBarrier =
+            [](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+               uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t,
+               const VkImageMemoryBarrier*) {};
+        env.deviceVk->vkCmdPipelineBarrier2 = [](VkCommandBuffer, const VkDependencyInfo*) {};
+        env.deviceVk->vkCmdPipelineBarrier2KHR = [](VkCommandBuffer, const VkDependencyInfo*) {};
+        env.deviceVk->vkCmdWaitEvents =
+            [](VkCommandBuffer, uint32_t, const VkEvent*, VkPipelineStageFlags,
+               VkPipelineStageFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
+               const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*) {};
+        env.deviceVk->vkCmdDispatch = [](VkCommandBuffer, uint32_t, uint32_t, uint32_t) {};
+
+        VkImageCreateInfo etc2Ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+            .extent = {4, 4, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        VkImage boxedEtc2Img = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS,
+                  env.state->on_vkCreateImage(&env.pool, kInvalidSnapshotApiCallHandle,
+                                              env.boxedDevice, &etc2Ci, nullptr, &boxedEtc2Img));
+        env.unboxedEtc2Img = unbox_VkImage(Boxed<VkImage>(boxedEtc2Img));
+        VkMemoryRequirements etc2MemReqs = {};
+        env.state->on_vkGetImageMemoryRequirements(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                   env.boxedDevice, env.unboxedEtc2Img,
+                                                   &etc2MemReqs);
+        uint32_t etc2MemTypeIdx = UINT32_MAX;
+        for (uint32_t i = 0; i < VK_MAX_MEMORY_TYPES; ++i) {
+            if (etc2MemReqs.memoryTypeBits & (1u << i)) {
+                etc2MemTypeIdx = i;
+                break;
+            }
+        }
+        ASSERT_NE(UINT32_MAX, etc2MemTypeIdx);
+        VkMemoryAllocateInfo etc2MemAi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = etc2MemReqs.size,
+            .memoryTypeIndex = etc2MemTypeIdx,
+        };
+        VkDeviceMemory boxedEtc2Mem = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS, env.state->on_vkAllocateMemory(
+                                  &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                  &etc2MemAi, nullptr, &boxedEtc2Mem));
+        ASSERT_EQ(VK_SUCCESS,
+                  env.state->on_vkBindImageMemory(
+                      &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice, env.unboxedEtc2Img,
+                      unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedEtc2Mem)), 0));
+
+        VkDescriptorSetLayoutBinding binding = {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        };
+        VkDescriptorSetLayoutCreateInfo setLayoutCi = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1,
+            .pBindings = &binding,
+        };
+        VkDescriptorSetLayout boxedSetLayout = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreateDescriptorSetLayout(
+                                  &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                  &setLayoutCi, nullptr, &boxedSetLayout));
+        env.unboxedSetLayout =
+            unbox_VkDescriptorSetLayout(Boxed<VkDescriptorSetLayout>(boxedSetLayout));
+
+        VkShaderModuleCreateInfo shaderCi = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(kEmptyComputeShader),
+            .pCode = kEmptyComputeShader,
+        };
+        VkShaderModule boxedShader = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreateShaderModule(
+                                  &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                  &shaderCi, nullptr, &boxedShader));
+        env.unboxedShader = unbox_VkShaderModule(Boxed<VkShaderModule>(boxedShader));
+
+        VkCommandPoolCreateInfo cmdPoolCi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .queueFamilyIndex = 0,
+        };
+        VkCommandPool boxedCmdPool = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreateCommandPool(
+                                  &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                  &cmdPoolCi, nullptr, &boxedCmdPool));
+        VkCommandBufferAllocateInfo cmdBufAi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = unbox_VkCommandPool(Boxed<VkCommandPool>(boxedCmdPool)),
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+        ASSERT_EQ(VK_SUCCESS, env.state->on_vkAllocateCommandBuffers(
+                                  &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                  &cmdBufAi, &env.boxedCmdBuf));
+        env.unboxedCmdBuf = unbox_VkCommandBuffer(Boxed<VkCommandBuffer>(env.boxedCmdBuf));
+
+        VkEventCreateInfo eventCi = {
+            .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,
+        };
+        VkEvent boxedEvent = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS,
+                  env.state->on_vkCreateEvent(&env.pool, kInvalidSnapshotApiCallHandle,
+                                              env.boxedDevice, &eventCi, nullptr, &boxedEvent));
+        env.unboxedEvent = unbox_VkEvent(Boxed<VkEvent>(boxedEvent));
+    }
+
+    static void triggerDecompression(TestEnv& env, DecompressionTrigger trigger) {
+        if (trigger == DecompressionTrigger::kPipelineBarrier) {
+            VkImageMemoryBarrier barrier = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = env.unboxedEtc2Img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            env.state->on_vkCmdPipelineBarrier(&env.pool, kInvalidSnapshotApiCallHandle,
+                                               env.boxedCmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
+                                               0, nullptr, 1, &barrier);
+        } else if (trigger == DecompressionTrigger::kPipelineBarrier2) {
+            VkImageMemoryBarrier2 barrier2 = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = env.unboxedEtc2Img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            VkDependencyInfo depInfo = {
+                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                .imageMemoryBarrierCount = 1,
+                .pImageMemoryBarriers = &barrier2,
+            };
+            env.state->on_vkCmdPipelineBarrier2(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                env.boxedCmdBuf, &depInfo);
+        } else {
+            VkImageMemoryBarrier barrier = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = env.unboxedEtc2Img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            env.state->on_vkCmdWaitEvents(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedCmdBuf,
+                                          1, &env.unboxedEvent, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, nullptr, 0,
+                                          nullptr, 1, &barrier);
+        }
+    }
+
+    static bool sawPipelineBind(VkPipeline pipeline) {
+        std::lock_guard<std::mutex> lock(sRecordMutex);
+        for (const auto& call : sPipelineBinds) {
+            if (call.pipeline == pipeline) return true;
+        }
+        return false;
+    }
+
+    static bool sawDescriptorBind(VkPipelineLayout layout, VkDescriptorSet set) {
+        std::lock_guard<std::mutex> lock(sRecordMutex);
+        for (const auto& call : sDescriptorBinds) {
+            if (layout != VK_NULL_HANDLE && call.layout == layout) return true;
+            if (set != VK_NULL_HANDLE &&
+                std::find(call.sets.begin(), call.sets.end(), set) != call.sets.end()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void clearRecordedBinds() {
+        std::lock_guard<std::mutex> lock(sRecordMutex);
+        sPipelineBinds.clear();
+        sDescriptorBinds.clear();
+    }
+};
+
+// Verifies that GPU decompression barriers (vkCmdPipelineBarrier, vkCmdPipelineBarrier2, and
+// vkCmdWaitEvents) skip replaying destroyed compute pipelines, freed/reset/destroyed descriptor
+// sets, and destroyed pipeline layouts while still restoring any remaining live bindings.
+TEST_F(VkDecoderGlobalStateComputeRebindLifetimeTest,
+       SkipsRebindForDestroyedPipelineDescriptorSetsAndLayout) {
+    TestEnv env;
+    ASSERT_NO_FATAL_FAILURE(initEnv(env));
+
+    // Prime ETC2 decompression pipeline/descriptor allocation so its internal host handles are
+    // already live and cannot alias freshly freed guest handles in allocator reuse.
+    triggerDecompression(env, DecompressionTrigger::kPipelineBarrier);
+
+    auto createLayout = [&]() -> std::pair<VkPipelineLayout, VkPipelineLayout> {
+        VkPipelineLayoutCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1,
+            .pSetLayouts = &env.unboxedSetLayout,
+        };
+        VkPipelineLayout boxed = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS,
+                  env.state->on_vkCreatePipelineLayout(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                       env.boxedDevice, &ci, nullptr, &boxed));
+        return {boxed, unbox_VkPipelineLayout(Boxed<VkPipelineLayout>(boxed))};
+    };
+
+    auto destroyLayout = [&](VkPipelineLayout boxed, VkPipelineLayout unboxed) {
+        env.state->on_vkDestroyPipelineLayout(&env.pool, kInvalidSnapshotApiCallHandle,
+                                              env.boxedDevice, unboxed, nullptr);
+        delete_VkPipelineLayout(Boxed<VkPipelineLayout>(boxed));
+    };
+
+    auto createComputePipeline = [&](VkPipelineLayout layout) -> std::pair<VkPipeline, VkPipeline> {
+        VkComputePipelineCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = env.unboxedShader,
+                .pName = "main",
+            },
+            .layout = layout,
+        };
+        VkPipeline boxed = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS, env.state->on_vkCreateComputePipelines(
+                                  &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                  VK_NULL_HANDLE, 1, &ci, nullptr, &boxed));
+        return {boxed, unbox_VkPipeline(Boxed<VkPipeline>(boxed))};
+    };
+
+    auto destroyPipeline = [&](VkPipeline boxed, VkPipeline unboxed) {
+        env.state->on_vkDestroyPipeline(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                        unboxed, nullptr);
+        delete_VkPipeline(Boxed<VkPipeline>(boxed));
+    };
+
+    auto createDescPool = [&](uint32_t maxSets) -> std::pair<VkDescriptorPool, VkDescriptorPool> {
+        VkDescriptorPoolSize poolSize = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, maxSets};
+        VkDescriptorPoolCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            .maxSets = maxSets,
+            .poolSizeCount = 1,
+            .pPoolSizes = &poolSize,
+        };
+        VkDescriptorPool boxed = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS,
+                  env.state->on_vkCreateDescriptorPool(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                       env.boxedDevice, &ci, nullptr, &boxed));
+        return {boxed, unbox_VkDescriptorPool(Boxed<VkDescriptorPool>(boxed))};
+    };
+
+    auto destroyDescPool = [&](VkDescriptorPool boxed, VkDescriptorPool unboxed) {
+        env.state->on_vkDestroyDescriptorPool(&env.pool, kInvalidSnapshotApiCallHandle,
+                                              env.boxedDevice, unboxed, nullptr);
+        delete_VkDescriptorPool(Boxed<VkDescriptorPool>(boxed));
+    };
+
+    auto allocSet = [&](VkDescriptorPool descPool) -> VkDescriptorSet {
+        VkDescriptorSetAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = descPool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &env.unboxedSetLayout,
+        };
+        VkDescriptorSet boxed = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS,
+                  env.state->on_vkAllocateDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                         env.boxedDevice, &ai, &boxed));
+        return unbox_VkDescriptorSet(Boxed<VkDescriptorSet>(boxed));
+    };
+
+    for (DecompressionTrigger trigger :
+         {DecompressionTrigger::kPipelineBarrier, DecompressionTrigger::kPipelineBarrier2,
+          DecompressionTrigger::kWaitEvents}) {
+        // 1. Destroy pipeline while descriptor set and layout remain live:
+        //    pipeline must NOT be rebound, live descriptor set IS still rebound.
+        auto [boxedLayout, layout] = createLayout();
+        auto [boxedPipeline, pipeline] = createComputePipeline(layout);
+        auto [boxedDescPool, descPool] = createDescPool(2);
+        VkDescriptorSet ds0 = allocSet(descPool);
+        VkDescriptorSet ds1 = allocSet(descPool);
+
+        env.state->on_vkCmdBindPipeline(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedCmdBuf,
+                                        VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        VkDescriptorSet sets[2] = {ds0, ds1};
+        env.state->on_vkCmdBindDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle,
+                                              env.boxedCmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                              layout, 0, 2, sets, 0, nullptr);
+        destroyPipeline(boxedPipeline, pipeline);
+
+        clearRecordedBinds();
+        triggerDecompression(env, trigger);
+        EXPECT_EQ(1u, sPipelineBinds.size());
+        EXPECT_FALSE(sawPipelineBind(pipeline));
+        EXPECT_EQ(2u, sDescriptorBinds.size());
+        EXPECT_TRUE(sawDescriptorBind(layout, ds0));
+        EXPECT_TRUE(sawDescriptorBind(layout, ds1));
+
+        // 2. Bind fresh live pipeline, then free one descriptor set:
+        //    live pipeline IS rebound, descriptor sets must NOT be rebound.
+        auto [boxedLivePipeline, livePipeline] = createComputePipeline(layout);
+        env.state->on_vkCmdBindPipeline(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedCmdBuf,
+                                        VK_PIPELINE_BIND_POINT_COMPUTE, livePipeline);
+        ASSERT_EQ(VK_SUCCESS,
+                  env.state->on_vkFreeDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                     env.boxedDevice, descPool, 1, &ds1));
+
+        clearRecordedBinds();
+        triggerDecompression(env, trigger);
+        EXPECT_EQ(2u, sPipelineBinds.size());
+        EXPECT_TRUE(sawPipelineBind(livePipeline));
+        EXPECT_EQ(1u, sDescriptorBinds.size());
+        EXPECT_FALSE(sawDescriptorBind(layout, ds0));
+        EXPECT_FALSE(sawDescriptorBind(layout, ds1));
+
+        // 3. Re-bind remaining set ds0, then reset descriptor pool:
+        //    ds0 must NOT be rebound.
+        env.state->on_vkCmdBindDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle,
+                                              env.boxedCmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                              layout, 0, 1, &ds0, 0, nullptr);
+        ASSERT_EQ(VK_SUCCESS,
+                  env.state->on_vkResetDescriptorPool(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                      env.boxedDevice, descPool, 0));
+
+        clearRecordedBinds();
+        triggerDecompression(env, trigger);
+        EXPECT_EQ(2u, sPipelineBinds.size());
+        EXPECT_TRUE(sawPipelineBind(livePipeline));
+        EXPECT_EQ(1u, sDescriptorBinds.size());
+        EXPECT_FALSE(sawDescriptorBind(layout, ds0));
+
+        // 4. Allocate and bind a new set, then destroy the descriptor pool:
+        //    set must NOT be rebound.
+        VkDescriptorSet ds2 = allocSet(descPool);
+        env.state->on_vkCmdBindDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle,
+                                              env.boxedCmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                              layout, 0, 1, &ds2, 0, nullptr);
+        destroyDescPool(boxedDescPool, descPool);
+
+        clearRecordedBinds();
+        triggerDecompression(env, trigger);
+        EXPECT_EQ(2u, sPipelineBinds.size());
+        EXPECT_TRUE(sawPipelineBind(livePipeline));
+        EXPECT_EQ(1u, sDescriptorBinds.size());
+        EXPECT_FALSE(sawDescriptorBind(layout, ds2));
+
+        // 5. Allocate from a new pool and bind, then destroy the pipeline layout:
+        //    descriptor set bind must NOT replay destroyed layout.
+        auto [boxedDescPool2, descPool2] = createDescPool(1);
+        VkDescriptorSet ds3 = allocSet(descPool2);
+        env.state->on_vkCmdBindDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle,
+                                              env.boxedCmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                              layout, 0, 1, &ds3, 0, nullptr);
+        destroyLayout(boxedLayout, layout);
+
+        clearRecordedBinds();
+        triggerDecompression(env, trigger);
+        EXPECT_EQ(2u, sPipelineBinds.size());
+        EXPECT_TRUE(sawPipelineBind(livePipeline));
+        EXPECT_EQ(1u, sDescriptorBinds.size());
+        EXPECT_FALSE(sawDescriptorBind(layout, ds3));
+
+        destroyPipeline(boxedLivePipeline, livePipeline);
+        destroyDescPool(boxedDescPool2, descPool2);
+    }
+}
+
+// Verifies that allocator handle reuse (ABA) after destroying a compute pipeline, descriptor set,
+// or pipeline layout does not fool decompression restoration into rebinding the newly created
+// object (including a graphics pipeline reusing a freed compute pipeline handle).
+TEST_F(VkDecoderGlobalStateComputeRebindLifetimeTest, SkipsRebindWhenHandlesAreReusedAfterDestroy) {
+    TestEnv env;
+    ASSERT_NO_FATAL_FAILURE(initEnv(env));
+
+    // Prime ETC2 decompression pipeline initialization using real ICD dispatch before overriding
+    // pipeline/layout/descriptor-set allocation hooks to force handle value reuse (ABA).
+    triggerDecompression(env, DecompressionTrigger::kPipelineBarrier);
+
+    static const VkPipeline kReusedPipeline = reinterpret_cast<VkPipeline>(0x7777'0001ULL);
+    static const VkPipelineLayout kReusedLayout =
+        reinterpret_cast<VkPipelineLayout>(0x7777'0002ULL);
+    static const VkDescriptorSet kReusedSet = reinterpret_cast<VkDescriptorSet>(0x7777'0003ULL);
+
+    static PFN_vkDestroyPipeline sRealDestroyPipeline = nullptr;
+    static PFN_vkDestroyPipelineLayout sRealDestroyPipelineLayout = nullptr;
+    sRealDestroyPipeline = env.deviceVk->vkDestroyPipeline;
+    sRealDestroyPipelineLayout = env.deviceVk->vkDestroyPipelineLayout;
+
+    env.deviceVk->vkCreatePipelineLayout = [](VkDevice, const VkPipelineLayoutCreateInfo*,
+                                              const VkAllocationCallbacks*,
+                                              VkPipelineLayout* pLayout) -> VkResult {
+        *pLayout = kReusedLayout;
+        return VK_SUCCESS;
+    };
+    env.deviceVk->vkDestroyPipelineLayout = [](VkDevice dev, VkPipelineLayout layout,
+                                               const VkAllocationCallbacks* alloc) {
+        if (layout != kReusedLayout && sRealDestroyPipelineLayout) {
+            sRealDestroyPipelineLayout(dev, layout, alloc);
+        }
+    };
+    env.deviceVk->vkCreateComputePipelines =
+        [](VkDevice, VkPipelineCache, uint32_t count, const VkComputePipelineCreateInfo*,
+           const VkAllocationCallbacks*, VkPipeline* pPipelines) -> VkResult {
+        for (uint32_t i = 0; i < count; ++i) {
+            pPipelines[i] = kReusedPipeline;
+        }
+        return VK_SUCCESS;
+    };
+    env.deviceVk->vkCreateGraphicsPipelines =
+        [](VkDevice, VkPipelineCache, uint32_t count, const VkGraphicsPipelineCreateInfo*,
+           const VkAllocationCallbacks*, VkPipeline* pPipelines) -> VkResult {
+        for (uint32_t i = 0; i < count; ++i) {
+            pPipelines[i] = kReusedPipeline;
+        }
+        return VK_SUCCESS;
+    };
+    env.deviceVk->vkDestroyPipeline = [](VkDevice dev, VkPipeline pipeline,
+                                         const VkAllocationCallbacks* alloc) {
+        if (pipeline != kReusedPipeline && sRealDestroyPipeline) {
+            sRealDestroyPipeline(dev, pipeline, alloc);
+        }
+    };
+    env.deviceVk->vkAllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo* ai,
+                                                VkDescriptorSet* pSets) -> VkResult {
+        for (uint32_t i = 0; i < ai->descriptorSetCount; ++i) {
+            pSets[i] = kReusedSet;
+        }
+        return VK_SUCCESS;
+    };
+    env.deviceVk->vkFreeDescriptorSets = [](VkDevice, VkDescriptorPool, uint32_t,
+                                            const VkDescriptorSet*) -> VkResult {
+        return VK_SUCCESS;
+    };
+
+    VkDescriptorPoolSize poolSize = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2};
+    VkDescriptorPoolCreateInfo poolCi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+        .maxSets = 2,
+        .poolSizeCount = 1,
+        .pPoolSizes = &poolSize,
+    };
+    VkDescriptorPool boxedDescPool = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreateDescriptorPool(
+                              &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice, &poolCi,
+                              nullptr, &boxedDescPool));
+    VkDescriptorPool descPool = unbox_VkDescriptorPool(Boxed<VkDescriptorPool>(boxedDescPool));
+
+    VkPipelineLayoutCreateInfo layoutCi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &env.unboxedSetLayout,
+    };
+    VkPipelineLayout boxedLayout1 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreatePipelineLayout(
+                              &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice, &layoutCi,
+                              nullptr, &boxedLayout1));
+    ASSERT_EQ(kReusedLayout, unbox_VkPipelineLayout(Boxed<VkPipelineLayout>(boxedLayout1)));
+
+    VkComputePipelineCreateInfo computeCi = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = env.unboxedShader,
+            .pName = "main",
+        },
+        .layout = kReusedLayout,
+    };
+    VkPipeline boxedPipe1 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreateComputePipelines(
+                              &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                              VK_NULL_HANDLE, 1, &computeCi, nullptr, &boxedPipe1));
+    ASSERT_EQ(kReusedPipeline, unbox_VkPipeline(Boxed<VkPipeline>(boxedPipe1)));
+
+    VkDescriptorSetAllocateInfo setAi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = descPool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &env.unboxedSetLayout,
+    };
+    VkDescriptorSet boxedSet1 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              env.state->on_vkAllocateDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                     env.boxedDevice, &setAi, &boxedSet1));
+    ASSERT_EQ(kReusedSet, unbox_VkDescriptorSet(Boxed<VkDescriptorSet>(boxedSet1)));
+
+    // Bind original handles.
+    env.state->on_vkCmdBindPipeline(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedCmdBuf,
+                                    VK_PIPELINE_BIND_POINT_COMPUTE, kReusedPipeline);
+    env.state->on_vkCmdBindDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedCmdBuf,
+                                          VK_PIPELINE_BIND_POINT_COMPUTE, kReusedLayout, 0, 1,
+                                          &kReusedSet, 0, nullptr);
+
+    // Destroy original handles and immediately recreate new objects that reuse the exact same raw
+    // host handles (including a graphics pipeline reusing the compute pipeline handle!).
+    env.state->on_vkDestroyPipeline(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                    kReusedPipeline, nullptr);
+    delete_VkPipeline(Boxed<VkPipeline>(boxedPipe1));
+    ASSERT_EQ(VK_SUCCESS,
+              env.state->on_vkFreeDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                 env.boxedDevice, descPool, 1, &kReusedSet));
+    env.state->on_vkDestroyPipelineLayout(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                          kReusedLayout, nullptr);
+    delete_VkPipelineLayout(Boxed<VkPipelineLayout>(boxedLayout1));
+
+    VkPipelineLayout boxedLayout2 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreatePipelineLayout(
+                              &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice, &layoutCi,
+                              nullptr, &boxedLayout2));
+    VkGraphicsPipelineCreateInfo graphicsCi = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .layout = kReusedLayout,
+    };
+    VkPipeline boxedGraphicsPipe = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreateGraphicsPipelines(
+                              &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                              VK_NULL_HANDLE, 1, &graphicsCi, nullptr, &boxedGraphicsPipe));
+    VkDescriptorSet boxedSet2 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              env.state->on_vkAllocateDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                     env.boxedDevice, &setAi, &boxedSet2));
+
+    clearRecordedBinds();
+    triggerDecompression(env, DecompressionTrigger::kPipelineBarrier);
+    EXPECT_FALSE(sawPipelineBind(kReusedPipeline));
+    EXPECT_FALSE(sawDescriptorBind(kReusedLayout, kReusedSet));
+
+    // Also test a new compute pipeline reusing the same raw handle value.
+    env.state->on_vkDestroyPipeline(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                    kReusedPipeline, nullptr);
+    delete_VkPipeline(Boxed<VkPipeline>(boxedGraphicsPipe));
+    VkPipeline boxedPipe2 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreateComputePipelines(
+                              &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                              VK_NULL_HANDLE, 1, &computeCi, nullptr, &boxedPipe2));
+    env.state->on_vkCmdBindPipeline(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedCmdBuf,
+                                    VK_PIPELINE_BIND_POINT_COMPUTE, kReusedPipeline);
+    env.state->on_vkDestroyPipeline(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                    kReusedPipeline, nullptr);
+    delete_VkPipeline(Boxed<VkPipeline>(boxedPipe2));
+    VkPipeline boxedPipe3 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreateComputePipelines(
+                              &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                              VK_NULL_HANDLE, 1, &computeCi, nullptr, &boxedPipe3));
+
+    clearRecordedBinds();
+    triggerDecompression(env, DecompressionTrigger::kPipelineBarrier);
+    EXPECT_FALSE(sawPipelineBind(kReusedPipeline));
+
+    env.state->on_vkDestroyPipeline(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                    kReusedPipeline, nullptr);
+    delete_VkPipeline(Boxed<VkPipeline>(boxedPipe3));
+    env.state->on_vkDestroyDescriptorPool(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                          descPool, nullptr);
+    delete_VkDescriptorPool(Boxed<VkDescriptorPool>(boxedDescPool));
+    env.state->on_vkDestroyPipelineLayout(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                                          kReusedLayout, nullptr);
+    delete_VkPipelineLayout(Boxed<VkPipelineLayout>(boxedLayout2));
+}
+
+// Verifies that compute descriptor sets bound before any compute pipeline are still restored
+// after GPU decompression instead of being dropped when computePipeline is VK_NULL_HANDLE.
+TEST_F(VkDecoderGlobalStateComputeRebindLifetimeTest,
+       RestoresComputeDescriptorSetsWithoutBoundPipeline) {
+    TestEnv env;
+    ASSERT_NO_FATAL_FAILURE(initEnv(env));
+
+    VkPipelineLayoutCreateInfo layoutCi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &env.unboxedSetLayout,
+    };
+    VkPipelineLayout boxedLayout = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreatePipelineLayout(
+                              &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice, &layoutCi,
+                              nullptr, &boxedLayout));
+    VkPipelineLayout layout = unbox_VkPipelineLayout(Boxed<VkPipelineLayout>(boxedLayout));
+
+    VkDescriptorPoolSize poolSize = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1};
+    VkDescriptorPoolCreateInfo poolCi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1,
+        .poolSizeCount = 1,
+        .pPoolSizes = &poolSize,
+    };
+    VkDescriptorPool boxedPool = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              env.state->on_vkCreateDescriptorPool(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                   env.boxedDevice, &poolCi, nullptr, &boxedPool));
+    VkDescriptorSetAllocateInfo setAi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = unbox_VkDescriptorPool(Boxed<VkDescriptorPool>(boxedPool)),
+        .descriptorSetCount = 1,
+        .pSetLayouts = &env.unboxedSetLayout,
+    };
+    VkDescriptorSet boxedSet = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              env.state->on_vkAllocateDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                     env.boxedDevice, &setAi, &boxedSet));
+    VkDescriptorSet set = unbox_VkDescriptorSet(Boxed<VkDescriptorSet>(boxedSet));
+
+    env.state->on_vkCmdBindDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedCmdBuf,
+                                          VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0,
+                                          nullptr);
+
+    clearRecordedBinds();
+    triggerDecompression(env, DecompressionTrigger::kPipelineBarrier);
+    EXPECT_TRUE(sawDescriptorBind(layout, set));
+}
+
+// Verifies that concurrent vkFreeDescriptorSets and vkCmdPipelineBarrier decompression on two
+// threads cannot race across host freeing and mDescriptorSetInfo erasure to replay a freed set.
+TEST_F(VkDecoderGlobalStateComputeRebindLifetimeTest,
+       ConcurrentFreeDescriptorSetsAndBarrierNeverReplaysFreedHandles) {
+    TestEnv env;
+    ASSERT_NO_FATAL_FAILURE(initEnv(env));
+
+    // Prime decompression pipeline initialization on main thread.
+    triggerDecompression(env, DecompressionTrigger::kPipelineBarrier);
+
+    static std::mutex sStateMutex;
+    static std::unordered_set<VkDescriptorSet> sFreedSets;
+    static std::atomic<int> sUseAfterFreeCount{0};
+    {
+        std::lock_guard<std::mutex> lock(sStateMutex);
+        sFreedSets.clear();
+    }
+    sUseAfterFreeCount.store(0, std::memory_order_relaxed);
+
+    static PFN_vkFreeDescriptorSets sRealFreeSets = nullptr;
+    sRealFreeSets = env.deviceVk->vkFreeDescriptorSets;
+    env.deviceVk->vkFreeDescriptorSets = [](VkDevice dev, VkDescriptorPool pool, uint32_t count,
+                                            const VkDescriptorSet* pSets) -> VkResult {
+        {
+            std::lock_guard<std::mutex> lock(sStateMutex);
+            for (uint32_t i = 0; i < count; ++i) {
+                sFreedSets.insert(pSets[i]);
+            }
+        }
+        // Yield right after freeing in the host ICD to expose any unlocked window before
+        // VkDecoderGlobalState updates mDescriptorSetInfo.
+        std::this_thread::yield();
+        return sRealFreeSets ? sRealFreeSets(dev, pool, count, pSets) : VK_SUCCESS;
+    };
+    env.deviceVk->vkCmdBindDescriptorSets =
+        [](VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t count,
+           const VkDescriptorSet* pSets, uint32_t, const uint32_t*) {
+            std::lock_guard<std::mutex> lock(sStateMutex);
+            for (uint32_t i = 0; i < count; ++i) {
+                if (sFreedSets.count(pSets[i])) {
+                    sUseAfterFreeCount.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        };
+
+    VkPipelineLayoutCreateInfo layoutCi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &env.unboxedSetLayout,
+    };
+    VkPipelineLayout boxedLayout = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreatePipelineLayout(
+                              &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice, &layoutCi,
+                              nullptr, &boxedLayout));
+    VkPipelineLayout layout = unbox_VkPipelineLayout(Boxed<VkPipelineLayout>(boxedLayout));
+
+    VkComputePipelineCreateInfo computeCi = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = env.unboxedShader,
+            .pName = "main",
+        },
+        .layout = layout,
+    };
+    VkPipeline boxedPipe = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, env.state->on_vkCreateComputePipelines(
+                              &env.pool, kInvalidSnapshotApiCallHandle, env.boxedDevice,
+                              VK_NULL_HANDLE, 1, &computeCi, nullptr, &boxedPipe));
+    VkPipeline pipe = unbox_VkPipeline(Boxed<VkPipeline>(boxedPipe));
+
+    constexpr int kIterations = 32;
+    VkDescriptorPoolSize poolSize = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kIterations};
+    VkDescriptorPoolCreateInfo poolCi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+        .maxSets = kIterations,
+        .poolSizeCount = 1,
+        .pPoolSizes = &poolSize,
+    };
+    VkDescriptorPool boxedPool = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              env.state->on_vkCreateDescriptorPool(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                   env.boxedDevice, &poolCi, nullptr, &boxedPool));
+    VkDescriptorPool descPool = unbox_VkDescriptorPool(Boxed<VkDescriptorPool>(boxedPool));
+
+    env.state->on_vkCmdBindPipeline(&env.pool, kInvalidSnapshotApiCallHandle, env.boxedCmdBuf,
+                                    VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+
+    for (int i = 0; i < kIterations; ++i) {
+        VkDescriptorSetAllocateInfo setAi = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = descPool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &env.unboxedSetLayout,
+        };
+        VkDescriptorSet boxedSet = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS,
+                  env.state->on_vkAllocateDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle,
+                                                         env.boxedDevice, &setAi, &boxedSet));
+        VkDescriptorSet set = unbox_VkDescriptorSet(Boxed<VkDescriptorSet>(boxedSet));
+        {
+            std::lock_guard<std::mutex> lock(sStateMutex);
+            sFreedSets.erase(set);
+        }
+
+        env.state->on_vkCmdBindDescriptorSets(&env.pool, kInvalidSnapshotApiCallHandle,
+                                              env.boxedCmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                              layout, 0, 1, &set, 0, nullptr);
+
+        std::atomic<bool> start{false};
+        std::thread freeThread([&]() {
+            RenderThreadInfoVk workerThreadInfo;
+            workerThreadInfo.ctx_id = 2;
+            gfxstream::base::BumpPool workerPool;
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            EXPECT_EQ(VK_SUCCESS,
+                      env.state->on_vkFreeDescriptorSets(&workerPool, kInvalidSnapshotApiCallHandle,
+                                                         env.boxedDevice, descPool, 1, &set));
+        });
+        std::thread barrierThread([&]() {
+            RenderThreadInfoVk workerThreadInfo;
+            workerThreadInfo.ctx_id = 3;
+            gfxstream::base::BumpPool workerPool;
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            VkImageMemoryBarrier barrier = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = env.unboxedEtc2Img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            env.state->on_vkCmdPipelineBarrier(&workerPool, kInvalidSnapshotApiCallHandle,
+                                               env.boxedCmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
+                                               0, nullptr, 1, &barrier);
+        });
+        start.store(true, std::memory_order_release);
+        freeThread.join();
+        barrierThread.join();
+    }
+
+    EXPECT_EQ(0, sUseAfterFreeCount.load(std::memory_order_relaxed));
+}
+
 class VkDecoderGlobalStateMemoryMapRedactionTest : public VkDecoderGlobalStateTest {
    protected:
     void SetUp() override {

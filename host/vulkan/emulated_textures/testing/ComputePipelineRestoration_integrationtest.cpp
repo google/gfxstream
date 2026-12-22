@@ -100,7 +100,8 @@ class ComputePipelineRestorationTest : public ::testing::Test {
                                           .apiVersion = VK_API_VERSION_1_1},
              .deviceFeatures = {
                  .textureCompressionASTC_LDR = true,
-             }});
+             },
+             .forceAstcEmulation = true});
 
         vk = &vkTest->vk();
         device = vkTest->device();
@@ -116,7 +117,9 @@ class ComputePipelineRestorationTest : public ::testing::Test {
         }
 
         vkTest->destroy();
-        ASSERT_FALSE(vkTest->hasValidationErrors());
+        if (expectNoValidationErrors) {
+            ASSERT_FALSE(vkTest->hasValidationErrors());
+        }
         vkTest.reset();
         vk = nullptr;
         device = VK_NULL_HANDLE;
@@ -172,6 +175,7 @@ class ComputePipelineRestorationTest : public ::testing::Test {
     VkDevice device = VK_NULL_HANDLE;
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory imageMemory = VK_NULL_HANDLE;
+    bool expectNoValidationErrors = true;
 };
 
 TEST_F(ComputePipelineRestorationTest, ShouldNotRestoreDestroyedPipeline) {
@@ -586,6 +590,165 @@ TEST_F(ComputePipelineRestorationTest, DecompressesAndPreservesPushConstantsOnVk
     vk->vkDestroyDescriptorSetLayout(device, dsLayout, nullptr);
     vk->vkDestroyBuffer(device, outBuffer, nullptr);
     vk->vkFreeMemory(device, outBufferMemory, nullptr);
+}
+
+// Verifies that an emulated ASTC GPU decompression barrier does not replay a compute pipeline or
+// descriptor set that was destroyed/freed mid-recording (b/509973116).
+TEST_F(ComputePipelineRestorationTest, ShouldNotReplayDestroyedComputeStateMidRecording) {
+    // Destroying bound handles mid-recording transitions cmdBuf to the Vulkan invalid state, so
+    // VVL (when installed on the host) is expected to flag the subsequent barrier/end calls.
+    expectNoValidationErrors = false;
+
+    VkShaderModuleCreateInfo shaderInfo = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof(emptyShader),
+        .pCode = emptyShader,
+    };
+    VkShaderModule shader = VK_NULL_HANDLE;
+    VK_CHECK(vk->vkCreateShaderModule(device, &shaderInfo, nullptr, &shader));
+
+    VkDescriptorSetLayoutCreateInfo dsLayoutInfo = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+    };
+    VkDescriptorSetLayout dsLayout = VK_NULL_HANDLE;
+    VK_CHECK(vk->vkCreateDescriptorSetLayout(device, &dsLayoutInfo, nullptr, &dsLayout));
+    VkDescriptorSetLayout unboxedDsLayout =
+        unbox_VkDescriptorSetLayout(Boxed<VkDescriptorSetLayout>(dsLayout));
+
+    VkPipelineLayoutCreateInfo pipelineLayoutInfo = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &unboxedDsLayout,
+    };
+    VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+    VK_CHECK(vk->vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pipelineLayout));
+
+    VkComputePipelineCreateInfo computePipelineInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                  .module = unbox_VkShaderModule(Boxed<VkShaderModule>(shader)),
+                  .pName = "main"},
+        .layout = unbox_VkPipelineLayout(Boxed<VkPipelineLayout>(pipelineLayout)),
+    };
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VK_CHECK(
+        vk->vkCreateComputePipelines(device, nullptr, 1, &computePipelineInfo, nullptr, &pipeline));
+
+    VkDescriptorPoolSize poolSize = {
+        .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1,
+    };
+    VkDescriptorPoolCreateInfo poolInfo = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+        .maxSets = 1,
+        .poolSizeCount = 1,
+        .pPoolSizes = &poolSize,
+    };
+    VkDescriptorPool dsPool = VK_NULL_HANDLE;
+    VK_CHECK(vk->vkCreateDescriptorPool(device, &poolInfo, nullptr, &dsPool));
+
+    VkDescriptorSetAllocateInfo dsAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = unbox_VkDescriptorPool(Boxed<VkDescriptorPool>(dsPool)),
+        .descriptorSetCount = 1,
+        .pSetLayouts = &unboxedDsLayout,
+    };
+    VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+    VK_CHECK(vk->vkAllocateDescriptorSets(device, &dsAllocInfo, &descriptorSet));
+
+    createImage();
+
+    VkCommandBufferAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = unbox_VkCommandPool(Boxed<VkCommandPool>(vkTest->commandPool())),
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
+    VK_CHECK(vk->vkAllocateCommandBuffers(device, &allocInfo, &cmdBuf));
+    VkCommandBuffer unboxedCmdBuf = unbox_VkCommandBuffer(Boxed<VkCommandBuffer>(cmdBuf));
+
+    VkCommandBufferBeginInfo beginInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VK_CHECK(vk->vkBeginCommandBuffer(cmdBuf, &beginInfo));
+
+    // Prime layout so the next barrier triggers GPU decompression.
+    vkTest->transitionImageLayout(cmdBuf, image, VK_IMAGE_LAYOUT_UNDEFINED,
+                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+    // Bind compute pipeline and descriptor set during recording, then destroy/free them before the
+    // decompression barrier (reproducing b/509973116).
+    vk->vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vk->vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1,
+                                &descriptorSet, 0, nullptr);
+
+    vk->vkDestroyPipeline(device, pipeline, nullptr);
+    VK_CHECK(vk->vkFreeDescriptorSets(device, dsPool, 1, &descriptorSet));
+
+    // Create additional pipelines to encourage host allocator slot reuse before the barrier.
+    std::vector<VkPipeline> groomPipelines(8, VK_NULL_HANDLE);
+    for (auto& groomPipeline : groomPipelines) {
+        VK_CHECK(vk->vkCreateComputePipelines(device, nullptr, 1, &computePipelineInfo, nullptr,
+                                              &groomPipeline));
+    }
+
+    // Trigger GPU ASTC decompression. Intercept host vkCmdBindPipeline / vkCmdBindDescriptorSets
+    // (forwarding to the real ICD) to verify decompression ran and did not replay the freed
+    // pipeline or descriptor set handles back into the host ICD.
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(device));
+    ASSERT_NE(deviceVk, nullptr);
+    static PFN_vkCmdBindPipeline sRealCmdBindPipeline = nullptr;
+    static PFN_vkCmdBindDescriptorSets sRealCmdBindDescriptorSets = nullptr;
+    static std::vector<VkPipeline> sBoundPipelines;
+    static std::vector<VkDescriptorSet> sBoundDescriptorSets;
+    sRealCmdBindPipeline = deviceVk->vkCmdBindPipeline;
+    sRealCmdBindDescriptorSets = deviceVk->vkCmdBindDescriptorSets;
+    sBoundPipelines.clear();
+    sBoundDescriptorSets.clear();
+    deviceVk->vkCmdBindPipeline = [](VkCommandBuffer cb, VkPipelineBindPoint bindPoint,
+                                     VkPipeline boundPipeline) {
+        sBoundPipelines.push_back(boundPipeline);
+        if (sRealCmdBindPipeline) {
+            sRealCmdBindPipeline(cb, bindPoint, boundPipeline);
+        }
+    };
+    deviceVk->vkCmdBindDescriptorSets =
+        [](VkCommandBuffer cb, VkPipelineBindPoint bindPoint, VkPipelineLayout layout,
+           uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets,
+           uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets) {
+            sBoundDescriptorSets.insert(sBoundDescriptorSets.end(), pDescriptorSets,
+                                        pDescriptorSets + descriptorSetCount);
+            if (sRealCmdBindDescriptorSets) {
+                sRealCmdBindDescriptorSets(cb, bindPoint, layout, firstSet, descriptorSetCount,
+                                           pDescriptorSets, dynamicOffsetCount, pDynamicOffsets);
+            }
+        };
+
+    vkTest->transitionImageLayout(cmdBuf, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    deviceVk->vkCmdBindPipeline = sRealCmdBindPipeline;
+    deviceVk->vkCmdBindDescriptorSets = sRealCmdBindDescriptorSets;
+
+    // Decompression itself binds its internal compute pipeline and descriptor set once; neither
+    // the destroyed guest pipeline nor the freed guest descriptor set may be rebound afterwards.
+    EXPECT_EQ(1u, sBoundPipelines.size());
+    EXPECT_EQ(1u, sBoundDescriptorSets.size());
+
+    VK_CHECK(vk->vkEndCommandBuffer(cmdBuf));
+
+    vk->vkFreeCommandBuffers(device, vkTest->commandPool(), 1, &unboxedCmdBuf);
+    for (VkPipeline groomPipeline : groomPipelines) {
+        vk->vkDestroyPipeline(device, groomPipeline, nullptr);
+    }
+    vk->vkDestroyShaderModule(device, shader, nullptr);
+    vk->vkDestroyDescriptorPool(device, dsPool, nullptr);
+    vk->vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+    vk->vkDestroyDescriptorSetLayout(device, dsLayout, nullptr);
 }
 
 }  // namespace

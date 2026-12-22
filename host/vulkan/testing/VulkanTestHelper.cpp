@@ -159,6 +159,8 @@ VulkanTestHelper::~VulkanTestHelper() {
     }
 }
 
+void VulkanTestHelper::initialize() { initialize(InitializationOptions{}); }
+
 void VulkanTestHelper::initialize(const InitializationOptions& options) {
     mVkEmu->initFeatures(VkEmulation::Features{});
 
@@ -217,6 +219,22 @@ void VulkanTestHelper::initialize(const InitializationOptions& options) {
         .ppEnabledExtensionNames = extensions.data(),
     };
     VK_CHECK(vk().vkCreateInstance(&createInfo, nullptr, &mInstance));
+
+    if (options.forceAstcEmulation) {
+        VulkanDispatch* instanceVk = dispatch_VkInstance(Boxed<VkInstance>(mInstance));
+        assert(instanceVk != nullptr);
+        static PFN_vkGetPhysicalDeviceFeatures sRealGetFeatures = nullptr;
+        sRealGetFeatures = instanceVk->vkGetPhysicalDeviceFeatures;
+        instanceVk->vkGetPhysicalDeviceFeatures = [](VkPhysicalDevice pd,
+                                                     VkPhysicalDeviceFeatures* pFeatures) {
+            if (sRealGetFeatures) {
+                sRealGetFeatures(pd, pFeatures);
+            } else {
+                *pFeatures = {};
+            }
+            pFeatures->textureCompressionASTC_LDR = VK_FALSE;
+        };
+    }
 
     if (layerFound) {
         // Setup validation layer callbacks

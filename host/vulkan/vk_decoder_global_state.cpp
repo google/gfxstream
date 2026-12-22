@@ -7958,10 +7958,13 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
+        // Hold mMutex across the host reset and bookkeeping cleanup so concurrent threads
+        // (e.g. decompression compute-binding restoration) cannot observe and replay descriptor
+        // sets that the host ICD has already freed.
+        std::lock_guard<std::mutex> lock(mMutex);
         auto result = deviceDispatch->vkResetDescriptorPool(device, descriptorPool, flags);
         if (result != VK_SUCCESS) return result;
 
-        std::lock_guard<std::mutex> lock(mMutex);
         resetDescriptorPoolInfoLocked(descriptorPool);
 
         return VK_SUCCESS;
@@ -8005,6 +8008,7 @@ class VkDecoderGlobalState::Impl {
         setInfo.device = device;
         setInfo.pool = pool;
         setInfo.unboxedLayout = setLayout;
+        setInfo.generation = ++mNextHandleGeneration;
         setInfo.hasUpdateAfterBind = setLayoutInfo->hasUpdateAfterBind;
         setInfo.hasUpdateAfterBindStorageImage = setLayoutInfo->hasUpdateAfterBindStorageImage;
         setInfo.bindings = getEffectiveLayoutBindings(*setLayoutInfo, variableDescriptorCount);
@@ -8077,12 +8081,14 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
+        // Hold mMutex across the host free and bookkeeping erase so concurrent threads
+        // (e.g. decompression compute-binding restoration) cannot observe and replay descriptor
+        // sets that the host ICD has already freed.
+        std::lock_guard<std::mutex> lock(mMutex);
         auto res =
             vk->vkFreeDescriptorSets(device, descriptorPool, descriptorSetCount, pDescriptorSets);
 
         if (res == VK_SUCCESS) {
-            std::lock_guard<std::mutex> lock(mMutex);
-
             for (uint32_t i = 0; i < descriptorSetCount; ++i) {
                 auto* setInfo = gfxstream::base::find(mDescriptorSetInfo, pDescriptorSets[i]);
                 if (!setInfo) continue;
@@ -8655,6 +8661,7 @@ class VkDecoderGlobalState::Impl {
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mPipelineLayoutInfo, *pPipelineLayout);
         auto& pipelineLayoutInfo = mPipelineLayoutInfo[*pPipelineLayout];
         pipelineLayoutInfo.device = device;
+        pipelineLayoutInfo.generation = ++mNextHandleGeneration;
 
         pipelineLayoutInfo.boxed = new_boxed_non_dispatchable_VkPipelineLayout(*pPipelineLayout);
         *pPipelineLayout = pipelineLayoutInfo.boxed.value();
@@ -8715,6 +8722,8 @@ class VkDecoderGlobalState::Impl {
             VALIDATE_NEW_HANDLE_INFO_ENTRY(mPipelineInfo, pPipelines[i]);
             auto& pipelineInfo = mPipelineInfo[pPipelines[i]];
             pipelineInfo.device = device;
+            pipelineInfo.bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            pipelineInfo.generation = ++mNextHandleGeneration;
 
             pipelineInfo.boxed = new_boxed_non_dispatchable_VkPipeline(pPipelines[i]);
             pPipelines[i] = pipelineInfo.boxed.value();
@@ -8746,6 +8755,8 @@ class VkDecoderGlobalState::Impl {
             VALIDATE_NEW_HANDLE_INFO_ENTRY(mPipelineInfo, pPipelines[i]);
             auto& pipelineInfo = mPipelineInfo[pPipelines[i]];
             pipelineInfo.device = device;
+            pipelineInfo.bindPoint = VK_PIPELINE_BIND_POINT_COMPUTE;
+            pipelineInfo.generation = ++mNextHandleGeneration;
 
             pipelineInfo.boxed = new_boxed_non_dispatchable_VkPipeline(pPipelines[i]);
             pPipelines[i] = pipelineInfo.boxed.value();
@@ -10442,6 +10453,57 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
+    void restoreComputePipelineBindingsLocked(VulkanDispatch* vk, VkCommandBuffer commandBuffer,
+                                              CommandBufferInfo* cmdBufferInfo) REQUIRES(mMutex) {
+        // Re-validate cached raw host handles (including monotonic generation to defeat allocator
+        // handle reuse / ABA) before replaying them into the host ICD after decompression.
+        if (cmdBufferInfo->computePipeline != VK_NULL_HANDLE) {
+            const auto* pipelineInfo =
+                gfxstream::base::find(mPipelineInfo, cmdBufferInfo->computePipeline);
+            if (pipelineInfo && pipelineInfo->device == cmdBufferInfo->device &&
+                pipelineInfo->bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE &&
+                pipelineInfo->generation == cmdBufferInfo->computePipelineGeneration) {
+                vk->vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      cmdBufferInfo->computePipeline);
+            } else {
+                cmdBufferInfo->clearComputePipelineBinding();
+            }
+        }
+
+        if (!cmdBufferInfo->currentDescriptorSets.empty()) {
+            const auto* layoutInfo =
+                gfxstream::base::find(mPipelineLayoutInfo, cmdBufferInfo->descriptorLayout);
+            bool descriptorSetsValid =
+                layoutInfo && layoutInfo->device == cmdBufferInfo->device &&
+                layoutInfo->generation == cmdBufferInfo->descriptorLayoutGeneration &&
+                cmdBufferInfo->currentDescriptorSetGenerations.size() ==
+                    cmdBufferInfo->currentDescriptorSets.size();
+            if (descriptorSetsValid) {
+                for (size_t i = 0; i < cmdBufferInfo->currentDescriptorSets.size(); ++i) {
+                    const VkDescriptorSet ds = cmdBufferInfo->currentDescriptorSets[i];
+                    if (ds == VK_NULL_HANDLE) {
+                        continue;
+                    }
+                    const auto* dsInfo = gfxstream::base::find(mDescriptorSetInfo, ds);
+                    if (!dsInfo || dsInfo->device != cmdBufferInfo->device ||
+                        dsInfo->generation != cmdBufferInfo->currentDescriptorSetGenerations[i]) {
+                        descriptorSetsValid = false;
+                        break;
+                    }
+                }
+            }
+            if (descriptorSetsValid) {
+                vk->vkCmdBindDescriptorSets(
+                    commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, cmdBufferInfo->descriptorLayout,
+                    cmdBufferInfo->firstSet, cmdBufferInfo->currentDescriptorSets.size(),
+                    cmdBufferInfo->currentDescriptorSets.data(),
+                    cmdBufferInfo->dynamicOffsets.size(), cmdBufferInfo->dynamicOffsets.data());
+            } else {
+                cmdBufferInfo->clearComputeDescriptorBindings();
+            }
+        }
+    }
+
     void on_vkCmdPipelineBarrier(
         gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle, Boxed<VkCommandBuffer> boxed_commandBuffer,
         VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask,
@@ -10524,19 +10586,11 @@ class VkDecoderGlobalState::Impl {
                 vk, commandBuffer, srcStageMask, dstStageMask, srcBarrier, imageBarriers);
         }
 
-        if (needRebind && cmdBufferInfo->computePipeline) {
+        if (needRebind) {
             // Recover pipeline bindings
             // TODO(gregschlom): instead of doing this here again and again after each image we
             // decompress, could we do it once before calling vkCmdDispatch?
-            vk->vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                  cmdBufferInfo->computePipeline);
-            if (!cmdBufferInfo->currentDescriptorSets.empty()) {
-                vk->vkCmdBindDescriptorSets(
-                    commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, cmdBufferInfo->descriptorLayout,
-                    cmdBufferInfo->firstSet, cmdBufferInfo->currentDescriptorSets.size(),
-                    cmdBufferInfo->currentDescriptorSets.data(),
-                    cmdBufferInfo->dynamicOffsets.size(), cmdBufferInfo->dynamicOffsets.data());
-            }
+            restoreComputePipelineBindingsLocked(vk, commandBuffer, cmdBufferInfo);
         }
 
         // Apply the remaining barriers
@@ -10698,16 +10752,8 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
-        if (needRebind && cmdBufferInfo->computePipeline) {
-            vk->vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                  cmdBufferInfo->computePipeline);
-            if (!cmdBufferInfo->currentDescriptorSets.empty()) {
-                vk->vkCmdBindDescriptorSets(
-                    commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, cmdBufferInfo->descriptorLayout,
-                    cmdBufferInfo->firstSet, cmdBufferInfo->currentDescriptorSets.size(),
-                    cmdBufferInfo->currentDescriptorSets.data(),
-                    cmdBufferInfo->dynamicOffsets.size(), cmdBufferInfo->dynamicOffsets.data());
-            }
+        if (needRebind) {
+            restoreComputePipelineBindingsLocked(vk, commandBuffer, cmdBufferInfo);
         }
 
         VkDependencyInfo dependencyInfo = *pDependencyInfo;
@@ -10810,16 +10856,8 @@ class VkDecoderGlobalState::Impl {
                 vk, commandBuffer, srcStageMask, dstStageMask, srcBarrier, unusedBarriers);
         }
 
-        if (needRebind && cmdBufferInfo->computePipeline) {
-            vk->vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                  cmdBufferInfo->computePipeline);
-            if (!cmdBufferInfo->currentDescriptorSets.empty()) {
-                vk->vkCmdBindDescriptorSets(
-                    commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, cmdBufferInfo->descriptorLayout,
-                    cmdBufferInfo->firstSet, cmdBufferInfo->currentDescriptorSets.size(),
-                    cmdBufferInfo->currentDescriptorSets.data(),
-                    cmdBufferInfo->dynamicOffsets.size(), cmdBufferInfo->dynamicOffsets.data());
-            }
+        if (needRebind) {
+            restoreComputePipelineBindingsLocked(vk, commandBuffer, cmdBufferInfo);
         }
     }
 
@@ -14820,7 +14858,14 @@ class VkDecoderGlobalState::Impl {
             std::lock_guard<std::mutex> lock(mMutex);
             auto* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
             if (cmdBufferInfo) {
-                cmdBufferInfo->computePipeline = pipeline;
+                if (const auto* pipelineInfo = gfxstream::base::find(mPipelineInfo, pipeline);
+                    pipelineInfo && pipelineInfo->device == cmdBufferInfo->device &&
+                    pipelineInfo->bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+                    cmdBufferInfo->computePipeline = pipeline;
+                    cmdBufferInfo->computePipelineGeneration = pipelineInfo->generation;
+                } else {
+                    cmdBufferInfo->clearComputePipelineBinding();
+                }
             }
         }
     }
@@ -14887,15 +14932,39 @@ class VkDecoderGlobalState::Impl {
             }
         }
         if (needTrackComputeRebind) {
-            cmdBufferInfo->descriptorLayout = layout;
-            cmdBufferInfo->firstSet = firstSet;
-            cmdBufferInfo->currentDescriptorSets.assign(pDescriptorSets,
-                                                        pDescriptorSets + descriptorSetCount);
-            if (dynamicOffsetCount && pDynamicOffsets) {
-                cmdBufferInfo->dynamicOffsets.assign(pDynamicOffsets,
-                                                     pDynamicOffsets + dynamicOffsetCount);
+            const auto* layoutInfo = gfxstream::base::find(mPipelineLayoutInfo, layout);
+            bool allTracked = layoutInfo && layoutInfo->device == cmdBufferInfo->device;
+            if (allTracked) {
+                cmdBufferInfo->currentDescriptorSetGenerations.clear();
+                cmdBufferInfo->currentDescriptorSetGenerations.reserve(descriptorSetCount);
+                for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+                    const VkDescriptorSet ds = pDescriptorSets[i];
+                    if (ds == VK_NULL_HANDLE) {
+                        cmdBufferInfo->currentDescriptorSetGenerations.push_back(0);
+                    } else if (const auto* dsInfo = gfxstream::base::find(mDescriptorSetInfo, ds);
+                               dsInfo && dsInfo->device == cmdBufferInfo->device) {
+                        cmdBufferInfo->currentDescriptorSetGenerations.push_back(
+                            dsInfo->generation);
+                    } else {
+                        allTracked = false;
+                        break;
+                    }
+                }
+            }
+            if (allTracked) {
+                cmdBufferInfo->descriptorLayout = layout;
+                cmdBufferInfo->descriptorLayoutGeneration = layoutInfo->generation;
+                cmdBufferInfo->firstSet = firstSet;
+                cmdBufferInfo->currentDescriptorSets.assign(pDescriptorSets,
+                                                            pDescriptorSets + descriptorSetCount);
+                if (dynamicOffsetCount && pDynamicOffsets) {
+                    cmdBufferInfo->dynamicOffsets.assign(pDynamicOffsets,
+                                                         pDynamicOffsets + dynamicOffsetCount);
+                } else {
+                    cmdBufferInfo->dynamicOffsets.clear();
+                }
             } else {
-                cmdBufferInfo->dynamicOffsets.clear();
+                cmdBufferInfo->clearComputeDescriptorBindings();
             }
         }
     }
@@ -18609,6 +18678,7 @@ class VkDecoderGlobalState::Impl {
                        ExportedSemaphoreSyncKey::Hash>
         mExportedSemaphoreSyncs GUARDED_BY(mMutex);
     uint64_t mNextFenceGeneration GUARDED_BY(mMutex) = 0;
+    uint64_t mNextHandleGeneration GUARDED_BY(mMutex) = 0;
 
     // Exportable host fences, keyed by the unboxed VkFence, for resolving sync fd exports.
     //
