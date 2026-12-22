@@ -89,13 +89,13 @@ static const std::vector<Vertex> k_vertices = {
 static const std::vector<uint16_t> k_indices = {0, 1, 2, 2, 3, 0};
 
 // To be used for blocking errors only, won't do a proper cleanup of objects
-#define VK_CHECK_RETURN(x)                                              \
-    do {                                                                \
-        VkResult err = x;                                               \
-        if (err != VK_SUCCESS) {                                        \
-            GFXSTREAM_ERROR("#x failed with %s", string_VkResult(err)); \
-            return false;                                               \
-        }                                                               \
+#define VK_CHECK_RETURN(x)                                               \
+    do {                                                                 \
+        VkResult err = x;                                                \
+        if (err != VK_SUCCESS) {                                         \
+            GFXSTREAM_ERROR(#x " failed with %s", string_VkResult(err)); \
+            return false;                                                \
+        }                                                                \
     } while (0)
 
 static VkShaderModule createShaderModule(const VulkanDispatch& vk, VkDevice device,
@@ -105,8 +105,13 @@ static VkShaderModule createShaderModule(const VulkanDispatch& vk, VkDevice devi
         .codeSize = static_cast<uint32_t>(code.size() * sizeof(uint32_t)),
         .pCode = code.data(),
     };
-    VkShaderModule res;
-    VK_CHECK(vk.vkCreateShaderModule(device, &shaderModuleCi, nullptr, &res));
+    VkShaderModule res = VK_NULL_HANDLE;
+    const VkResult err = vk.vkCreateShaderModule(device, &shaderModuleCi, nullptr, &res);
+    if (err != VK_SUCCESS) {
+        GFXSTREAM_ERROR("CompositorVk: vkCreateShaderModule failed with %s (%d).",
+                        string_VkResult(err), static_cast<int>(err));
+        return VK_NULL_HANDLE;
+    }
     return res;
 }
 
@@ -153,6 +158,12 @@ std::unique_ptr<CompositorVk> CompositorVk::create(
     uint32_t maxFramesInFlight, vk_util::YcbcrSamplerPool* ycbcrSamplerPool,
     const ImageSupport& imageSupport, DebugUtilsHelper debugUtils) {
     GFXSTREAM_VERBOSE("Creating CompositorVk");
+    if (maxFramesInFlight == 0 || !queueLock || !ycbcrSamplerPool) {
+        GFXSTREAM_ERROR("CompositorVk::create: invalid parameters (maxFramesInFlight=%" PRIu32
+                        ", queueLock=%p, ycbcrSamplerPool=%p).",
+                        maxFramesInFlight, queueLock.get(), ycbcrSamplerPool);
+        return nullptr;
+    }
     auto res = std::unique_ptr<CompositorVk>(
         new CompositorVk(vk, vkDevice, vkPhysicalDevice, vkQueue, queueLock, queueFamilyIndex,
                          maxFramesInFlight, ycbcrSamplerPool, imageSupport, debugUtils));
@@ -193,7 +204,20 @@ CompositorVk::~CompositorVk() {
     }
     {
         gfxstream::base::AutoLock lock(*m_vkQueueLock);
-        VK_CHECK(m_vk.vkQueueWaitIdle(m_vkQueue));
+        const VkResult waitRes = m_vk.vkQueueWaitIdle(m_vkQueue);
+        if (waitRes != VK_SUCCESS) {
+            if (waitRes == VK_ERROR_DEVICE_LOST) {
+                vk_util::getVkCheckCallbacks().callIfExists(
+                    &vk_util::VkCheckCallbacks::onVkErrorDeviceLost);
+            }
+            // TODO(b/598062655): Avoid destroying cached RenderTarget framebuffers during
+            // teardown when the queue still has unfinished work.
+            GFXSTREAM_ERROR(
+                "CompositorVk::~CompositorVk: vkQueueWaitIdle failed with %s (%d); skipping "
+                "resource teardown.",
+                string_VkResult(waitRes), static_cast<int>(waitRes));
+            return;
+        }
     }
     destroyImage(m_defaultImage);
     destroyImage(m_screenMaskImage);
@@ -228,7 +252,10 @@ bool CompositorVk::setUpGraphicsPipeline(const VkShaderModule vertShaderMod,
     auto formatResourcesIt = m_formatResources.find(sampledImageFormat);
     if (formatResourcesIt == m_formatResources.end()) {
         const std::string formatString = ToString(sampledImageFormat);
-        GFXSTREAM_FATAL("Failed to find resources for format %s", formatString.c_str());
+        GFXSTREAM_ERROR(
+            "CompositorVk::setUpGraphicsPipeline: failed to find resources for format %s.",
+            formatString.c_str());
+        return false;
     }
     const PerFormatResources& formatResources = formatResourcesIt->second;
 
@@ -356,7 +383,15 @@ bool CompositorVk::setUpGraphicsPipeline(const VkShaderModule vertShaderMod,
     };
 
     for (GfxstreamFormat renderTargetFormat : kRenderTargetFormats) {
-        graphicsPipelineCi.renderPass = m_vkRenderPasses[renderTargetFormat];
+        auto renderPassIt = m_vkRenderPasses.find(renderTargetFormat);
+        if (renderPassIt == m_vkRenderPasses.end()) {
+            const std::string formatString = ToString(renderTargetFormat);
+            GFXSTREAM_ERROR(
+                "CompositorVk::setUpGraphicsPipeline: failed to find VkRenderPass for format %s.",
+                formatString.c_str());
+            return false;
+        }
+        graphicsPipelineCi.renderPass = renderPassIt->second;
 
         for (int blend = 0; blend < 2; blend++) {
             colorBlendStateCi.pAttachments =
@@ -383,23 +418,33 @@ bool CompositorVk::setUpGraphicsPipelines() {
     const std::vector<uint32_t> fragSpvBuff = kCompositorFragmentShader;
     const auto vertShaderMod = createShaderModule(m_vk, m_vkDevice, vertSpvBuff);
     const auto fragShaderMod = createShaderModule(m_vk, m_vkDevice, fragSpvBuff);
+    if (vertShaderMod == VK_NULL_HANDLE || fragShaderMod == VK_NULL_HANDLE) {
+        m_vk.vkDestroyShaderModule(m_vkDevice, vertShaderMod, nullptr);
+        m_vk.vkDestroyShaderModule(m_vkDevice, fragShaderMod, nullptr);
+        return false;
+    }
 
     // Setup the pipeline for all non-YCbCr formats (GfxstreamFormat::UNKNOWN):
-    setUpGraphicsPipeline(vertShaderMod, fragShaderMod, GfxstreamFormat::UNKNOWN);
+    bool success = setUpGraphicsPipeline(vertShaderMod, fragShaderMod, GfxstreamFormat::UNKNOWN);
 
     // Setup the pipeline for all YCbCr formats:
     //
     // TODO(b/389646068): Current descriptor management in the compositor doesn't allow on demand
     // format addition and this exploits a pre-warmed sampler pool to support ycbcr format. We need
     // to get it running on-demand to be able to support other formats
-    for (GfxstreamFormat format : m_ycbcrSamplerPool->getAllFormats()) {
-        setUpGraphicsPipeline(vertShaderMod, fragShaderMod, format);
+    if (success) {
+        for (GfxstreamFormat format : m_ycbcrSamplerPool->getAllFormats()) {
+            if (!setUpGraphicsPipeline(vertShaderMod, fragShaderMod, format)) {
+                success = false;
+                break;
+            }
+        }
     }
 
     m_vk.vkDestroyShaderModule(m_vkDevice, vertShaderMod, nullptr);
     m_vk.vkDestroyShaderModule(m_vkDevice, fragShaderMod, nullptr);
 
-    return true;
+    return success;
 }
 
 bool CompositorVk::setUpRenderPasses() {
@@ -449,7 +494,14 @@ bool CompositorVk::setUpRenderPasses() {
     };
 
     for (GfxstreamFormat renderTargetFormat : kRenderTargetFormats) {
-        colorAttachment.format = TO_VK_FORMAT_OR_DIE(renderTargetFormat);
+        const std::optional<VkFormat> vkFormatOpt = ToVkFormat(renderTargetFormat);
+        if (!vkFormatOpt) {
+            const std::string formatString = ToString(renderTargetFormat);
+            GFXSTREAM_ERROR("CompositorVk::setUpRenderPasses: failed to convert format %s.",
+                            formatString.c_str());
+            return false;
+        }
+        colorAttachment.format = *vkFormatOpt;
 
         VkRenderPass renderPass = VK_NULL_HANDLE;
         VK_CHECK_RETURN(m_vk.vkCreateRenderPass(m_vkDevice, &renderPassCi, nullptr, &renderPass));
@@ -464,13 +516,22 @@ bool CompositorVk::setUpRenderPasses() {
 
 bool CompositorVk::setUpVertexBuffers() {
     const VkDeviceSize vertexBufferSize = sizeof(Vertex) * k_vertices.size();
-    std::tie(m_vertexVkBuffer, m_vertexVkDeviceMemory) =
-        createBuffer(vertexBufferSize,
-                     VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-            .value();
-    auto [vertexStagingBuffer, vertexStagingBufferMemory] =
-        createStagingBufferWithData(k_vertices.data(), vertexBufferSize);
+    auto vertexBufferOpt = createBuffer(
+        vertexBufferSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!vertexBufferOpt.has_value()) {
+        GFXSTREAM_ERROR("CompositorVk::setUpVertexBuffers: failed to create vertex buffer.");
+        return false;
+    }
+    std::tie(m_vertexVkBuffer, m_vertexVkDeviceMemory) = *vertexBufferOpt;
+
+    auto vertexStagingBufferOpt = createStagingBufferWithData(k_vertices.data(), vertexBufferSize);
+    if (!vertexStagingBufferOpt.has_value()) {
+        GFXSTREAM_ERROR(
+            "CompositorVk::setUpVertexBuffers: failed to create vertex staging buffer.");
+        return false;
+    }
+    auto [vertexStagingBuffer, vertexStagingBufferMemory] = *vertexStagingBufferOpt;
     if (!copyBuffer(vertexStagingBuffer, m_vertexVkBuffer, vertexBufferSize)) {
         if (!m_vkQueueHasUnfinishedWork.load(std::memory_order_acquire)) {
             m_vk.vkDestroyBuffer(m_vkDevice, vertexStagingBuffer, nullptr);
@@ -482,14 +543,22 @@ bool CompositorVk::setUpVertexBuffers() {
     m_vk.vkDestroyBuffer(m_vkDevice, vertexStagingBuffer, nullptr);
     m_vk.vkFreeMemory(m_vkDevice, vertexStagingBufferMemory, nullptr);
 
-    VkDeviceSize indexBufferSize = sizeof(k_indices[0]) * k_indices.size();
-    auto [indexStagingBuffer, indexStagingBufferMemory] =
-        createStagingBufferWithData(k_indices.data(), indexBufferSize);
-    std::tie(m_indexVkBuffer, m_indexVkDeviceMemory) =
-        createBuffer(indexBufferSize,
-                     VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-            .value();
+    const VkDeviceSize indexBufferSize = sizeof(k_indices[0]) * k_indices.size();
+    auto indexBufferOpt = createBuffer(
+        indexBufferSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!indexBufferOpt.has_value()) {
+        GFXSTREAM_ERROR("CompositorVk::setUpVertexBuffers: failed to create index buffer.");
+        return false;
+    }
+    std::tie(m_indexVkBuffer, m_indexVkDeviceMemory) = *indexBufferOpt;
+
+    auto indexStagingBufferOpt = createStagingBufferWithData(k_indices.data(), indexBufferSize);
+    if (!indexStagingBufferOpt.has_value()) {
+        GFXSTREAM_ERROR("CompositorVk::setUpVertexBuffers: failed to create index staging buffer.");
+        return false;
+    }
+    auto [indexStagingBuffer, indexStagingBufferMemory] = *indexStagingBufferOpt;
 
     if (!copyBuffer(indexStagingBuffer, m_indexVkBuffer, indexBufferSize)) {
         if (!m_vkQueueHasUnfinishedWork.load(std::memory_order_acquire)) {
@@ -510,7 +579,7 @@ bool CompositorVk::setUpDescriptorSets() {
     const uint32_t uniformBufferDescriptorsPerLayer = m_formatResources.size();
     const uint32_t uniformBufferDescriptorsTotal =
         (uniformBufferDescriptorsPerLayer * kMaxLayersPerFrame * m_maxFramesInFlight) +
-        (uniformBufferDescriptorsPerLayer * kMaxImmediateDrawsPerFrame);
+        (kMaxImmediateDrawsPerFrame * m_maxFramesInFlight);
 
     // Each format option has a descriptor set with 1 logical sampler descriptor
     // (i.e. 1 `sampler2D`) but vulkan implementations may use multiple underlying
@@ -537,9 +606,12 @@ bool CompositorVk::setUpDescriptorSets() {
     for (const auto& [format, _] : m_formatResources) {
         imageSamplerDescriptorsPerLayer += GetNumberOfDescriptorsForFormat(format.underlying);
     }
+    const uint32_t imageSamplerDescriptorsPerImmediateDraw =
+        GetNumberOfDescriptorsForFormat(GfxstreamFormat::UNKNOWN);
     const uint32_t imageSamplerDescriptorsTotal =
         (imageSamplerDescriptorsPerLayer * kMaxLayersPerFrame * m_maxFramesInFlight) +
-        (imageSamplerDescriptorsPerLayer * kMaxImmediateDrawsPerFrame);
+        (imageSamplerDescriptorsPerImmediateDraw * kMaxImmediateDrawsPerFrame *
+         m_maxFramesInFlight);
 
     const uint32_t descriptorSetsPerLayer = m_formatResources.size();
     const uint32_t descriptorSetsPerFrame =
@@ -578,7 +650,6 @@ bool CompositorVk::setUpDescriptorSets() {
                 .descriptorSetCount = numDescriptorSets,
                 .pSetLayouts = frameDescriptorSetLayouts.data(),
             };
-            std::vector<VkDescriptorSet> frameDescriptorSets;
             outFrameDescriptorSets.resize(numDescriptorSets);
 
             VK_CHECK_RETURN(m_vk.vkAllocateDescriptorSets(m_vkDevice, &frameDescriptorSetAllocInfo,
@@ -608,8 +679,10 @@ bool CompositorVk::setUpDescriptorSets() {
                 if (bufferOffset > uniformStorage.m_size) {
                     // This indicates a serious error in the offset calculation logic
                     GFXSTREAM_ERROR(
-                        "%s: Invalid offset for uniform buffer descriptors (%llu, %llu)", __func__,
-                        bufferOffset, uniformStorage.m_size);
+                        "CompositorVk::setUpDescriptorSets: uniform buffer descriptor offset "
+                        "%" PRIu64 " exceeds storage size %" PRIu64 ".",
+                        static_cast<uint64_t>(bufferOffset),
+                        static_cast<uint64_t>(uniformStorage.m_size));
                     return false;
                 }
             }
@@ -687,6 +760,13 @@ bool CompositorVk::createImage(CompositorVkBase::Image& imageOut, uint32_t width
 #endif
     imageOut = {};
 
+    if (width == 0 || height == 0 || rgbaData == nullptr) {
+        GFXSTREAM_ERROR("CompositorVk::createImage(%s): invalid dimensions (%" PRIu32 "x%" PRIu32
+                        ") or null pixel data.",
+                        debugName.c_str(), width, height);
+        return false;
+    }
+
     const VkImageCreateInfo imageCreateInfo = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = nullptr,
@@ -718,7 +798,10 @@ bool CompositorVk::createImage(CompositorVkBase::Image& imageOut, uint32_t width
     auto memoryTypeIndexOpt =
         findMemoryType(imageMemoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (!memoryTypeIndexOpt) {
-        GFXSTREAM_FATAL("CompositorVk failed to find memory type for default image.");
+        GFXSTREAM_ERROR("CompositorVk::createImage(%s): failed to find memory type.",
+                        debugName.c_str());
+        m_vk.vkDestroyImage(m_vkDevice, image, nullptr);
+        return false;
     }
 
     const VkMemoryAllocateInfo imageMemoryAllocInfo = {
@@ -728,11 +811,22 @@ bool CompositorVk::createImage(CompositorVkBase::Image& imageOut, uint32_t width
         .memoryTypeIndex = *memoryTypeIndexOpt,
     };
     VkDeviceMemory imageMemory = VK_NULL_HANDLE;
-    VK_CHECK_MEMALLOC(
-        m_vk.vkAllocateMemory(m_vkDevice, &imageMemoryAllocInfo, nullptr, &imageMemory),
-        imageMemoryAllocInfo);
+    VkResult res = m_vk.vkAllocateMemory(m_vkDevice, &imageMemoryAllocInfo, nullptr, &imageMemory);
+    if (res != VK_SUCCESS) {
+        GFXSTREAM_ERROR("CompositorVk::createImage(%s): vkAllocateMemory failed with %s (%d).",
+                        debugName.c_str(), string_VkResult(res), static_cast<int>(res));
+        m_vk.vkDestroyImage(m_vkDevice, image, nullptr);
+        return false;
+    }
 
-    VK_CHECK_RETURN(m_vk.vkBindImageMemory(m_vkDevice, image, imageMemory, 0));
+    res = m_vk.vkBindImageMemory(m_vkDevice, image, imageMemory, 0);
+    if (res != VK_SUCCESS) {
+        GFXSTREAM_ERROR("CompositorVk::createImage(%s): vkBindImageMemory failed with %s (%d).",
+                        debugName.c_str(), string_VkResult(res), static_cast<int>(res));
+        m_vk.vkDestroyImage(m_vkDevice, image, nullptr);
+        m_vk.vkFreeMemory(m_vkDevice, imageMemory, nullptr);
+        return false;
+    }
 
     const VkImageViewCreateInfo imageViewCreateInfo = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -758,12 +852,26 @@ bool CompositorVk::createImage(CompositorVkBase::Image& imageOut, uint32_t width
             },
     };
     VkImageView imageView = VK_NULL_HANDLE;
-    VK_CHECK_RETURN(m_vk.vkCreateImageView(m_vkDevice, &imageViewCreateInfo, nullptr, &imageView));
+    res = m_vk.vkCreateImageView(m_vkDevice, &imageViewCreateInfo, nullptr, &imageView);
+    if (res != VK_SUCCESS) {
+        GFXSTREAM_ERROR("CompositorVk::createImage(%s): vkCreateImageView failed with %s (%d).",
+                        debugName.c_str(), string_VkResult(res), static_cast<int>(res));
+        m_vk.vkDestroyImage(m_vkDevice, image, nullptr);
+        m_vk.vkFreeMemory(m_vkDevice, imageMemory, nullptr);
+        return false;
+    }
 
-    VkBuffer stagingBuffer = VK_NULL_HANDLE;
-    VkDeviceMemory stagingBufferMemory = VK_NULL_HANDLE;
-    std::tie(stagingBuffer, stagingBufferMemory) =
-        createStagingBufferWithData(rgbaData, width * height * 4);
+    const VkDeviceSize imageDataSize = static_cast<VkDeviceSize>(width) * height * 4;
+    auto stagingBufferOpt = createStagingBufferWithData(rgbaData, imageDataSize);
+    if (!stagingBufferOpt.has_value()) {
+        GFXSTREAM_ERROR("CompositorVk::createImage(%s): failed to create staging buffer.",
+                        debugName.c_str());
+        m_vk.vkDestroyImageView(m_vkDevice, imageView, nullptr);
+        m_vk.vkDestroyImage(m_vkDevice, image, nullptr);
+        m_vk.vkFreeMemory(m_vkDevice, imageMemory, nullptr);
+        return false;
+    }
+    auto [stagingBuffer, stagingBufferMemory] = *stagingBufferOpt;
 
     bool submittedInFlight = false;
     const VkResult uploadRes = runSingleTimeCommands(
@@ -896,6 +1004,12 @@ bool CompositorVk::setUpDefaultImage() {
 
 bool CompositorVk::setUpScreenMaskImage(uint32_t width, uint32_t height, const uint8_t* rgbaData) {
     std::lock_guard<std::mutex> lock(mScreenImagesMutex);
+    if (m_vkQueueHasUnfinishedWork.load(std::memory_order_acquire)) {
+        GFXSTREAM_ERROR(
+            "CompositorVk::setUpScreenMaskImage: skipping update because a previous host queue "
+            "wait failed, timed out, or lost the device.");
+        return false;
+    }
     destroyImage(m_screenMaskImage);
     if (!rgbaData) {
         // Can be used to reset the image
@@ -907,6 +1021,12 @@ bool CompositorVk::setUpScreenMaskImage(uint32_t width, uint32_t height, const u
 bool CompositorVk::setUpScreenBackgroundImage(uint32_t width, uint32_t height,
                                               const uint8_t* rgbaData) {
     std::lock_guard<std::mutex> lock(mScreenImagesMutex);
+    if (m_vkQueueHasUnfinishedWork.load(std::memory_order_acquire)) {
+        GFXSTREAM_ERROR(
+            "CompositorVk::setUpScreenBackgroundImage: skipping update because a previous host "
+            "queue wait failed, timed out, or lost the device.");
+        return false;
+    }
     destroyImage(m_screenBackgroundImage);
     if (!rgbaData) {
         // Can be used to reset the image
@@ -949,7 +1069,9 @@ bool CompositorVk::setUpUniformBuffers() {
         (kMaxLayersPerFrame * numLayouts) + kMaxImmediateDrawsPerFrame;
     uint32_t numBuffersRequired = m_maxFramesInFlight * numBuffersRequiredPerFrame;
 
-    createUniformBufferStorage(m_uniformStorage, numBuffersRequired);
+    if (!createUniformBufferStorage(m_uniformStorage, numBuffersRequired)) {
+        return false;
+    }
     uint8_t* uniformDataPtr = reinterpret_cast<uint8_t*>(m_uniformStorage.m_mappedPtr);
     const uint8_t* uniformDataPtrStart = uniformDataPtr;
 
@@ -999,10 +1121,15 @@ bool CompositorVk::createUniformBufferStorage(UniformBufferStorage& storage,
     } else {
         GFXSTREAM_VERBOSE("CompositorVk::%s: Cannot create uniform buffer with HOST_CACHED",
                           __func__);
-        buffer =
-            createBuffer(allocSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                .value();
+        auto fallbackBuffer = createBuffer(
+            allocSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!fallbackBuffer.has_value()) {
+            GFXSTREAM_ERROR("CompositorVk::%s: failed to create uniform buffer (size=%" PRIu64 ").",
+                            __func__, static_cast<uint64_t>(allocSize));
+            return false;
+        }
+        buffer = *fallbackBuffer;
     }
 
     std::tie(storage.m_vkBuffer, storage.m_vkDeviceMemory) = buffer;
@@ -1016,16 +1143,19 @@ bool CompositorVk::createUniformBufferStorage(UniformBufferStorage& storage,
 }
 
 void CompositorVk::destroyUniformBufferStorage(UniformBufferStorage& storage) {
-    if (storage.m_vkDeviceMemory != VK_NULL_HANDLE) {
+    if (storage.m_vkDeviceMemory != VK_NULL_HANDLE && storage.m_mappedPtr != nullptr) {
         m_vk.vkUnmapMemory(m_vkDevice, storage.m_vkDeviceMemory);
         storage.m_mappedPtr = nullptr;
     }
     m_vk.vkDestroyBuffer(m_vkDevice, storage.m_vkBuffer, nullptr);
+    storage.m_vkBuffer = VK_NULL_HANDLE;
     m_vk.vkFreeMemory(m_vkDevice, storage.m_vkDeviceMemory, nullptr);
+    storage.m_vkDeviceMemory = VK_NULL_HANDLE;
 }
 
 bool CompositorVk::setUpFormatResources() {
-    auto createFormatResources = [](const VulkanDispatch& vk, VkDevice device, VkSampler sampler) {
+    auto createFormatResources = [](const VulkanDispatch& vk, VkDevice device,
+                                    VkSampler sampler) -> std::optional<PerFormatResources> {
         PerFormatResources ret = {};
         const VkDescriptorSetLayoutBinding layoutBindings[2] = {
             VkDescriptorSetLayoutBinding{
@@ -1052,8 +1182,13 @@ bool CompositorVk::setUpFormatResources() {
             .pBindings = layoutBindings,
         };
 
-        VK_CHECK(vk.vkCreateDescriptorSetLayout(device, &descriptorSetLayoutCi, nullptr,
-                                                &ret.descriptorSetLayout));
+        VkResult res = vk.vkCreateDescriptorSetLayout(device, &descriptorSetLayoutCi, nullptr,
+                                                      &ret.descriptorSetLayout);
+        if (res != VK_SUCCESS) {
+            GFXSTREAM_ERROR("CompositorVk: vkCreateDescriptorSetLayout failed with %s (%d).",
+                            string_VkResult(res), static_cast<int>(res));
+            return std::nullopt;
+        }
 
         const VkPipelineLayoutCreateInfo pipelineLayoutCi = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -1062,8 +1197,13 @@ bool CompositorVk::setUpFormatResources() {
             .pushConstantRangeCount = 0,
         };
 
-        VK_CHECK(
-            vk.vkCreatePipelineLayout(device, &pipelineLayoutCi, nullptr, &ret.pipelineLayout));
+        res = vk.vkCreatePipelineLayout(device, &pipelineLayoutCi, nullptr, &ret.pipelineLayout);
+        if (res != VK_SUCCESS) {
+            GFXSTREAM_ERROR("CompositorVk: vkCreatePipelineLayout failed with %s (%d).",
+                            string_VkResult(res), static_cast<int>(res));
+            vk.vkDestroyDescriptorSetLayout(device, ret.descriptorSetLayout, nullptr);
+            return std::nullopt;
+        }
 
         return ret;
     };
@@ -1093,20 +1233,33 @@ bool CompositorVk::setUpFormatResources() {
 
     VK_CHECK_RETURN(m_vk.vkCreateSampler(m_vkDevice, &samplerCi, nullptr, &m_defaultSampler));
     m_debugUtilsHelper.addDebugLabel(m_defaultSampler, "CompositorVk:defaultSampler");
-    m_formatResources[GfxstreamFormat::UNKNOWN] =
-        createFormatResources(m_vk, m_vkDevice, m_defaultSampler);
+    auto defaultFormatResources = createFormatResources(m_vk, m_vkDevice, m_defaultSampler);
+    if (!defaultFormatResources.has_value()) {
+        return false;
+    }
+    m_formatResources[GfxstreamFormat::UNKNOWN] = *defaultFormatResources;
 
     for (GfxstreamFormat format : m_ycbcrSamplerPool->getAllFormats()) {
         VkSampler sampler = m_ycbcrSamplerPool->getSampler(format);
-        m_formatResources[format] = createFormatResources(m_vk, m_vkDevice, sampler);
+        if (sampler == VK_NULL_HANDLE) {
+            const std::string formatString = ToString(format);
+            GFXSTREAM_ERROR(
+                "CompositorVk::setUpFormatResources: failed to get YCbCr sampler for format %s.",
+                formatString.c_str());
+            return false;
+        }
+        auto formatResources = createFormatResources(m_vk, m_vkDevice, sampler);
+        if (!formatResources.has_value()) {
+            return false;
+        }
+        m_formatResources[format] = *formatResources;
     }
 
     return true;
 }
 
 // Create a VkBuffer and a bound VkDeviceMemory. When the specified memory type
-// can't be found, return std::nullopt. When Vulkan call fails, terminate the
-// program.
+// can't be found or a Vulkan call fails, return std::nullopt.
 std::optional<std::tuple<VkBuffer, VkDeviceMemory>> CompositorVk::createBuffer(
     VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags memProperty) const {
     const VkBufferCreateInfo bufferCi = {
@@ -1115,15 +1268,22 @@ std::optional<std::tuple<VkBuffer, VkDeviceMemory>> CompositorVk::createBuffer(
         .usage = usage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
-    VkBuffer resBuffer;
-    VK_CHECK(m_vk.vkCreateBuffer(m_vkDevice, &bufferCi, nullptr, &resBuffer));
+    VkBuffer resBuffer = VK_NULL_HANDLE;
+    VkResult res = m_vk.vkCreateBuffer(m_vkDevice, &bufferCi, nullptr, &resBuffer);
+    if (res != VK_SUCCESS) {
+        GFXSTREAM_ERROR("CompositorVk::createBuffer: vkCreateBuffer(size=%" PRIu64
+                        ") failed with %s (%d).",
+                        static_cast<uint64_t>(size), string_VkResult(res), static_cast<int>(res));
+        return std::nullopt;
+    }
     VkMemoryRequirements memRequirements;
     m_vk.vkGetBufferMemoryRequirements(m_vkDevice, resBuffer, &memRequirements);
-    VkPhysicalDeviceMemoryProperties physicalMemProperties;
-    m_vk.vkGetPhysicalDeviceMemoryProperties(m_vkPhysicalDevice, &physicalMemProperties);
     auto maybeMemoryTypeIndex = findMemoryType(memRequirements.memoryTypeBits, memProperty);
     if (!maybeMemoryTypeIndex.has_value()) {
-        GFXSTREAM_ERROR("Failed to find memory type for creating buffer.");
+        GFXSTREAM_WARNING(
+            "CompositorVk::createBuffer: failed to find memory type (properties=0x%x)"
+            " for buffer of size %" PRIu64 ".",
+            memProperty, static_cast<uint64_t>(size));
         m_vk.vkDestroyBuffer(m_vkDevice, resBuffer, nullptr);
         return std::nullopt;
     }
@@ -1132,21 +1292,46 @@ std::optional<std::tuple<VkBuffer, VkDeviceMemory>> CompositorVk::createBuffer(
         .allocationSize = memRequirements.size,
         .memoryTypeIndex = maybeMemoryTypeIndex.value(),
     };
-    VkDeviceMemory resMemory;
-    VK_CHECK_MEMALLOC(m_vk.vkAllocateMemory(m_vkDevice, &memAllocInfo, nullptr, &resMemory),
-                      memAllocInfo);
-    VK_CHECK(m_vk.vkBindBufferMemory(m_vkDevice, resBuffer, resMemory, 0));
+    VkDeviceMemory resMemory = VK_NULL_HANDLE;
+    res = m_vk.vkAllocateMemory(m_vkDevice, &memAllocInfo, nullptr, &resMemory);
+    if (res != VK_SUCCESS) {
+        GFXSTREAM_ERROR("CompositorVk::createBuffer: vkAllocateMemory(size=%" PRIu64
+                        ") failed with %s (%d).",
+                        static_cast<uint64_t>(memAllocInfo.allocationSize), string_VkResult(res),
+                        static_cast<int>(res));
+        m_vk.vkDestroyBuffer(m_vkDevice, resBuffer, nullptr);
+        return std::nullopt;
+    }
+    res = m_vk.vkBindBufferMemory(m_vkDevice, resBuffer, resMemory, 0);
+    if (res != VK_SUCCESS) {
+        GFXSTREAM_ERROR("CompositorVk::createBuffer: vkBindBufferMemory failed with %s (%d).",
+                        string_VkResult(res), static_cast<int>(res));
+        m_vk.vkFreeMemory(m_vkDevice, resMemory, nullptr);
+        m_vk.vkDestroyBuffer(m_vkDevice, resBuffer, nullptr);
+        return std::nullopt;
+    }
     return std::make_tuple(resBuffer, resMemory);
 }
 
-std::tuple<VkBuffer, VkDeviceMemory> CompositorVk::createStagingBufferWithData(
+std::optional<std::tuple<VkBuffer, VkDeviceMemory>> CompositorVk::createStagingBufferWithData(
     const void* srcData, VkDeviceSize size) const {
-    auto [stagingBuffer, stagingBufferMemory] =
+    auto bufferOpt =
         createBuffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-            .value();
-    void* data;
-    VK_CHECK(m_vk.vkMapMemory(m_vkDevice, stagingBufferMemory, 0, size, 0, &data));
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (!bufferOpt.has_value()) {
+        return std::nullopt;
+    }
+    auto [stagingBuffer, stagingBufferMemory] = *bufferOpt;
+    void* data = nullptr;
+    const VkResult res = m_vk.vkMapMemory(m_vkDevice, stagingBufferMemory, 0, size, 0, &data);
+    if (res != VK_SUCCESS) {
+        GFXSTREAM_ERROR(
+            "CompositorVk::createStagingBufferWithData: vkMapMemory failed with %s (%d).",
+            string_VkResult(res), static_cast<int>(res));
+        m_vk.vkFreeMemory(m_vkDevice, stagingBufferMemory, nullptr);
+        m_vk.vkDestroyBuffer(m_vkDevice, stagingBuffer, nullptr);
+        return std::nullopt;
+    }
     memcpy(data, srcData, size);
     m_vk.vkUnmapMemory(m_vkDevice, stagingBufferMemory);
     return std::make_tuple(stagingBuffer, stagingBufferMemory);
