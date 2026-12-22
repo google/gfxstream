@@ -472,6 +472,36 @@ TEST_F(CompositorVkTest, QueueSupportsComposition) {
 
 TEST_F(CompositorVkTest, Init) { ASSERT_NE(createCompositor(), nullptr); }
 
+// Verifies CompositorVk::create() rejects invalid parameters without crashing and sizes its
+// immediate-mode descriptor pool using m_maxFramesInFlight even with only one format layout.
+TEST_F(CompositorVkTest, CreateRejectsInvalidParamsAndSizesPoolWithEmptyYcbcrPool) {
+    EXPECT_EQ(CompositorVk::create(*k_vk, m_vkDevice, m_vkPhysicalDevice, m_compositorVkQueue,
+                                   m_compositorVkQueueLock, m_compositorQueueFamilyIndex,
+                                   /*maxFramesInFlight=*/0, &m_YcbcrSamplerPool, m_imageSupport,
+                                   DebugUtilsHelper::withUtilsDisabled()),
+              nullptr);
+    EXPECT_EQ(CompositorVk::create(*k_vk, m_vkDevice, m_vkPhysicalDevice, m_compositorVkQueue,
+                                   /*queueLock=*/nullptr, m_compositorQueueFamilyIndex,
+                                   /*maxFramesInFlight=*/3, &m_YcbcrSamplerPool, m_imageSupport,
+                                   DebugUtilsHelper::withUtilsDisabled()),
+              nullptr);
+    EXPECT_EQ(CompositorVk::create(*k_vk, m_vkDevice, m_vkPhysicalDevice, m_compositorVkQueue,
+                                   m_compositorVkQueueLock, m_compositorQueueFamilyIndex,
+                                   /*maxFramesInFlight=*/3, /*ycbcrSamplerPool=*/nullptr,
+                                   m_imageSupport, DebugUtilsHelper::withUtilsDisabled()),
+              nullptr);
+
+    // An unpopulated YCbCr sampler pool leaves m_formatResources.size() == 1 (< maxFramesInFlight),
+    // which previously under-allocated immediate-mode descriptors and failed with
+    // VK_ERROR_OUT_OF_POOL_MEMORY.
+    vk_util::YcbcrSamplerPool emptyYcbcrPool;
+    auto compositor = CompositorVk::create(
+        *k_vk, m_vkDevice, m_vkPhysicalDevice, m_compositorVkQueue, m_compositorVkQueueLock,
+        m_compositorQueueFamilyIndex, /*maxFramesInFlight=*/3, &emptyYcbcrPool, m_imageSupport,
+        DebugUtilsHelper::withUtilsDisabled());
+    ASSERT_NE(compositor, nullptr);
+}
+
 TEST_F(CompositorVkTest, EmptyCompositionShouldDrawABlackFrame) {
     auto compositor = createCompositor();
     ASSERT_NE(compositor, nullptr);

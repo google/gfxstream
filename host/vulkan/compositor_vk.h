@@ -363,8 +363,8 @@ class CompositorVk : protected CompositorVkBase, public Compositor {
     std::optional<std::tuple<VkBuffer, VkDeviceMemory>> createBuffer(VkDeviceSize,
                                                                      VkBufferUsageFlags,
                                                                      VkMemoryPropertyFlags) const;
-    std::tuple<VkBuffer, VkDeviceMemory> createStagingBufferWithData(const void* data,
-                                                                     VkDeviceSize size) const;
+    std::optional<std::tuple<VkBuffer, VkDeviceMemory>> createStagingBufferWithData(
+        const void* data, VkDeviceSize size) const;
     bool copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize) const;
 
     VkFormatFeatureFlags getFormatFeatures(VkFormat format, VkImageTiling tiling);
