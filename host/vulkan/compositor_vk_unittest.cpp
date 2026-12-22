@@ -130,7 +130,9 @@ class CompositorVkTest : public ::testing::Test {
 
         m_compositorVkQueueLock = std::make_shared<gfxstream::base::Lock>();
 
-        m_YcbcrSamplerPool.init(k_vk, k_vk, m_vkPhysicalDevice, m_vkDevice);
+        if (m_samplerYcbcrConversionEnabled) {
+            m_YcbcrSamplerPool.init(k_vk, k_vk, m_vkPhysicalDevice, m_vkDevice);
+        }
     }
 
     void TearDown() override {
@@ -340,6 +342,7 @@ class CompositorVkTest : public ::testing::Test {
     VkCommandPool m_vkCommandPool = VK_NULL_HANDLE;
     VkQueue m_compositorVkQueue = VK_NULL_HANDLE;
     std::shared_ptr<gfxstream::base::Lock> m_compositorVkQueueLock;
+    bool m_samplerYcbcrConversionEnabled = false;
     vk_util::YcbcrSamplerPool m_YcbcrSamplerPool;
 
    protected:
@@ -413,9 +416,26 @@ class CompositorVkTest : public ::testing::Test {
             .queueCount = 1,
             .pQueuePriorities = &queuePriority,
         };
+        VkPhysicalDeviceSamplerYcbcrConversionFeatures supportedYcbcrFeatures = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,
+            .pNext = nullptr,
+        };
+        VkPhysicalDeviceFeatures2 supportedFeatures = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &supportedYcbcrFeatures,
+        };
+        k_vk->vkGetPhysicalDeviceFeatures2(m_vkPhysicalDevice, &supportedFeatures);
+        m_samplerYcbcrConversionEnabled =
+            (supportedYcbcrFeatures.samplerYcbcrConversion == VK_TRUE);
+
+        VkPhysicalDeviceSamplerYcbcrConversionFeatures enabledYcbcrFeatures = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,
+            .pNext = nullptr,
+            .samplerYcbcrConversion = supportedYcbcrFeatures.samplerYcbcrConversion,
+        };
         const VkPhysicalDeviceFeatures2 features = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-            .pNext = nullptr,
+            .pNext = m_samplerYcbcrConversionEnabled ? &enabledYcbcrFeatures : nullptr,
         };
         const VkDeviceCreateInfo deviceCi = {
             .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
