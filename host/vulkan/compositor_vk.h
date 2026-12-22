@@ -82,12 +82,13 @@ namespace gfxstream {
 namespace host {
 namespace vk {
 
-// We do see a composition requests with 33 layers. (b/365603234)
-// Inside hwc2, we will ask for surfaceflinger to
-// do the composition, if the layers more than 48.
+// We do see composition requests with more than 48 layers (b/365603234, b/598062655).
+// Inside hwc2, we ask SurfaceFlinger to do the composition if there are more
+// layers than the supported limit; HWC3 HostFrameComposer does not have a
+// layer-count fallback, so CompositorVk supports up to 64 layers per frame.
 // If we see rendering error or significant time spent on updating
 // descriptors in setComposition, we should tune this number.
-static constexpr const uint32_t kMaxLayersPerFrame = 48;
+static constexpr const uint32_t kMaxLayersPerFrame = 64;
 static constexpr const uint32_t kMaxImmediateDrawsPerFrame = 16;
 static const uint64_t kVkWaitForFencesTimeoutNsecs = 5ULL * 1000ULL * 1000ULL * 1000ULL;
 

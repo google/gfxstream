@@ -1520,6 +1520,81 @@ TEST_F(CompositorVkTest, CreateImageWaitOutOfHostMemoryDoesNotDestroyInFlightSta
     }
 }
 
+// Verifies that CompositorVk composes requests up to kMaxLayersPerFrame (64, exceeding the
+// previous 48-layer limit from b/598062655) across multiple frames without aborting.
+TEST_F(CompositorVkTest, ComposeUpToMaxLayersPerFrame) {
+    static_assert(kMaxLayersPerFrame == 64);
+    auto compositor = createCompositor();
+    ASSERT_NE(compositor, nullptr);
+
+    auto greenSource = createImageWithColor<SourceImage>(64, 64, kColorGreen);
+    ASSERT_NE(greenSource, nullptr);
+
+    auto target = TargetImage::create(*k_vk, m_vkDevice, m_vkPhysicalDevice, m_compositorVkQueue,
+                                      m_vkCommandPool, 64, 64);
+    ASSERT_NE(target, nullptr);
+
+    const ColorBufferVkImageInfo* targetInfo = createImageTransitionInfo(target.get());
+    const ColorBufferVkImageInfo* sourceInfo = createImageTransitionInfo(greenSource.get());
+
+    CompositionRequestVk compositionRequest = {
+        .target = targetInfo,
+    };
+    for (uint32_t i = 0; i < kMaxLayersPerFrame - 1; ++i) {
+        compositionRequest.layers.emplace_back(CompositionRequestLayerVk{
+            .source = nullptr,
+            .props =
+                {
+                    .composeMode = HWC2_COMPOSITION_SOLID_COLOR,
+                    .displayFrame =
+                        {
+                            .left = 0,
+                            .top = 0,
+                            .right = static_cast<int>(target->m_width),
+                            .bottom = static_cast<int>(target->m_height),
+                        },
+                    .alpha = 1.0f,
+                    .color = {.r = 255, .g = 0, .b = 0, .a = 255},
+                },
+        });
+    }
+    // Top layer (index 63) samples from the green source image to exercise the highest descriptor
+    // slot and UBO binding.
+    compositionRequest.layers.emplace_back(CompositionRequestLayerVk{
+        .source = sourceInfo,
+        .props =
+            {
+                .composeMode = HWC2_COMPOSITION_DEVICE,
+                .displayFrame =
+                    {
+                        .left = 0,
+                        .top = 0,
+                        .right = static_cast<int>(target->m_width),
+                        .bottom = static_cast<int>(target->m_height),
+                    },
+                .crop =
+                    {
+                        .left = 0,
+                        .top = 0,
+                        .right = static_cast<float>(greenSource->m_width),
+                        .bottom = static_cast<float>(greenSource->m_height),
+                    },
+                .blendMode = HWC2_BLEND_MODE_PREMULTIPLIED,
+                .alpha = 1.0f,
+                .color = {.r = 0, .g = 0, .b = 0, .a = 0},
+                .transform = HWC_TRANSFORM_NONE,
+            },
+    });
+    ASSERT_EQ(compositionRequest.layers.size(), kMaxLayersPerFrame);
+
+    for (uint32_t frame = 0; frame < 5; ++frame) {
+        fillImageWith(target.get(), kColorBlack);
+        auto waitable = compositor->compose(compositionRequest);
+        waitable.wait();
+        checkImageFilledWith(target.get(), kColorGreen);
+    }
+}
+
 }  // namespace
 }  // namespace vk
 }  // namespace host
