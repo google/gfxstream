@@ -117,20 +117,15 @@ static VkShaderModule createShaderModule(const VulkanDispatch& vk, VkDevice devi
 
 }  // namespace
 
-CompositorVk::RenderTarget::RenderTarget(const VulkanDispatch& vk, VkDevice vkDevice,
-                                         VkImage vkImage, VkImageView vkImageView, uint32_t width,
-                                         uint32_t height, VkRenderPass vkRenderPass)
-    : m_vk(vk),
-      m_vkDevice(vkDevice),
-      m_vkImage(vkImage),
-      m_vkFramebuffer(VK_NULL_HANDLE),
-      m_width(width),
-      m_height(height) {
-    if (vkImageView == VK_NULL_HANDLE) {
-        GFXSTREAM_FATAL(
-            "CompositorVk found empty image view handle when creating RenderTarget. "
-            "VkImage:%p w:%" PRIu32 " h:%" PRIu32,
-            m_vkImage, m_width, m_height);
+std::unique_ptr<CompositorVk::RenderTarget> CompositorVk::RenderTarget::create(
+    const VulkanDispatch& vk, VkDevice vkDevice, VkImage vkImage, VkImageView vkImageView,
+    uint32_t width, uint32_t height, VkRenderPass vkRenderPass) {
+    if (vkImageView == VK_NULL_HANDLE || width == 0 || height == 0) {
+        GFXSTREAM_ERROR(
+            "CompositorVk found invalid image view or extent when creating RenderTarget. "
+            "VkImage:%p VkImageView:%p w:%" PRIu32 " h:%" PRIu32,
+            vkImage, vkImageView, width, height);
+        return nullptr;
     }
 
     const VkFramebufferCreateInfo framebufferCi = {
@@ -143,8 +138,29 @@ CompositorVk::RenderTarget::RenderTarget(const VulkanDispatch& vk, VkDevice vkDe
         .height = height,
         .layers = 1,
     };
-    VK_CHECK(m_vk.vkCreateFramebuffer(vkDevice, &framebufferCi, nullptr, &m_vkFramebuffer));
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    const VkResult res = vk.vkCreateFramebuffer(vkDevice, &framebufferCi, nullptr, &framebuffer);
+    if (res != VK_SUCCESS) {
+        GFXSTREAM_ERROR(
+            "CompositorVk failed to create framebuffer for RenderTarget: %s (%d). "
+            "VkImage:%p w:%" PRIu32 " h:%" PRIu32,
+            string_VkResult(res), static_cast<int>(res), vkImage, width, height);
+        return nullptr;
+    }
+
+    return std::unique_ptr<RenderTarget>(
+        new RenderTarget(vk, vkDevice, vkImage, framebuffer, width, height));
 }
+
+CompositorVk::RenderTarget::RenderTarget(const VulkanDispatch& vk, VkDevice vkDevice,
+                                         VkImage vkImage, VkFramebuffer vkFramebuffer,
+                                         uint32_t width, uint32_t height)
+    : m_vk(vk),
+      m_vkDevice(vkDevice),
+      m_vkImage(vkImage),
+      m_vkFramebuffer(vkFramebuffer),
+      m_width(width),
+      m_height(height) {}
 
 CompositorVk::RenderTarget::~RenderTarget() {
     if (m_vkFramebuffer != VK_NULL_HANDLE) {
@@ -1401,14 +1417,18 @@ CompositorVk::RenderTarget* CompositorVk::getOrCreateRenderTargetInfo(
     }
     VkRenderPass renderPass = renderPassIt->second;
 
-    auto* renderTarget =
-        new RenderTarget(m_vk, m_vkDevice, imageInfo.image, imageInfo.imageView,
-                         imageInfo.imageCreateInfoShallow.extent.width,
-                         imageInfo.imageCreateInfoShallow.extent.height, renderPass);
+    auto renderTarget =
+        RenderTarget::create(m_vk, m_vkDevice, imageInfo.image, imageInfo.imageView,
+                             imageInfo.imageCreateInfoShallow.extent.width,
+                             imageInfo.imageCreateInfoShallow.extent.height, renderPass);
+    if (!renderTarget) {
+        return nullptr;
+    }
 
-    m_renderTargetCache.set(imageInfo.id, std::unique_ptr<RenderTarget>(renderTarget));
+    RenderTarget* renderTargetRaw = renderTarget.get();
+    m_renderTargetCache.set(imageInfo.id, std::move(renderTarget));
 
-    return renderTarget;
+    return renderTargetRaw;
 }
 
 bool CompositorVk::canCompositeFrom(const VkImageCreateInfo& imageCi) {
@@ -1424,22 +1444,38 @@ bool CompositorVk::canCompositeFrom(const VkImageCreateInfo& imageCi) {
     return true;
 }
 
-void CompositorVk::buildCompositionVk(const CompositionRequestVk& compositionRequest,
+bool CompositorVk::buildCompositionVk(const CompositionRequestVk& compositionRequest,
                                       CompositionVk* compositionVk) {
     if (compositionRequest.target == nullptr) {
-        GFXSTREAM_ERROR("invalid target!");
-        return;
+        GFXSTREAM_ERROR("CompositorVk::buildCompositionVk: invalid target; skipping composition.");
+        return false;
     }
     const ColorBufferVkImageInfo* targetImage = compositionRequest.target;
+    if (targetImage->width == 0 || targetImage->height == 0) {
+        GFXSTREAM_ERROR("CompositorVk::buildCompositionVk: invalid target dimensions %" PRIu32
+                        "x%" PRIu32 " for ColorBuffer %" PRIu32 "; skipping composition.",
+                        targetImage->width, targetImage->height, targetImage->id);
+        return false;
+    }
 
     auto renderPassIt = m_vkRenderPasses.find(targetImage->imageFormat);
     if (renderPassIt == m_vkRenderPasses.end()) {
         const std::string formatString = ToString(targetImage->imageFormat);
-        GFXSTREAM_FATAL("Failed to find VkRenderPass for format %s.", formatString.c_str());
-        return;
+        GFXSTREAM_ERROR(
+            "CompositorVk::buildCompositionVk: failed to find VkRenderPass for format %s; "
+            "skipping composition.",
+            formatString.c_str());
+        return false;
     }
 
     RenderTarget* targetImageRenderTarget = getOrCreateRenderTargetInfo(*targetImage);
+    if (targetImageRenderTarget == nullptr) {
+        GFXSTREAM_ERROR(
+            "CompositorVk::buildCompositionVk: failed to get RenderTarget for ColorBuffer %" PRIu32
+            "; skipping composition.",
+            targetImage->id);
+        return false;
+    }
 
     const uint32_t targetWidth = targetImage->width;
     const uint32_t targetHeight = targetImage->height;
@@ -1458,6 +1494,19 @@ void CompositorVk::buildCompositionVk(const CompositionRequestVk& compositionReq
             sourceImageHeight = targetHeight;
         } else if (layer.source) {
             sourceImage = layer.source;
+            if (sourceImage->imageView == VK_NULL_HANDLE) {
+                GFXSTREAM_ERROR("CompositorVk::buildCompositionVk: source ColorBuffer %" PRIu32
+                                " has null imageView; skipping composition.",
+                                sourceImage->id);
+                return false;
+            }
+            if (sourceImage->width == 0 || sourceImage->height == 0) {
+                GFXSTREAM_ERROR("CompositorVk::buildCompositionVk: source ColorBuffer %" PRIu32
+                                " has invalid dimensions %" PRIu32 "x%" PRIu32
+                                "; skipping composition.",
+                                sourceImage->id, sourceImage->width, sourceImage->height);
+                return false;
+            }
             if (!canCompositeFrom(sourceImage->imageCreateInfoShallow)) {
                 continue;
             }
@@ -1591,7 +1640,10 @@ void CompositorVk::buildCompositionVk(const CompositionRequestVk& compositionReq
 
         } else {
             if (sourceImage == nullptr) {
-                GFXSTREAM_FATAL("CompositorVk failed to find sourceImage.");
+                GFXSTREAM_ERROR(
+                    "CompositorVk::buildCompositionVk: failed to find sourceImage; skipping "
+                    "composition.");
+                return false;
             }
 
             graphicsPipelineKey.sampledImageFormat = sourceImage->imageFormat;
@@ -1599,7 +1651,6 @@ void CompositorVk::buildCompositionVk(const CompositionRequestVk& compositionReq
             descriptorSetContents.binding0.sampledImageId = sourceImage->id;
             descriptorSetContents.binding0.sampledImageView = sourceImage->imageView;
             descriptorSetContents.binding0.sampledImageFormat = sourceImage->imageFormat;
-            compositionVk->layersSourceImages.emplace_back(sourceImage);
         }
 
         auto pipelineIt = m_vkGraphicsVkPipelines.find(graphicsPipelineKey);
@@ -1608,15 +1659,42 @@ void CompositorVk::buildCompositionVk(const CompositionRequestVk& compositionReq
                 ToString(graphicsPipelineKey.renderTargetFormat);
             const std::string sampledImageFormatString =
                 ToString(graphicsPipelineKey.sampledImageFormat.underlying);
-            GFXSTREAM_FATAL("Failed to find pipeline for target:%s sampled:%s",
-                            renderTargetFormatString.c_str(), sampledImageFormatString.c_str());
+            GFXSTREAM_ERROR(
+                "CompositorVk::buildCompositionVk: failed to find pipeline for target:%s "
+                "sampled:%s; skipping composition.",
+                renderTargetFormatString.c_str(), sampledImageFormatString.c_str());
+            return false;
+        }
+        if (m_formatResources.find(graphicsPipelineKey.sampledImageFormat) ==
+            m_formatResources.end()) {
+            const std::string sampledImageFormatString =
+                ToString(graphicsPipelineKey.sampledImageFormat.underlying);
+            GFXSTREAM_ERROR(
+                "CompositorVk::buildCompositionVk: failed to find format resources for sampled:%s; "
+                "skipping composition.",
+                sampledImageFormatString.c_str());
+            return false;
         }
 
+        if (sourceImage != nullptr) {
+            compositionVk->layersSourceImages.emplace_back(sourceImage);
+        }
         compositionVk->layersDescriptorSets.descriptorSets.emplace_back(descriptorSetContents);
         compositionVk->layersPipelines.emplace_back(pipelineIt->second);
         compositionVk->layerSourceSamplerFormats.emplace_back(
             graphicsPipelineKey.sampledImageFormat);
     }
+
+    const uint32_t numLayers =
+        static_cast<uint32_t>(compositionVk->layersDescriptorSets.descriptorSets.size());
+    if (numLayers > kMaxLayersPerFrame) {
+        GFXSTREAM_ERROR("CompositorVk can't compose more than %" PRIu32
+                        " layers (requested %" PRIu32 "); skipping composition.",
+                        kMaxLayersPerFrame, numLayers);
+        return false;
+    }
+
+    return true;
 }
 
 static Compositor::CompositionFinishedWaitable getCompletedFuture() {
@@ -1627,6 +1705,12 @@ static Compositor::CompositionFinishedWaitable getCompletedFuture() {
 
 CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
     const CompositionRequest& compositionRequest) {
+    if (m_vkQueueHasUnfinishedWork.load(std::memory_order_acquire)) {
+        GFXSTREAM_ERROR(
+            "CompositorVk::compose: skipping composition because a previous host queue wait "
+            "failed, timed out, or lost the device.");
+        return getCompletedFuture();
+    }
     auto targetCb = compositionRequest.target;
     if (!targetCb) {
         GFXSTREAM_ERROR("invalid target!");
@@ -1676,18 +1760,41 @@ CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
                           GFXSTREAM_TRACE_FLOW(traceId), "Composition Number",
                           thisCompositionNumber);
 
+    if (m_vkQueueHasUnfinishedWork.load(std::memory_order_acquire)) {
+        GFXSTREAM_ERROR(
+            "CompositorVk::compose: skipping composition %" PRIu32
+            " because a previous host queue wait failed, timed out, or lost the device.",
+            thisCompositionNumber);
+        return getCompletedFuture();
+    }
+
     CompositionVk compositionVk;
-    buildCompositionVk(compositionRequest, &compositionVk);
+    if (!buildCompositionVk(compositionRequest, &compositionVk)) {
+        return getCompletedFuture();
+    }
 
     // Grab and wait for the next available resources.
     if (m_availableFrameResources.empty()) {
-        GFXSTREAM_FATAL("CompositorVk failed to get PerFrameResources.");
+        GFXSTREAM_ERROR(
+            "CompositorVk::compose: failed to get PerFrameResources; skipping composition %" PRIu32
+            ".",
+            thisCompositionNumber);
+        return getCompletedFuture();
     }
     auto frameResourceFuture = std::move(m_availableFrameResources.front());
     m_availableFrameResources.pop_front();
     PerFrameResources* frameResources = frameResourceFuture.get();
 
-    updateDescriptorSetsIfChanged(compositionVk.layersDescriptorSets, frameResources);
+    auto returnFrameResources = [this](PerFrameResources* resources) {
+        std::shared_future<PerFrameResources*> readyFuture =
+            std::async(std::launch::deferred, [resources] { return resources; }).share();
+        m_availableFrameResources.push_front(std::move(readyFuture));
+    };
+
+    if (!updateDescriptorSetsIfChanged(compositionVk.layersDescriptorSets, frameResources)) {
+        returnFrameResources(frameResources);
+        return getCompletedFuture();
+    }
 
     std::vector<VkImageMemoryBarrier> preCompositionQueueTransferBarriers;
     std::vector<VkImageMemoryBarrier> preCompositionLayoutTransitionBarriers;
@@ -1716,7 +1823,25 @@ CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
     VkCommandBuffer& commandBuffer = frameResources->m_vkCommandBuffer;
     if (commandBuffer != VK_NULL_HANDLE) {
         m_vk.vkFreeCommandBuffers(m_vkDevice, m_vkCommandPool, 1, &commandBuffer);
+        commandBuffer = VK_NULL_HANDLE;
     }
+
+    auto handleComposeVkError = [&](const char* op, VkResult res) {
+        GFXSTREAM_ERROR(
+            "CompositorVk::compose: %s failed with %s (%d); skipping composition %" PRIu32 ".", op,
+            string_VkResult(res), static_cast<int>(res), thisCompositionNumber);
+        if (res == VK_ERROR_DEVICE_LOST) {
+            vk_util::getVkCheckCallbacks().callIfExists(
+                &vk_util::VkCheckCallbacks::onVkErrorDeviceLost);
+            m_vkQueueHasUnfinishedWork.store(true, std::memory_order_release);
+            return;
+        }
+        if (commandBuffer != VK_NULL_HANDLE) {
+            m_vk.vkFreeCommandBuffers(m_vkDevice, m_vkCommandPool, 1, &commandBuffer);
+            commandBuffer = VK_NULL_HANDLE;
+        }
+        returnFrameResources(frameResources);
+    };
 
     const VkCommandBufferAllocateInfo commandBufferAllocInfo = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -1724,7 +1849,13 @@ CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
         .commandBufferCount = 1,
     };
-    VK_CHECK(m_vk.vkAllocateCommandBuffers(m_vkDevice, &commandBufferAllocInfo, &commandBuffer));
+    VkResult res =
+        m_vk.vkAllocateCommandBuffers(m_vkDevice, &commandBufferAllocInfo, &commandBuffer);
+    if (res != VK_SUCCESS) {
+        commandBuffer = VK_NULL_HANDLE;
+        handleComposeVkError("vkAllocateCommandBuffers", res);
+        return getCompletedFuture();
+    }
 
     m_debugUtilsHelper.addDebugLabel(commandBuffer, "CompositorVk composition:%d command buffer",
                                      thisCompositionNumber);
@@ -1733,7 +1864,11 @@ CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    VK_CHECK(m_vk.vkBeginCommandBuffer(commandBuffer, &beginInfo));
+    res = m_vk.vkBeginCommandBuffer(commandBuffer, &beginInfo);
+    if (res != VK_SUCCESS) {
+        handleComposeVkError("vkBeginCommandBuffer", res);
+        return getCompletedFuture();
+    }
 
     m_debugUtilsHelper.cmdBeginDebugLabel(commandBuffer,
                                           "CompositorVk composition:%d into ColorBuffer:%d",
@@ -1826,9 +1961,21 @@ CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
         YuvOrDefaultGfxstreamFormat sampledImageFormat =
             compositionVk.layerSourceSamplerFormats[layerIndex];
 
-        VkPipelineLayout layerPipelineLayout = m_formatResources[sampledImageFormat].pipelineLayout;
-        VkDescriptorSet layerDescriptorSet =
-            frameResources->m_layerDescriptorSets[sampledImageFormat][layerIndex];
+        auto formatResourcesIt = m_formatResources.find(sampledImageFormat);
+        auto descriptorSetsIt = frameResources->m_layerDescriptorSets.find(sampledImageFormat);
+        if (formatResourcesIt == m_formatResources.end() ||
+            descriptorSetsIt == frameResources->m_layerDescriptorSets.end() ||
+            layerIndex >= descriptorSetsIt->second.size()) {
+            const std::string formatString = ToString(sampledImageFormat.underlying);
+            GFXSTREAM_ERROR(
+                "CompositorVk::compose: missing descriptor/format resources for composition "
+                "%" PRIu32 " layer %" PRIu32 " (format %s); skipping layer.",
+                thisCompositionNumber, layerIndex, formatString.c_str());
+            m_debugUtilsHelper.cmdEndDebugLabel(commandBuffer);
+            continue;
+        }
+        VkPipelineLayout layerPipelineLayout = formatResourcesIt->second.pipelineLayout;
+        VkDescriptorSet layerDescriptorSet = descriptorSetsIt->second[layerIndex];
 
         m_vk.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                      layerPipelineLayout,
@@ -1889,13 +2036,21 @@ CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
 
     m_debugUtilsHelper.cmdEndDebugLabel(commandBuffer);
 
-    VK_CHECK(m_vk.vkEndCommandBuffer(commandBuffer));
+    res = m_vk.vkEndCommandBuffer(commandBuffer);
+    if (res != VK_SUCCESS) {
+        handleComposeVkError("vkEndCommandBuffer", res);
+        return getCompletedFuture();
+    }
 
     VkFence composeCompleteFence = frameResources->m_vkFence;
     m_debugUtilsHelper.addDebugLabel(
         composeCompleteFence, "CompositorVk composition:%d complete fence", thisCompositionNumber);
 
-    VK_CHECK(m_vk.vkResetFences(m_vkDevice, 1, &composeCompleteFence));
+    res = m_vk.vkResetFences(m_vkDevice, 1, &composeCompleteFence);
+    if (res != VK_SUCCESS) {
+        handleComposeVkError("vkResetFences", res);
+        return getCompletedFuture();
+    }
 
     const VkPipelineStageFlags submitWaitStages[] = {
         VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1913,7 +2068,11 @@ CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
 
     {
         gfxstream::base::AutoLock lock(*m_vkQueueLock);
-        VK_CHECK(m_vk.vkQueueSubmit(m_vkQueue, 1, &submitInfo, composeCompleteFence));
+        res = m_vk.vkQueueSubmit(m_vkQueue, 1, &submitInfo, composeCompleteFence);
+    }
+    if (res != VK_SUCCESS) {
+        handleComposeVkError("vkQueueSubmit", res);
+        return getCompletedFuture();
     }
 
     // Create a future that will return the PerFrameResources to the next
@@ -1926,14 +2085,14 @@ CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
             GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DEFAULT_CATEGORY, "Wait for compose fence",
                                   GFXSTREAM_TRACE_FLOW(traceId));
 
-            VkResult res = m_vk.vkWaitForFences(m_vkDevice, 1, &composeCompleteFence, VK_TRUE,
-                                                kVkWaitForFencesTimeoutNsecs);
-            if (res == VK_TIMEOUT) {
+            VkResult waitRes = m_vk.vkWaitForFences(m_vkDevice, 1, &composeCompleteFence, VK_TRUE,
+                                                    kVkWaitForFencesTimeoutNsecs);
+            if (waitRes == VK_TIMEOUT) {
                 // Retry. If device lost, hopefully this returns immediately.
-                res = m_vk.vkWaitForFences(m_vkDevice, 1, &composeCompleteFence, VK_TRUE,
-                                           kVkWaitForFencesTimeoutNsecs);
+                waitRes = m_vk.vkWaitForFences(m_vkDevice, 1, &composeCompleteFence, VK_TRUE,
+                                               kVkWaitForFencesTimeoutNsecs);
             }
-            VK_CHECK(res);
+            VK_CHECK(waitRes);
             return frameResources;
         }).share();
     m_availableFrameResources.push_back(composeCompleteFutureForResources);
@@ -1989,28 +2148,43 @@ bool operator==(const CompositorVkBase::FrameDescriptorSetsContents& lhs,
     return lhs.descriptorSets == rhs.descriptorSets;
 }
 
-void CompositorVk::updateDescriptorSetsIfChanged(
+bool CompositorVk::updateDescriptorSetsIfChanged(
     const FrameDescriptorSetsContents& descriptorSetsContents, PerFrameResources* frameResources) {
     if (frameResources->m_vkDescriptorSetsContents == descriptorSetsContents) {
-        return;
+        return true;
     }
 
     const uint32_t numRequestedLayers =
         static_cast<uint32_t>(descriptorSetsContents.descriptorSets.size());
     if (numRequestedLayers > kMaxLayersPerFrame) {
-        GFXSTREAM_FATAL("CompositorVk can't compose more than %" PRIu32
-                        " layers. layers asked: %" PRIu32,
+        GFXSTREAM_ERROR("CompositorVk can't compose more than %" PRIu32
+                        " layers (requested %" PRIu32 "); skipping composition.",
                         kMaxLayersPerFrame, numRequestedLayers);
-        return;
+        return false;
     }
 
     std::vector<VkDescriptorImageInfo> descriptorImageInfos(numRequestedLayers);
     std::vector<VkWriteDescriptorSet> descriptorWrites(numRequestedLayers);
+    std::array<UniformBufferBinding*, kMaxLayersPerFrame> layerUboStorages = {};
     for (uint32_t layerIndex = 0; layerIndex < numRequestedLayers; ++layerIndex) {
         const DescriptorSetContents& layerDescriptorSetContents =
             descriptorSetsContents.descriptorSets[layerIndex];
         const YuvOrDefaultGfxstreamFormat sampledImageFormat =
             layerDescriptorSetContents.binding0.sampledImageFormat;
+
+        auto descriptorSetsIt = frameResources->m_layerDescriptorSets.find(sampledImageFormat);
+        auto uboStoragesIt = frameResources->m_layerUboStorages.find(sampledImageFormat);
+        if (descriptorSetsIt == frameResources->m_layerDescriptorSets.end() ||
+            uboStoragesIt == frameResources->m_layerUboStorages.end() ||
+            layerIndex >= descriptorSetsIt->second.size() ||
+            layerIndex >= uboStoragesIt->second.size()) {
+            const std::string formatString = ToString(sampledImageFormat.underlying);
+            GFXSTREAM_ERROR(
+                "CompositorVk::updateDescriptorSetsIfChanged: missing descriptor/UBO resources "
+                "for format %s at layer %" PRIu32 "; skipping composition.",
+                formatString.c_str(), layerIndex);
+            return false;
+        }
 
         descriptorImageInfos[layerIndex] = VkDescriptorImageInfo{
             // Empty as we only use immutable samplers.
@@ -2021,7 +2195,7 @@ void CompositorVk::updateDescriptorSetsIfChanged(
 
         descriptorWrites[layerIndex] = VkWriteDescriptorSet{
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = frameResources->m_layerDescriptorSets[sampledImageFormat][layerIndex],
+            .dstSet = descriptorSetsIt->second[layerIndex],
             .dstBinding = 0,
             .dstArrayElement = 0,
             .descriptorCount = 1,
@@ -2029,15 +2203,20 @@ void CompositorVk::updateDescriptorSetsIfChanged(
             .pImageInfo = &descriptorImageInfos[layerIndex],
         };
 
-        UniformBufferBinding* layerUboStorage =
-            frameResources->m_layerUboStorages[sampledImageFormat][layerIndex];
-        *layerUboStorage = layerDescriptorSetContents.binding1;
+        layerUboStorages[layerIndex] = uboStoragesIt->second[layerIndex];
     }
 
-    m_vk.vkUpdateDescriptorSets(m_vkDevice, descriptorWrites.size(), descriptorWrites.data(), 0,
-                                nullptr);
+    for (uint32_t layerIndex = 0; layerIndex < numRequestedLayers; ++layerIndex) {
+        *layerUboStorages[layerIndex] = descriptorSetsContents.descriptorSets[layerIndex].binding1;
+    }
+
+    if (!descriptorWrites.empty()) {
+        m_vk.vkUpdateDescriptorSets(m_vkDevice, static_cast<uint32_t>(descriptorWrites.size()),
+                                    descriptorWrites.data(), 0, nullptr);
+    }
 
     frameResources->m_vkDescriptorSetsContents = descriptorSetsContents;
+    return true;
 }
 
 void CompositorVk::drawScreenMask(const ImageDrawParams& params) {
@@ -2059,9 +2238,24 @@ void CompositorVk::drawScreenBackground(const ImageDrawParams& params) {
 }
 
 void CompositorVk::drawImage(const ImageDrawParams& params, VkImageView imageView) {
-    if (!params.frameResources ||
-        params.frameResources->m_curDataIndex >= kMaxImmediateDrawsPerFrame) {
-        GFXSTREAM_ERROR("CompositorVk::%s Requested too many immediate mode draws", __func__);
+    if (!params.frameResources) {
+        GFXSTREAM_ERROR("CompositorVk::%s: null immediate mode frameResources; skipping draw.",
+                        __func__);
+        return;
+    }
+    if (params.frameResources->m_curDataIndex >= kMaxImmediateDrawsPerFrame ||
+        params.frameResources->m_curDataIndex >= params.frameResources->m_descriptorSets.size() ||
+        params.frameResources->m_curDataIndex >= params.frameResources->m_uboStorages.size()) {
+        GFXSTREAM_ERROR("CompositorVk::%s: immediate mode draw index %" PRIu32
+                        " exceeds bounds (max=%" PRIu32
+                        ", descriptorSets=%zu, uboStorages=%zu); skipping draw.",
+                        __func__, params.frameResources->m_curDataIndex, kMaxImmediateDrawsPerFrame,
+                        params.frameResources->m_descriptorSets.size(),
+                        params.frameResources->m_uboStorages.size());
+        return;
+    }
+    if (imageView == VK_NULL_HANDLE) {
+        GFXSTREAM_ERROR("CompositorVk::%s: invalid imageView; skipping draw.", __func__);
         return;
     }
 
@@ -2070,7 +2264,8 @@ void CompositorVk::drawImage(const ImageDrawParams& params, VkImageView imageVie
 
     auto targetFormatOpt = ToGfxstreamFormat(params.targetFormat);
     if (!targetFormatOpt) {
-        GFXSTREAM_FATAL("Failed to convert format %s.", string_VkFormat(params.targetFormat));
+        GFXSTREAM_ERROR("CompositorVk::%s: failed to convert format %s; skipping draw.", __func__,
+                        string_VkFormat(params.targetFormat));
         return;
     }
     const GfxstreamFormat targetFormat = *targetFormatOpt;
@@ -2087,8 +2282,16 @@ void CompositorVk::drawImage(const ImageDrawParams& params, VkImageView imageVie
         const std::string sampledImageFormatString =
             ToString(graphicsPipelineKey.sampledImageFormat.underlying);
 
-        GFXSTREAM_FATAL("Failed to find pipeline resources for render-target:%s sampled-image:%s",
-                        renderTargetFormatString.c_str(), sampledImageFormatString.c_str());
+        GFXSTREAM_ERROR(
+            "CompositorVk::%s: failed to find pipeline resources for render-target:%s "
+            "sampled-image:%s; skipping draw.",
+            __func__, renderTargetFormatString.c_str(), sampledImageFormatString.c_str());
+        return;
+    }
+    auto formatResourcesIt = m_formatResources.find(sampledImageFormat);
+    if (formatResourcesIt == m_formatResources.end()) {
+        GFXSTREAM_ERROR("CompositorVk::%s: failed to find format resources; skipping draw.",
+                        __func__);
         return;
     }
 
@@ -2244,8 +2447,8 @@ void CompositorVk::drawImage(const ImageDrawParams& params, VkImageView imageVie
     m_vk.vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
 
     m_vk.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                 m_formatResources[sampledImageFormat].pipelineLayout, 0, 1,
-                                 &descriptorSet, 0, nullptr);
+                                 formatResourcesIt->second.pipelineLayout, 0, 1, &descriptorSet, 0,
+                                 nullptr);
 
     m_vk.vkCmdDrawIndexed(commandBuffer, static_cast<uint32_t>(k_indices.size()), 1, 0, 0, 0);
 

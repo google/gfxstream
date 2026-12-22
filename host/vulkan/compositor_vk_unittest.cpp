@@ -1595,6 +1595,290 @@ TEST_F(CompositorVkTest, ComposeUpToMaxLayersPerFrame) {
     }
 }
 
+// Verifies that requests exceeding kMaxLayersPerFrame log an error and skip composition instead
+// of aborting, leave the target untouched, and preserve per-frame slots for subsequent frames.
+TEST_F(CompositorVkTest, ExceedingMaxLayersPerFrameSkipsComposition) {
+    auto compositor = createCompositor();
+    ASSERT_NE(compositor, nullptr);
+
+    auto target = TargetImage::create(*k_vk, m_vkDevice, m_vkPhysicalDevice, m_compositorVkQueue,
+                                      m_vkCommandPool, 64, 64);
+    ASSERT_NE(target, nullptr);
+    fillImageWith(target.get(), kColorRed);
+
+    const ColorBufferVkImageInfo* targetInfo = createImageTransitionInfo(target.get());
+
+    CompositionRequestVk oversizedRequest = {
+        .target = targetInfo,
+    };
+    for (uint32_t i = 0; i < kMaxLayersPerFrame + 1; ++i) {
+        oversizedRequest.layers.emplace_back(CompositionRequestLayerVk{
+            .source = nullptr,
+            .props =
+                {
+                    .composeMode = HWC2_COMPOSITION_SOLID_COLOR,
+                    .displayFrame = {0, 0, 64, 64},
+                    .alpha = 1.0f,
+                    .color = {.r = 0, .g = 255, .b = 0, .a = 255},
+                },
+        });
+    }
+
+    // Submit more oversized frames than maxFramesInFlight to verify no frame slots are leaked.
+    for (uint32_t i = 0; i < 5; ++i) {
+        auto waitable = compositor->compose(oversizedRequest);
+        waitable.wait();
+        checkImageFilledWith(target.get(), kColorRed);
+    }
+
+    // Follow-up valid composition must still succeed.
+    CompositionRequestVk validRequest = {
+        .target = targetInfo,
+        .layers = {oversizedRequest.layers.front()},
+    };
+    auto validWaitable = compositor->compose(validRequest);
+    validWaitable.wait();
+    checkImageFilledWith(target.get(), kColorGreen);
+}
+
+// Verifies that invalid targets, null image views, and unsupported render-target or sampled
+// formats skip composition without aborting and allow subsequent valid frames to succeed.
+TEST_F(CompositorVkTest, InvalidCompositionRequestsSkipWithoutAborting) {
+    // Use an empty YCbCr sampler pool so YUV sampled formats have no pipeline regardless of host
+    // Vulkan YCbCr support, and to verify descriptor pool sizing with a single format layout.
+    vk_util::YcbcrSamplerPool emptyYcbcrPool;
+    auto compositor = CompositorVk::create(
+        *k_vk, m_vkDevice, m_vkPhysicalDevice, m_compositorVkQueue, m_compositorVkQueueLock,
+        m_compositorQueueFamilyIndex, /*maxFramesInFlight=*/3, &emptyYcbcrPool, m_imageSupport,
+        DebugUtilsHelper::withUtilsDisabled());
+    ASSERT_NE(compositor, nullptr);
+
+    auto target = TargetImage::create(*k_vk, m_vkDevice, m_vkPhysicalDevice, m_compositorVkQueue,
+                                      m_vkCommandPool, 64, 64);
+    ASSERT_NE(target, nullptr);
+    auto source = createImageWithColor<SourceImage>(64, 64, kColorGreen);
+    ASSERT_NE(source, nullptr);
+    fillImageWith(target.get(), kColorRed);
+
+    const ColorBufferVkImageInfo* validTargetInfo = createImageTransitionInfo(target.get());
+    const ColorBufferVkImageInfo* validSourceInfo = createImageTransitionInfo(source.get());
+
+    // 1. Null target.
+    {
+        CompositionRequestVk req = {.target = nullptr};
+        compositor->compose(req).wait();
+        checkImageFilledWith(target.get(), kColorRed);
+    }
+
+    // 2. Unsupported render-target format (no VkRenderPass).
+    {
+        ColorBufferVkImageInfo badFormatTarget = *validTargetInfo;
+        badFormatTarget.id = 10001;
+        badFormatTarget.imageFormat = GfxstreamFormat::R16G16B16A16_FLOAT;
+        CompositionRequestVk req = {.target = &badFormatTarget};
+        compositor->compose(req).wait();
+        checkImageFilledWith(target.get(), kColorRed);
+    }
+
+    // 3. Target with null VkImageView (RenderTarget creation fails).
+    {
+        ColorBufferVkImageInfo nullViewTarget = *validTargetInfo;
+        nullViewTarget.id = 10002;
+        nullViewTarget.imageView = VK_NULL_HANDLE;
+        CompositionRequestVk req = {.target = &nullViewTarget};
+        compositor->compose(req).wait();
+        checkImageFilledWith(target.get(), kColorRed);
+    }
+
+    // 4. Source layer with unsupported YUV sampled format (no pipeline).
+    {
+        ColorBufferVkImageInfo unsupportedYuvSource = *validSourceInfo;
+        unsupportedYuvSource.id = 10003;
+        unsupportedYuvSource.imageFormat = GfxstreamFormat::NV12;
+        CompositionRequestVk req = {
+            .target = validTargetInfo,
+            .layers =
+                {
+                    CompositionRequestLayerVk{
+                        .source = &unsupportedYuvSource,
+                        .props =
+                            {
+                                .composeMode = HWC2_COMPOSITION_DEVICE,
+                                .displayFrame = {0, 0, 64, 64},
+                                .crop = {0.0f, 0.0f, 64.0f, 64.0f},
+                                .blendMode = HWC2_BLEND_MODE_PREMULTIPLIED,
+                                .alpha = 1.0f,
+                                .transform = HWC_TRANSFORM_NONE,
+                            },
+                    },
+                },
+        };
+        compositor->compose(req).wait();
+        checkImageFilledWith(target.get(), kColorRed);
+    }
+
+    // 5. Source layer with null VkImageView.
+    {
+        ColorBufferVkImageInfo nullViewSource = *validSourceInfo;
+        nullViewSource.id = 10004;
+        nullViewSource.imageView = VK_NULL_HANDLE;
+        CompositionRequestVk req = {
+            .target = validTargetInfo,
+            .layers =
+                {
+                    CompositionRequestLayerVk{
+                        .source = &nullViewSource,
+                        .props =
+                            {
+                                .composeMode = HWC2_COMPOSITION_DEVICE,
+                                .displayFrame = {0, 0, 64, 64},
+                                .crop = {0.0f, 0.0f, 64.0f, 64.0f},
+                                .blendMode = HWC2_BLEND_MODE_PREMULTIPLIED,
+                                .alpha = 1.0f,
+                                .transform = HWC_TRANSFORM_NONE,
+                            },
+                    },
+                },
+        };
+        compositor->compose(req).wait();
+        checkImageFilledWith(target.get(), kColorRed);
+    }
+
+    // Follow-up valid composition must still succeed.
+    CompositionRequestVk validReq = {
+        .target = validTargetInfo,
+        .layers =
+            {
+                CompositionRequestLayerVk{
+                    .source = validSourceInfo,
+                    .props =
+                        {
+                            .composeMode = HWC2_COMPOSITION_DEVICE,
+                            .displayFrame = {0, 0, 64, 64},
+                            .crop = {0.0f, 0.0f, 64.0f, 64.0f},
+                            .blendMode = HWC2_BLEND_MODE_PREMULTIPLIED,
+                            .alpha = 1.0f,
+                            .transform = HWC_TRANSFORM_NONE,
+                        },
+                },
+            },
+    };
+    compositor->compose(validReq).wait();
+    checkImageFilledWith(target.get(), kColorGreen);
+}
+
+// Verifies that drawImage skips invalid target formats and null image views without aborting or
+// consuming immediate-mode draw slots.
+TEST_F(CompositorVkTest, DrawImageInvalidParamsSkipWithoutAborting) {
+    auto compositor = createCompositor();
+    ASSERT_NE(compositor, nullptr);
+
+    auto source = createImageWithColor<SourceImage>(64, 64, kColorGreen);
+    ASSERT_NE(source, nullptr);
+
+    auto* imResources = compositor->acquireImmediateModeResources();
+    ASSERT_NE(imResources, nullptr);
+
+    CompositorVk::ImageDrawParams params = {
+        .commandBuffer = VK_NULL_HANDLE,
+        .targetFormat = static_cast<VkFormat>(0x7fffffff),
+        .targetWidth = 64,
+        .targetHeight = 64,
+        .targetRenderPass = VK_NULL_HANDLE,
+        .targetFramebuffer = VK_NULL_HANDLE,
+        .frameResources = imResources,
+    };
+
+    // Unconvertible VkFormat.
+    compositor->drawImage(params, source->m_vkImageView);
+    EXPECT_EQ(imResources->m_curDataIndex, 0u);
+
+    // Convertible VkFormat with no matching graphics pipeline.
+    params.targetFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    compositor->drawImage(params, source->m_vkImageView);
+    EXPECT_EQ(imResources->m_curDataIndex, 0u);
+
+    // Null image view.
+    params.targetFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    compositor->drawImage(params, VK_NULL_HANDLE);
+    EXPECT_EQ(imResources->m_curDataIndex, 0u);
+
+    compositor->releaseImmediateModeResources(imResources);
+}
+
+struct ComposeFaultState {
+    const VulkanDispatch* origVk = nullptr;
+    bool failNextQueueSubmit = false;
+    uint32_t submitCalls = 0;
+};
+
+ComposeFaultState* gComposeFaultState = nullptr;
+
+// Verifies that a transient vkQueueSubmit error skips composition, returns per-frame resources,
+// and allows subsequent frames to render normally.
+TEST_F(CompositorVkTest, ComposeQueueSubmitErrorSkipsAndRecovers) {
+    ComposeFaultState state;
+    state.origVk = k_vk;
+    gComposeFaultState = &state;
+    struct StateReset {
+        ~StateReset() { gComposeFaultState = nullptr; }
+    } stateReset;
+
+    VulkanDispatch wrappedVk = *k_vk;
+    wrappedVk.vkQueueSubmit = [](VkQueue queue, uint32_t submitCount, const VkSubmitInfo* submits,
+                                 VkFence fence) -> VkResult {
+        ++gComposeFaultState->submitCalls;
+        if (gComposeFaultState->failNextQueueSubmit) {
+            gComposeFaultState->failNextQueueSubmit = false;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        return gComposeFaultState->origVk->vkQueueSubmit(queue, submitCount, submits, fence);
+    };
+
+    auto compositor = CompositorVk::create(
+        wrappedVk, m_vkDevice, m_vkPhysicalDevice, m_compositorVkQueue, m_compositorVkQueueLock,
+        m_compositorQueueFamilyIndex, /*maxFramesInFlight=*/3, &m_YcbcrSamplerPool, m_imageSupport,
+        DebugUtilsHelper::withUtilsDisabled());
+    ASSERT_NE(compositor, nullptr);
+
+    auto target = TargetImage::create(*k_vk, m_vkDevice, m_vkPhysicalDevice, m_compositorVkQueue,
+                                      m_vkCommandPool, 64, 64);
+    ASSERT_NE(target, nullptr);
+    fillImageWith(target.get(), kColorRed);
+
+    CompositionRequestVk req = {
+        .target = createImageTransitionInfo(target.get()),
+        .layers =
+            {
+                CompositionRequestLayerVk{
+                    .source = nullptr,
+                    .props =
+                        {
+                            .composeMode = HWC2_COMPOSITION_SOLID_COLOR,
+                            .displayFrame = {0, 0, 64, 64},
+                            .alpha = 1.0f,
+                            .color = {.r = 0, .g = 255, .b = 0, .a = 255},
+                        },
+                },
+            },
+    };
+
+    const uint32_t submitCallsBefore = state.submitCalls;
+    state.failNextQueueSubmit = true;
+    compositor->compose(req).wait();
+    EXPECT_FALSE(state.failNextQueueSubmit);
+    EXPECT_EQ(state.submitCalls, submitCallsBefore + 1u);
+    checkImageFilledWith(target.get(), kColorRed);
+
+    // Run more frames than maxFramesInFlight to verify the failed slot was returned.
+    for (uint32_t i = 0; i < 5; ++i) {
+        fillImageWith(target.get(), kColorRed);
+        compositor->compose(req).wait();
+        checkImageFilledWith(target.get(), kColorGreen);
+    }
+    EXPECT_EQ(state.submitCalls, submitCallsBefore + 6u);
+}
+
 }  // namespace
 }  // namespace vk
 }  // namespace host
