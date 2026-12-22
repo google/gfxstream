@@ -51,11 +51,14 @@ class VulkanTestHelper {
     // Optional parameters for the `initialize()` function
     struct InitializationOptions {
         std::optional<VkApplicationInfo> appInfo;
-        VkPhysicalDeviceFeatures deviceFeatures;
+        VkPhysicalDeviceFeatures deviceFeatures = {};
         std::vector<std::string> enabledExtensions;  // enabled extensions for vkCreateInstance
+        // Force ASTC LDR emulation even if the host ICD natively supports ASTC.
+        bool forceAstcEmulation = false;
     };
 
-    void initialize(const InitializationOptions& options = {});
+    void initialize();
+    void initialize(const InitializationOptions& options);
 
     // Destroys all the Vulkan objects. This is normally automatically called by the destructor but
     // can be called manually to allow checking if there are any validation errors at destruction.
