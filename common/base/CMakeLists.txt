@@ -152,6 +152,7 @@ if (APPLE)
         "")
 elseif (WIN32)
     set(gfxstream_common_base_test_srcs
+        Thread_win32_unittest.cpp
         Win32UnicodeString_unittest.cpp)
     set(gfxstream_common_base_test_deps
         gfxstream_common_base_windows_compat)
