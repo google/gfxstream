@@ -18,6 +18,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <thread>
@@ -30,10 +31,13 @@
 
 #include "gfxstream/BumpPool.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
+#include "gfxstream/host/GfxApiLogger.h"
 #include "gfxstream/host/features.h"
 #include "vulkan/render_thread_info_vk.h"
+#include "vulkan/vk_decoder_context.h"
 #include "vulkan/vk_decoder_global_state.h"
 #include "vulkan/vk_snapshot_handles.h"
+#include "vulkan/vulkan_boxed_handles.h"
 #include "vulkan/vulkan_dispatch.h"
 
 namespace gfxstream {
@@ -251,6 +255,315 @@ TEST_F(VkEmulationBufferTransferTest, RoundTripsDepthStencilColorBufferContents)
     if (testedFormats == 0) {
         GTEST_SKIP() << "No packed depth/stencil format supported by this driver";
     }
+}
+
+TEST_F(VkEmulationBufferTransferTest, ReadOnlyUsesDoNotStartFromUndefinedLayout) {
+    const VkImageLayout defaultGuestLayout =
+        mVkEmu->adjustImageLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+
+    enum class Use { kCompositionSource, kDisplay, kCompositionTarget };
+    struct TestCase {
+        const char* name;
+        Use use;
+        VkImageLayout expectedPreBorrowLayout;
+    };
+    const TestCase testCases[] = {
+        {"composition source", Use::kCompositionSource, defaultGuestLayout},
+        {"display", Use::kDisplay, defaultGuestLayout},
+        // The previous contents of a composition target are not needed.
+        {"composition target", Use::kCompositionTarget, VK_IMAGE_LAYOUT_UNDEFINED},
+    };
+
+    uint32_t colorBufferHandle = 20;
+    for (const TestCase& testCase : testCases) {
+        SCOPED_TRACE(testCase.name);
+
+        ++colorBufferHandle;
+        ASSERT_TRUE(mVkEmu->createVkColorBuffer(
+            /*width=*/8, /*height=*/8, GfxstreamFormat::R8G8B8A8_UNORM, colorBufferHandle,
+            /*vulkanOnly=*/true, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1));
+        // The host has not used the ColorBuffer yet and does not know its layout.
+        ASSERT_EQ(mVkEmu->getColorBufferCurrentLayout(colorBufferHandle),
+                  VK_IMAGE_LAYOUT_UNDEFINED);
+
+        const std::unique_ptr<ColorBufferVkImageInfo> info =
+            testCase.use == Use::kDisplay
+                ? mVkEmu->prepareColorBufferForDisplay(colorBufferHandle)
+                : mVkEmu->prepareColorBufferForComposition(
+                      colorBufferHandle,
+                      /*colorBufferIsTarget=*/testCase.use == Use::kCompositionTarget);
+        ASSERT_NE(info, nullptr);
+        EXPECT_EQ(info->preBorrowLayout, testCase.expectedPreBorrowLayout);
+
+        mVkEmu->teardownVkColorBuffer(colorBufferHandle);
+    }
+}
+
+// With GuestVulkanOnly, on_vkQueueSubmit() does not write back the layout in which the guest leaves
+// a ColorBuffer, so the layout is unknown when the ColorBuffer is composed for the first time. The
+// transition for that composition must keep what the guest rendered.
+TEST(VkEmulationCompositionTest, FirstCompositionKeepsGuestContents) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+        << "Failed to configure graphics test environment";
+
+    VulkanDispatch* vk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(vk, nullptr);
+
+    gfxstream::host::FeatureSet features;
+    features.GlDirectMem.setEnabled(true);
+    features.GuestVulkanOnly.setEnabled(true);
+    std::unique_ptr<VkEmulation> vkEmu = VkEmulation::create(vk, {}, features);
+    ASSERT_NE(vkEmu, nullptr);
+    if (!vkEmu->supportsExternalMemoryImport()) {
+        GTEST_SKIP() << "The guest can't import ColorBuffers with this driver.";
+    }
+    vkEmu->initFeatures(VkEmulation::Features{
+        .useVulkanComposition = true,
+        .guestVulkanOnly = true,
+    });
+    auto* compositor = static_cast<CompositorVk*>(vkEmu->getCompositor());
+    ASSERT_NE(compositor, nullptr);
+
+    VkDecoderGlobalState::initialize(vkEmu.get());
+    struct ScopedDecoderStateReset {
+        ~ScopedDecoderStateReset() { VkDecoderGlobalState::reset(); }
+    } scopedDecoderStateReset;
+    auto* state = VkDecoderGlobalState::get();
+    ASSERT_NE(state, nullptr);
+
+    // Do not make this smaller: without the fallback, a Radeon 8060S loses the contents at 256x256
+    // but not at 64x64.
+    constexpr uint32_t kWidth = 256;
+    constexpr uint32_t kHeight = 256;
+    constexpr uint32_t kSourceHandle = 6001;
+    constexpr uint32_t kTargetHandle = 6002;
+    for (uint32_t handle : {kSourceHandle, kTargetHandle}) {
+        ASSERT_TRUE(vkEmu->createVkColorBuffer(kWidth, kHeight, GfxstreamFormat::R8G8B8A8_UNORM,
+                                               handle, /*vulkanOnly=*/true,
+                                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                               /*mipLevels=*/1));
+    }
+
+    // Create a guest device.
+    RenderThreadInfoVk renderThreadInfo;
+    renderThreadInfo.ctx_id = 1;
+    gfxstream::base::BumpPool pool;
+    gfxstream::host::GfxApiLogger logger;
+    const VkDecoderContext context = {
+        .processName = "guest",
+        .gfxApiLogger = &logger,
+    };
+    const VkApplicationInfo appInfo = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "guest",
+        .apiVersion = VK_API_VERSION_1_1,
+    };
+    const VkInstanceCreateInfo instanceCi = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &appInfo,
+    };
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateInstance(&pool, kInvalidSnapshotApiCallHandle,
+                                                     &instanceCi, nullptr, &boxedInstance));
+    uint32_t physicalDeviceCount = 1;
+    VkPhysicalDevice boxedPhysicalDevice = VK_NULL_HANDLE;
+    state->on_vkEnumeratePhysicalDevices(&pool, kInvalidSnapshotApiCallHandle, boxedInstance,
+                                         &physicalDeviceCount, &boxedPhysicalDevice);
+    ASSERT_NE(boxedPhysicalDevice, VK_NULL_HANDLE);
+    constexpr uint32_t kQueueFamilyIndex = 0;
+    const float queuePriority = 1.0f;
+    const VkDeviceQueueCreateInfo queueCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = kQueueFamilyIndex,
+        .queueCount = 1,
+        .pQueuePriorities = &queuePriority,
+    };
+    const VkDeviceCreateInfo deviceCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queueCi,
+    };
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              state->on_vkCreateDevice(&pool, kInvalidSnapshotApiCallHandle, boxedPhysicalDevice,
+                                       &deviceCi, nullptr, &boxedDevice));
+    VkQueue boxedQueue = VK_NULL_HANDLE;
+    state->on_vkGetDeviceQueue(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, kQueueFamilyIndex,
+                               /*queueIndex=*/0, &boxedQueue);
+    ASSERT_NE(boxedQueue, VK_NULL_HANDLE);
+
+    // Import the source ColorBuffer into the guest's own VkImage.
+    const auto sourceInfo = vkEmu->getColorBufferInfo(kSourceHandle);
+    ASSERT_TRUE(sourceInfo.has_value());
+    const VkExternalMemoryImageCreateInfo externalMemoryImageCi = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .handleTypes = static_cast<VkExternalMemoryHandleTypeFlags>(
+            vkEmu->getDefaultExternalMemoryHandleType()),
+    };
+    VkImageCreateInfo imageCi = sourceInfo->imageCreateInfoShallow;
+    imageCi.pNext = &externalMemoryImageCi;
+    imageCi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    imageCi.queueFamilyIndexCount = 0;
+    imageCi.pQueueFamilyIndices = nullptr;
+    imageCi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage boxedImage = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                                  &imageCi, nullptr, &boxedImage));
+    VkImage image = unbox_VkImage(Boxed<VkImage>(boxedImage));
+    VkMemoryDedicatedAllocateInfo dedicatedAi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .image = image,
+    };
+    const VkImportColorBufferGOOGLE importCb = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_COLOR_BUFFER_GOOGLE,
+        .pNext = sourceInfo->memory.dedicatedAllocation ? &dedicatedAi : nullptr,
+        .colorBuffer = kSourceHandle,
+    };
+    const VkMemoryAllocateInfo memoryAi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &importCb,
+        .allocationSize = sourceInfo->memory.size,
+        .memoryTypeIndex = 0,
+    };
+    VkDeviceMemory boxedMemory = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              state->on_vkAllocateMemory(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                         &memoryAi, nullptr, &boxedMemory));
+    const VkDeviceMemory memory = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMemory));
+    ASSERT_EQ(VK_SUCCESS, state->on_vkBindImageMemory(&pool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, image, memory, 0));
+    // Binding the memory can replace the underlying image.
+    image = unbox_VkImage(Boxed<VkImage>(boxedImage));
+
+    // Fill the image and release it the way a guest does before it hands the buffer over.
+    const VkCommandPoolCreateInfo commandPoolCi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .queueFamilyIndex = kQueueFamilyIndex,
+    };
+    VkCommandPool boxedCommandPool = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              state->on_vkCreateCommandPool(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                            &commandPoolCi, nullptr, &boxedCommandPool));
+    const VkCommandPool commandPool = unbox_VkCommandPool(Boxed<VkCommandPool>(boxedCommandPool));
+    const VkCommandBufferAllocateInfo commandBufferAi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = commandPool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkCommandBuffer boxedCommandBuffer = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              state->on_vkAllocateCommandBuffers(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                                 &commandBufferAi, &boxedCommandBuffer));
+    const VkCommandBuffer commandBuffer =
+        unbox_VkCommandBuffer(Boxed<VkCommandBuffer>(boxedCommandBuffer));
+    const VkCommandBufferBeginInfo beginInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    ASSERT_EQ(VK_SUCCESS, state->on_vkBeginCommandBuffer(&pool, kInvalidSnapshotApiCallHandle,
+                                                         boxedCommandBuffer, &beginInfo, context));
+    const VkImageSubresourceRange wholeImage = {
+        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+        .levelCount = 1,
+        .layerCount = 1,
+    };
+    const VkImageMemoryBarrier acquireBarrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = wholeImage,
+    };
+    state->on_vkCmdPipelineBarrier(
+        &pool, kInvalidSnapshotApiCallHandle, boxedCommandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &acquireBarrier);
+    constexpr uint8_t kColor[4] = {51, 153, 204, 255};
+    const VkClearColorValue clearColor = {
+        .float32 = {kColor[0] / 255.0f, kColor[1] / 255.0f, kColor[2] / 255.0f, 1.0f},
+    };
+    dispatch_VkCommandBuffer(Boxed<VkCommandBuffer>(boxedCommandBuffer))
+        ->vkCmdClearColorImage(commandBuffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               &clearColor, 1, &wholeImage);
+    const VkImageMemoryBarrier releaseBarrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .srcQueueFamilyIndex = kQueueFamilyIndex,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+        .image = image,
+        .subresourceRange = wholeImage,
+    };
+    state->on_vkCmdPipelineBarrier(
+        &pool, kInvalidSnapshotApiCallHandle, boxedCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &releaseBarrier);
+    ASSERT_EQ(VK_SUCCESS, state->on_vkEndCommandBuffer(&pool, kInvalidSnapshotApiCallHandle,
+                                                       boxedCommandBuffer, context));
+    const VkSubmitInfo submitInfo = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &commandBuffer,
+    };
+    ASSERT_EQ(VK_SUCCESS, state->on_vkQueueSubmit(&pool, kInvalidSnapshotApiCallHandle, boxedQueue,
+                                                  1, &submitInfo, VK_NULL_HANDLE));
+    ASSERT_EQ(VK_SUCCESS,
+              state->on_vkQueueWaitIdle(&pool, kInvalidSnapshotApiCallHandle, boxedQueue));
+
+    // Compose the source, which covers the whole target.
+    ASSERT_EQ(vkEmu->getColorBufferCurrentLayout(kSourceHandle), VK_IMAGE_LAYOUT_UNDEFINED);
+    const auto target =
+        vkEmu->prepareColorBufferForComposition(kTargetHandle, /*colorBufferIsTarget=*/true);
+    const auto source =
+        vkEmu->prepareColorBufferForComposition(kSourceHandle, /*colorBufferIsTarget=*/false);
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(source, nullptr);
+    CompositionRequestVk compositionRequest = {
+        .target = target.get(),
+    };
+    compositionRequest.layers.emplace_back(CompositionRequestLayerVk{
+        .source = source.get(),
+        .props =
+            {
+                .composeMode = HWC2_COMPOSITION_DEVICE,
+                .displayFrame = {.right = kWidth, .bottom = kHeight},
+                .crop = {.right = kWidth, .bottom = kHeight},
+                .blendMode = HWC2_BLEND_MODE_NONE,
+                .alpha = 1.0f,
+                .transform = HWC_TRANSFORM_NONE,
+            },
+    });
+    compositor->compose(compositionRequest).wait();
+
+    std::vector<uint8_t> pixels;
+    ASSERT_TRUE(vkEmu->readColorBufferToBytes(kTargetHandle, &pixels));
+    ASSERT_GE(pixels.size(), size_t{kWidth} * kHeight * 4);
+    size_t lostPixels = 0;
+    for (size_t i = 0; i < size_t{kWidth} * kHeight * 4; i += 4) {
+        for (size_t channel = 0; channel < 4; ++channel) {
+            if (std::abs(pixels[i + channel] - kColor[channel]) > 1) {
+                ++lostPixels;
+                break;
+            }
+        }
+    }
+    EXPECT_EQ(lostPixels, 0u);
+
+    state->on_vkDestroyCommandPool(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, commandPool,
+                                   nullptr);
+    delete_VkCommandPool(Boxed<VkCommandPool>(boxedCommandPool));
+    state->on_vkDestroyImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, image, nullptr);
+    delete_VkImage(Boxed<VkImage>(boxedImage));
+    state->on_vkFreeMemory(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, memory, nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMemory));
+    state->on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    vkEmu->teardownVkColorBuffer(kSourceHandle);
+    vkEmu->teardownVkColorBuffer(kTargetHandle);
 }
 
 // Builds a global VulkanDispatch populated exclusively with the 5 global-level Vulkan
