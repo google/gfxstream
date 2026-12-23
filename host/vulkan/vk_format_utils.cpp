@@ -476,7 +476,7 @@ std::optional<GfxstreamFormat> ToGfxstreamFormat(VkFormat format) {
     }
 }
 
-const FormatPlaneLayouts* getFormatPlaneLayouts(VkFormat format) {
+static const FormatPlaneLayouts* getFormatPlaneLayouts(VkFormat format) {
     const auto& formatPlaneLayoutsMap = getFormatPlaneLayoutsMap();
 
     auto it = formatPlaneLayoutsMap.find(format);

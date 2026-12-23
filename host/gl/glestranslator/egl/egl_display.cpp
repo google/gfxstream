@@ -691,7 +691,11 @@ void EglDisplay::onSaveAllImages(gfxstream::Stream* stream,
     // but it would introduce overheads because not all share groups need to be
     // saved
     gfxstream::base::AutoLock mutex(m_lock);
+    const GLESiface* iface = EglGlobalInfo::getInstance()->getIface(GLES_2_0);
     for (auto& image : m_eglImages) {
+        if (image.second->sync && iface && iface->waitSync) {
+            iface->waitSync((GLsync)image.second->sync, 0, -1);
+        }
         // In case we loaded textures from a previous snapshot and have not
         // yet restore them to GPU, we do the restoration here.
         // TODO: skip restoration and write saveableTexture directly to the

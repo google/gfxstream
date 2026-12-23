@@ -1027,7 +1027,7 @@ TEST_F(FrameBufferTest, SnapshotLoadFailedContextBindUpdatesPendingState) {
     HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
     ASSERT_NE((HandleType)0, surface);
 
-    auto writeGlThreadStream = [kTestPuid](MemStream* s, HandleType c, HandleType d, HandleType r) {
+    auto writeGlThreadStream = [](MemStream* s, HandleType c, HandleType d, HandleType r) {
         s->putBe32(c);
         s->putBe32(d);
         s->putBe32(r);

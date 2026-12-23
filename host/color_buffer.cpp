@@ -227,10 +227,25 @@ bool repackYuv(uint32_t height, const YuvLayout& srcLayout, const void* srcBytes
 #if GFXSTREAM_ENABLE_HOST_GLES
 // YUVConverter::getYUVOffsets() only implements NV12, YV12, YV21, and P010; NV21 and P210 hit
 // GFXSTREAM_FATAL in ColorBufferGl::getRequiredDataSize()/replaceContents()/readContents() and
-// subUpdate(). Keep EmulationGl::isFormatSupported() unchanged so VirtioGpuFrontend::fillCaps()
-// continues advertising VIRGL_FORMAT_P210 for Vulkan-backed resources.
+// subUpdate(). Depth/stencil formats cannot be read back via GLES glReadPixels (bindFbo attaches
+// to GL_COLOR_ATTACHMENT0 and GLES disallows depth/stencil glReadPixels) and D32_FLOAT_S8_UINT
+// uses a different byte layout between Vulkan (5 bpp packed) and GL (8 bpp). Keep
+// EmulationGl::isFormatSupported() unchanged so VirtioGpuFrontend::fillCaps() continues
+// advertising these formats for Vulkan-backed resources.
 bool supportsColorBufferGlByteSync(GfxstreamFormat format) {
-    return format != GfxstreamFormat::NV21 && format != GfxstreamFormat::P210;
+    switch (format) {
+        case GfxstreamFormat::NV21:
+        case GfxstreamFormat::P210:
+        case GfxstreamFormat::D16_UNORM:
+        case GfxstreamFormat::D24_UNORM:
+        case GfxstreamFormat::D24_UNORM_S8_UINT:
+        case GfxstreamFormat::D32_FLOAT:
+        case GfxstreamFormat::D32_FLOAT_S8_UINT:
+        case GfxstreamFormat::S8_UINT:
+            return false;
+        default:
+            return true;
+    }
 }
 
 enum class LayoutConvertStatus {
@@ -309,6 +324,7 @@ class ColorBuffer::Impl : public LazySnapshotObj<ColorBuffer::Impl> {
                          void* metadata = nullptr);
     bool updateGlFromBytes(const void* bytes, std::size_t bytesSize);
 
+    void markGlDirty();
     bool flushFromGl();
     bool flushFromVk();
     bool flushFromVkBytes(const void* bytes, size_t bytesSize);
@@ -995,6 +1011,22 @@ bool ColorBuffer::Impl::importHandle(void* handle, bool preserveContent) {
     return false;
 }
 
+void ColorBuffer::Impl::markGlDirty() {
+#if GFXSTREAM_ENABLE_HOST_GLES
+    std::lock_guard<std::mutex> lock(mSyncMutex);
+    if (!(mColorBufferGl && mColorBufferVk && mHasVkImageBacking)) {
+        return;
+    }
+    if (mGlAndVkAreSharingExternalMemory) {
+        return;
+    }
+    if (!supportsColorBufferGlByteSync(mFormat) || !mColorBufferGl->canReadYuvContents()) {
+        return;
+    }
+    mGlTexDirty = true;
+#endif
+}
+
 bool ColorBuffer::Impl::flushFromGl() {
     std::lock_guard<std::mutex> lock(mSyncMutex);
     return flushFromGlLocked();
@@ -1012,7 +1044,8 @@ bool ColorBuffer::Impl::flushFromGlLocked() {
 #if GFXSTREAM_ENABLE_HOST_GLES
     if (!supportsColorBufferGlByteSync(mFormat)) {
         GFXSTREAM_WARNING(
-            "Skipping GL-to-VK flush for unsupported GL YUV format on ColorBuffer:%d.", mHandle);
+            "Skipping GL-to-VK flush for unsupported GL format %s on ColorBuffer:%d.",
+            ToString(mFormat).c_str(), mHandle);
         return false;
     }
     if (!mColorBufferGl->canReadYuvContents()) {
@@ -1179,8 +1212,8 @@ bool ColorBuffer::Impl::invalidateForVkLocked() {
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     if (!supportsColorBufferGlByteSync(mFormat)) {
-        GFXSTREAM_WARNING("Skipping GL-to-VK sync for unsupported GL YUV format on ColorBuffer:%d.",
-                          mHandle);
+        GFXSTREAM_WARNING("Skipping GL-to-VK sync for unsupported GL format %s on ColorBuffer:%d.",
+                          ToString(mFormat).c_str(), mHandle);
         return false;
     }
     if (!mColorBufferGl->canReadYuvContents()) {
@@ -1366,6 +1399,8 @@ bool ColorBuffer::flushFromBackend(Backend backend) {
 bool ColorBuffer::importHandle(void* handle, bool preserveContent) {
     return mImpl->importHandle(handle, preserveContent);
 }
+
+void ColorBuffer::markGlDirty() { mImpl->markGlDirty(); }
 
 bool ColorBuffer::flushFromGl() { return mImpl->flushFromGl(); }
 

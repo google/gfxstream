@@ -5910,10 +5910,17 @@ ContextHelper* FrameBuffer::Impl::getPbufferSurfaceContextHelper() const {
 bool FrameBuffer::Impl::bindColorBufferToTexture(HandleType colorBufferHandle) {
     ENSURE_GL_EMULATION_VALUE(false);
 
-    IColorBufferRef colorBuffer = findColorBuffer(colorBufferHandle);
+    ColorBufferPtr colorBuffer =
+        std::static_pointer_cast<ColorBuffer>(findColorBuffer(colorBufferHandle));
 
     AutoLock mutex(m_lock);
-    return m_emulationGl->bindColorBufferToTexture(colorBuffer.get());
+    if (!m_emulationGl->bindColorBufferToTexture(colorBuffer.get())) {
+        return false;
+    }
+    if (colorBuffer) {
+        colorBuffer->markGlDirty();
+    }
+    return true;
 }
 
 bool FrameBuffer::Impl::bindColorBufferToTexture2(HandleType colorBufferHandle) {
@@ -5934,10 +5941,17 @@ bool FrameBuffer::Impl::bindColorBufferToTexture2(HandleType colorBufferHandle) 
 bool FrameBuffer::Impl::bindColorBufferToRenderbuffer(HandleType colorBufferHandle) {
     ENSURE_GL_EMULATION_VALUE(false);
 
-    IColorBufferRef colorBuffer = findColorBuffer(colorBufferHandle);
+    ColorBufferPtr colorBuffer =
+        std::static_pointer_cast<ColorBuffer>(findColorBuffer(colorBufferHandle));
 
     AutoLock mutex(m_lock);
-    return m_emulationGl->bindColorBufferToRenderbuffer(colorBuffer.get());
+    if (!m_emulationGl->bindColorBufferToRenderbuffer(colorBuffer.get())) {
+        return false;
+    }
+    if (colorBuffer) {
+        colorBuffer->markGlDirty();
+    }
+    return true;
 }
 
 bool FrameBuffer::Impl::bindContext(HandleType p_context, HandleType p_drawSurface,
