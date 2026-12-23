@@ -262,8 +262,15 @@ void ReadbackWorkerGl::getPixels(uint32_t displayId, void* buf, uint32_t bytes) 
     auto buffer = display.mBuffers[display.mMapCopyIndex];
     s_gles2.glBindBuffer(GL_COPY_READ_BUFFER, buffer);
     void* pixels = s_gles2.glMapBufferRange(GL_COPY_READ_BUFFER, 0, bytes, GL_MAP_READ_BIT);
-    memcpy(buf, pixels, bytes);
-    s_gles2.glUnmapBuffer(GL_COPY_READ_BUFFER);
+    if (pixels) {
+        memcpy(buf, pixels, bytes);
+        s_gles2.glUnmapBuffer(GL_COPY_READ_BUFFER);
+    } else {
+        GFXSTREAM_ERROR(
+            "Failed to map the readback buffer for display:%u, bytes:%u, buffer size:%u, "
+            "error:0x%x",
+            displayId, bytes, display.mBufferSize, s_gles2.glGetError());
+    }
 
     lock.lock();
     display.mIsCopying = false;
