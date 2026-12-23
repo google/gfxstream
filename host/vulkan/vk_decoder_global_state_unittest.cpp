@@ -12530,6 +12530,21 @@ TEST_F(VkDecoderGlobalStateShadowedConsumerTest,
         ASSERT_TRUE(mVkEmu->updateColorBufferFromBytes(kColorBufferHandle, frame2));
         std::memset(readbackPtr, 0, readbackSize);
 
+        // Re-record boxedCmdBuf before Submit 3: beginInfo sets
+        // VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, so strict drivers (e.g. MoltenVK)
+        // refuse to execute unboxedCmdBuf a second time without a reset and re-record.
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkResetCommandBuffer(
+                                  &mPool, kInvalidSnapshotApiCallHandle, boxedCmdBuf, 0));
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkBeginCommandBuffer(&mPool, kInvalidSnapshotApiCallHandle,
+                                                              boxedCmdBuf, &beginInfo, decoderCtx));
+        mState->on_vkCmdBindDescriptorSets(&mPool, kInvalidSnapshotApiCallHandle, boxedCmdBuf,
+                                           VK_PIPELINE_BIND_POINT_GRAPHICS, unboxedPipeLayout, 0, 1,
+                                           &unboxedDs, 0, nullptr);
+        deviceVk->vkCmdCopyImageToBuffer(unboxedCmdBuf, unboxedImage, VK_IMAGE_LAYOUT_GENERAL,
+                                         readbackBuf, 1, &copyRegion);
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkEndCommandBuffer(&mPool, kInvalidSnapshotApiCallHandle,
+                                                            boxedCmdBuf, decoderCtx));
+
         const VkSemaphoreSubmitInfo waitSem2 = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = unboxedSem,
@@ -22691,8 +22706,10 @@ TEST(VkDecoderGlobalStateExternalBlobTest, ChainsExternalMemoryCreateInfoWhenExt
         };
         getExtBufProps(unbox_VkPhysicalDevice(Boxed<VkPhysicalDevice>(boxedPhysDev)), &probeInfo,
                        &probeProps);
-        const auto extFeatures = probeProps.externalMemoryProperties.externalMemoryFeatures;
-        if ((extFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0 ||
+        const auto& extProps = probeProps.externalMemoryProperties;
+        const auto extFeatures = extProps.externalMemoryFeatures;
+        if ((extProps.compatibleHandleTypes & expectedHandleType) == 0 ||
+            (extFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0 ||
             (extFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0) {
             state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle, boxedInstance,
                                         nullptr);
@@ -22873,7 +22890,10 @@ TEST(VkDecoderGlobalStateExternalBlobTest, ChainsExternalMemoryCreateInfoWhenExt
     EXPECT_EQ(cap.bufferExtStructCount, 1);
     EXPECT_EQ(cap.bufferExtHandleTypes & expectedHandleType, expectedHandleType);
 
-    // Plain VkImage with UNDEFINED initialLayout gets defaultExternalMemoryHandleType chained.
+    // Plain VkImage with UNDEFINED initialLayout gets defaultExternalMemoryHandleType chained
+    // when the driver supports non-dedicated external image export for that handle type; drivers
+    // whose external image handle type requires dedicated allocations (e.g. MoltenVK MTLHeap)
+    // must not inject external handleTypes onto regular suballocated guest images.
     VkImageCreateInfo imgCi = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
@@ -22887,11 +22907,54 @@ TEST(VkDecoderGlobalStateExternalBlobTest, ChainsExternalMemoryCreateInfoWhenExt
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
+    bool imageSupportsNonDedicatedExternalExport = false;
+    auto getImgFmtProps2 = instVk->vkGetPhysicalDeviceImageFormatProperties2
+                               ? instVk->vkGetPhysicalDeviceImageFormatProperties2
+                               : instVk->vkGetPhysicalDeviceImageFormatProperties2KHR;
+    if (getImgFmtProps2) {
+        const VkPhysicalDeviceExternalImageFormatInfo extImgProbeInfo = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+            .pNext = nullptr,
+            .handleType = expectedHandleType,
+        };
+        const VkPhysicalDeviceImageFormatInfo2 imgProbeInfo = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            .pNext = &extImgProbeInfo,
+            .format = imgCi.format,
+            .type = imgCi.imageType,
+            .tiling = imgCi.tiling,
+            .usage = imgCi.usage,
+            .flags = imgCi.flags,
+        };
+        VkExternalImageFormatProperties extImgProbeProps = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+            .pNext = nullptr,
+        };
+        VkImageFormatProperties2 imgProbeProps = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+            .pNext = &extImgProbeProps,
+        };
+        if (getImgFmtProps2(unbox_VkPhysicalDevice(Boxed<VkPhysicalDevice>(boxedPhysDev)),
+                            &imgProbeInfo, &imgProbeProps) == VK_SUCCESS) {
+            const auto& extMemProps = extImgProbeProps.externalMemoryProperties;
+            imageSupportsNonDedicatedExternalExport =
+                (extMemProps.compatibleHandleTypes & expectedHandleType) != 0 &&
+                (extMemProps.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) !=
+                    0 &&
+                (extMemProps.externalMemoryFeatures &
+                 VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) == 0;
+        }
+    }
     VkImage boxedImg = VK_NULL_HANDLE;
     ASSERT_EQ(VK_SUCCESS, state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
                                                   &imgCi, nullptr, &boxedImg));
-    EXPECT_EQ(cap.imageExtStructCount, 1);
-    EXPECT_EQ(cap.imageExtHandleTypes & expectedHandleType, expectedHandleType);
+    if (imageSupportsNonDedicatedExternalExport) {
+        EXPECT_EQ(cap.imageExtStructCount, 1);
+        EXPECT_EQ(cap.imageExtHandleTypes & expectedHandleType, expectedHandleType);
+    } else {
+        EXPECT_EQ(cap.imageExtStructCount, 0);
+        EXPECT_EQ(cap.imageExtHandleTypes, 0u);
+    }
 
     if (devVk->vkGetDeviceImageMemoryRequirements) {
         VkDeviceImageMemoryRequirements devImgReqs = {
@@ -22901,8 +22964,13 @@ TEST(VkDecoderGlobalStateExternalBlobTest, ChainsExternalMemoryCreateInfoWhenExt
         VkMemoryRequirements2 memReqs2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
         state->on_vkGetDeviceImageMemoryRequirements(&pool, kInvalidSnapshotApiCallHandle,
                                                      boxedDevice, &devImgReqs, &memReqs2);
-        EXPECT_EQ(cap.imgReqExtStructCount, 1);
-        EXPECT_EQ(cap.imgReqExtHandleTypes & expectedHandleType, expectedHandleType);
+        if (imageSupportsNonDedicatedExternalExport) {
+            EXPECT_EQ(cap.imgReqExtStructCount, 1);
+            EXPECT_EQ(cap.imgReqExtHandleTypes & expectedHandleType, expectedHandleType);
+        } else {
+            EXPECT_EQ(cap.imgReqExtStructCount, 0);
+            EXPECT_EQ(cap.imgReqExtHandleTypes, 0u);
+        }
     }
 
     // VkImage with a zero-handleTypes VkExternalMemoryImageCreateInfo is updated in-place
@@ -22918,7 +22986,11 @@ TEST(VkDecoderGlobalStateExternalBlobTest, ChainsExternalMemoryCreateInfoWhenExt
     ASSERT_EQ(VK_SUCCESS, state->on_vkCreateImage(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
                                                   &imgZeroExtCi, nullptr, &boxedImgZeroExt));
     EXPECT_EQ(cap.imageExtStructCount, 1);
-    EXPECT_EQ(cap.imageExtHandleTypes & expectedHandleType, expectedHandleType);
+    if (imageSupportsNonDedicatedExternalExport) {
+        EXPECT_EQ(cap.imageExtHandleTypes & expectedHandleType, expectedHandleType);
+    } else {
+        EXPECT_EQ(cap.imageExtHandleTypes, 0u);
+    }
 
     // VkImage with PREINITIALIZED initialLayout must NOT get external handleTypes
     // (VUID-VkImageCreateInfo-pNext-01443).

@@ -16846,6 +16846,12 @@ class VkDecoderGlobalState::Impl {
 
         VkResult result =
             waitForSyncFdFenceWithWaitState(device, vk, fence, *waitState, deviceWaitState, timeout);
+        // Mark device lost while activeWaits > 0 still pins `device`, before
+        // cancelAndDrainSyncFdFences() can finish vkDestroyDevice() and a new device can reuse the
+        // raw handle. destroyDevice() and vkDestroyInstanceImpl() release mMutex before draining.
+        if (result == VK_ERROR_DEVICE_LOST) {
+            markDeviceLost(device);
+        }
 
         {
             std::lock_guard<std::mutex> lock(mSyncFdFencesMutex);
@@ -16859,9 +16865,6 @@ class VkDecoderGlobalState::Impl {
                     mSyncFdFencesCv.notify_all();
                 }
             }
-        }
-        if (result == VK_ERROR_DEVICE_LOST) {
-            markDeviceLost(device);
         }
         return result;
     }

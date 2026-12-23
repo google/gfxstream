@@ -254,9 +254,8 @@ TEST_F(GfxStreamBackendTest, ResourceSyncLinearForBufferPreservesUncoveredBytesA
     std::vector<stream_renderer_param> vkParams = streamRendererParams;
     for (auto& param : vkParams) {
         if (param.key == STREAM_RENDERER_PARAM_RENDERER_FLAGS) {
-            param.value = STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT |
-                          STREAM_RENDERER_FLAGS_USE_VK_BIT |
-                          STREAM_RENDERER_FLAGS_VULKAN_NATIVE_SWAPCHAIN_BIT;
+            param.value =
+                STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT | STREAM_RENDERER_FLAGS_USE_VK_BIT;
         }
     }
     ASSERT_EQ(stream_renderer_init(vkParams.data(), vkParams.size()), 0);
@@ -329,9 +328,8 @@ TEST_F(GfxStreamBackendTest, MissingResourceCallbackViaStreamRendererAbi) {
     std::vector<stream_renderer_param> vkParams = streamRendererParams;
     for (auto& param : vkParams) {
         if (param.key == STREAM_RENDERER_PARAM_RENDERER_FLAGS) {
-            param.value = STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT |
-                          STREAM_RENDERER_FLAGS_USE_VK_BIT |
-                          STREAM_RENDERER_FLAGS_VULKAN_NATIVE_SWAPCHAIN_BIT;
+            param.value =
+                STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT | STREAM_RENDERER_FLAGS_USE_VK_BIT;
         }
     }
     ASSERT_EQ(stream_renderer_init(vkParams.data(), vkParams.size()), 0);
@@ -443,9 +441,8 @@ TEST_F(GfxStreamBackendTest, ResourceSyncLinearForVulkanOnlyRgb8ColorBuffer) {
     std::vector<stream_renderer_param> vkParams = streamRendererParams;
     for (auto& param : vkParams) {
         if (param.key == STREAM_RENDERER_PARAM_RENDERER_FLAGS) {
-            param.value = STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT |
-                          STREAM_RENDERER_FLAGS_USE_VK_BIT |
-                          STREAM_RENDERER_FLAGS_VULKAN_NATIVE_SWAPCHAIN_BIT;
+            param.value =
+                STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT | STREAM_RENDERER_FLAGS_USE_VK_BIT;
         }
     }
     ASSERT_EQ(stream_renderer_init(vkParams.data(), vkParams.size()), 0);
@@ -515,9 +512,8 @@ TEST_F(GfxStreamBackendTest, ResourceGetModifierAndAllocationSizeBehavior) {
     std::vector<stream_renderer_param> vkParams = streamRendererParams;
     for (auto& param : vkParams) {
         if (param.key == STREAM_RENDERER_PARAM_RENDERER_FLAGS) {
-            param.value = STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT |
-                          STREAM_RENDERER_FLAGS_USE_VK_BIT |
-                          STREAM_RENDERER_FLAGS_VULKAN_NATIVE_SWAPCHAIN_BIT;
+            param.value =
+                STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT | STREAM_RENDERER_FLAGS_USE_VK_BIT;
         }
     }
     ASSERT_EQ(stream_renderer_init(vkParams.data(), vkParams.size()), 0);

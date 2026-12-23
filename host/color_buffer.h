@@ -98,6 +98,7 @@ class ColorBuffer : public IColorBuffer, public LazySnapshotObj<ColorBuffer> {
     bool flushFromBackend(Backend backend) override;
     bool importHandle(void* handle, bool preserveContent) override;
 
+    void markGlDirty();
     bool flushFromGl();
     bool flushFromVk();
     bool flushFromVkBytes(const void* bytes, size_t bytesSize);

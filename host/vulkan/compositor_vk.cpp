@@ -887,7 +887,9 @@ bool CompositorVk::createImage(CompositorVkBase::Image& imageOut, uint32_t width
         m_vk.vkFreeMemory(m_vkDevice, imageMemory, nullptr);
         return false;
     }
-    auto [stagingBuffer, stagingBufferMemory] = *stagingBufferOpt;
+    VkBuffer stagingBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory stagingBufferMemory = VK_NULL_HANDLE;
+    std::tie(stagingBuffer, stagingBufferMemory) = *stagingBufferOpt;
 
     bool submittedInFlight = false;
     const VkResult uploadRes = runSingleTimeCommands(

@@ -231,6 +231,10 @@ TEST_P(GfxstreamEnd2EndGrallocTests, AllocateTransfer_YCbCr888420) {
 }
 
 TEST_P(GfxstreamEnd2EndGrallocTests, AllocateTransfer_Depth32FloatStencil8) {
+    if (!GetParam().with_vk) {
+        GTEST_SKIP() << "Skipping test, GLES does not support depth/stencil glReadPixels readback.";
+    }
+
     constexpr const uint32_t kWidth = 32;
     constexpr const uint32_t kHeight = 32;
 
