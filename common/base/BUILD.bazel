@@ -169,14 +169,16 @@ cc_test(
         "heap_memory_unittest.cpp",
     ] + select({
         "@platforms//os:windows": [
+            "Thread_win32_unittest.cpp",
             "Win32UnicodeString_unittest.cpp",
         ],
         "//conditions:default": [],
     }),
     copts = GFXSTREAM_COMMON_COPTS,
-    linkopts = [
-        "-undefined error",
-    ],
+    linkopts = select({
+        "@platforms//os:windows": [],
+        "//conditions:default": ["-undefined error"],
+    }),
     deps = [
         ":gfxstream_common_base",
         ":gfxstream_common_base_testing",
