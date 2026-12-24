@@ -1606,6 +1606,45 @@ TEST_F(FrameBufferTest, ComposeMultiDisplay) {
     mFb->destroyEmulatedEglWindowSurface(surface);
 }
 
+// Tests that getPixels() leaves its output alone when the readback buffer cannot be mapped, and
+// that readback still works afterwards.
+TEST_F(FrameBufferTest, GetPixelsHandlesFailedReadbackBufferMap) {
+    if (mUseSubWindow || !mFb->asyncReadbackSupported()) {
+        GTEST_SKIP() << "Async readback is not used.";
+    }
+
+    HandleType colorBuffer =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, colorBuffer);
+    EXPECT_EQ(0, mFb->openColorBuffer(colorBuffer));
+    mFb->setPostCallback([](void*, uint32_t, int, int, int, int, int, unsigned char*) {}, nullptr,
+                         /*displayId=*/0, /*useBgraReadback=*/false);
+
+    // Posts a frame in which every byte is |value| and reads it back.
+    const size_t frameSize = static_cast<size_t>(mWidth) * mHeight * 4;
+    auto postAndGetPixels = [&](uint8_t value) {
+        std::vector<uint8_t> frame(frameSize, value);
+        EXPECT_TRUE(mFb->updateColorBuffer(colorBuffer, 0, 0, mWidth, mHeight,
+                                           GfxstreamFormat::R8G8B8A8_UNORM, frame.data()));
+        EXPECT_TRUE(mFb->post(colorBuffer));
+        mFb->flushReadPipeline(/*displayId=*/0);
+        std::vector<uint8_t> pixels(frameSize, 0);
+        mFb->getPixels(pixels.data(), static_cast<uint32_t>(pixels.size()), /*displayId=*/0);
+        return pixels;
+    };
+    EXPECT_THAT(postAndGetPixels(0xff), ::testing::Each(0xffu));
+
+    // A readback buffer holds one frame, so mapping more than that fails.
+    std::vector<uint8_t> tooLarge(2 * frameSize, 0x5a);
+    mFb->getPixels(tooLarge.data(), static_cast<uint32_t>(tooLarge.size()), /*displayId=*/0);
+    EXPECT_THAT(tooLarge, ::testing::Each(0x5au));
+
+    EXPECT_THAT(postAndGetPixels(0x80), ::testing::Each(0x80u));
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(colorBuffer);
+}
+
 class RenderThreadDeadlockTest : public ::testing::Test {
   protected:
     static void SetUpTestSuite() {
