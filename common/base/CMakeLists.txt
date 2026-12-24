@@ -53,8 +53,15 @@ set(gfxstream_common_base_srcs
     StringFormat.cpp
     System.cpp
     Tracing.cpp
-    UdmabufCreator_stub.cpp
     )
+
+include(CheckIncludeFile)
+check_include_file("linux/udmabuf.h" HAVE_LINUX_UDMABUF_H)
+if(HAVE_LINUX_UDMABUF_H)
+    list(APPEND gfxstream_common_base_srcs UdmabufCreator_linux.cpp)
+else()
+    list(APPEND gfxstream_common_base_srcs UdmabufCreator_stub.cpp)
+endif()
 
 set(gfxstream_common_base_posix_srcs
     SharedMemory_posix.cpp

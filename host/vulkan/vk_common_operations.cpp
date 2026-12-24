@@ -1154,12 +1154,13 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
 
     // Collect image support info of the selected device
     bool allowDmaBufFallback = false;
-#if defined(__ANDROID__)
-    allowDmaBufFallback =
-        emulation->mInstanceSupportsExternalMemoryCapabilities &&
-        emulation->supportsExternalMemory() &&
-        emulation->getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB &&
-        emulation->mDeviceInfo.supportsDmaBuf;
+#if defined(__linux__)
+    const ExternalMemory::Mode extMemMode = emulation->getExternalMemoryMode();
+    allowDmaBufFallback = emulation->mInstanceSupportsExternalMemoryCapabilities &&
+                          emulation->supportsExternalMemory() &&
+                          (extMemMode == ExternalMemory::Mode::AndroidAHB ||
+                           extMemMode == ExternalMemory::Mode::OpaqueFd) &&
+                          emulation->mDeviceInfo.supportsDmaBuf;
 #endif
     emulation->mImageSupportInfo.Populate(
         *ivk, emulation->mPhysicalDevice,
@@ -1429,6 +1430,28 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
 
     auto dvk = emulation->mDvk;
 
+    const bool supportsMemoryFdExport =
+        emulation->mDeviceInfo.supportsExternalMemoryExport && dvk->vkGetMemoryFdKHR != nullptr;
+    if (emulation->mImageSupportInfo.HasImportOnlyDmaBufFallback(supportsMemoryFdExport)) {
+        const bool hasGetMemoryFdProperties = dvk->vkGetMemoryFdPropertiesKHR != nullptr;
+        bool canImportUdmabuf = hasGetMemoryFdProperties;
+        if (canImportUdmabuf && !emulation->mUdmabufCreator) {
+            auto creator = std::make_unique<UdmabufCreator>();
+            if (creator->init()) {
+                emulation->mUdmabufCreator = std::move(creator);
+            } else {
+                canImportUdmabuf = false;
+            }
+        }
+        if (!canImportUdmabuf) {
+            GFXSTREAM_WARNING("Disabling import-only DMA_BUF fallbacks: %s.",
+                              hasGetMemoryFdProperties
+                                  ? "failed to initialize /dev/udmabuf"
+                                  : "vkGetMemoryFdPropertiesKHR is unavailable");
+            emulation->mImageSupportInfo.DisableImportOnlyDmaBufFallbacks(supportsMemoryFdExport);
+        }
+    }
+
     // Check if the dispatch table has everything 1.1 related
     if (!vulkan_dispatch_check_device_VK_BASE_VERSION_1_0(dvk)) {
         GFXSTREAM_ERROR("Warning: Vulkan 1.0 APIs missing from device.");
@@ -1595,33 +1618,11 @@ void VkEmulation::initFeatures(Features features) {
     }
     mEnableProtectedMemoryEmulation = features.enableProtectedMemoryEmulation;
 
-    if (mFeatures.VulkanAllocateHostVisibleAsUdmabuf.enabled()) {
+    if (mFeatures.VulkanAllocateHostVisibleAsUdmabuf.enabled() && !mUdmabufCreator) {
         mUdmabufCreator = std::make_unique<UdmabufCreator>();
         if (!mUdmabufCreator->init()) {
             mUdmabufCreator = nullptr;
             GFXSTREAM_FATAL("udmabuf failed to initialize");
-        }
-    }
-
-    const bool supportsMemoryFdExport =
-        mDeviceInfo.supportsExternalMemoryExport && mDvk && mDvk->vkGetMemoryFdKHR != nullptr;
-    if (mImageSupportInfo.HasImportOnlyDmaBufFallback(supportsMemoryFdExport)) {
-        const bool hasGetMemoryFdProperties = mDvk && mDvk->vkGetMemoryFdPropertiesKHR != nullptr;
-        bool canImportUdmabuf = hasGetMemoryFdProperties;
-        if (canImportUdmabuf && !mUdmabufCreator) {
-            auto creator = std::make_unique<UdmabufCreator>();
-            if (creator->init()) {
-                mUdmabufCreator = std::move(creator);
-            } else {
-                canImportUdmabuf = false;
-            }
-        }
-        if (!canImportUdmabuf) {
-            GFXSTREAM_WARNING(
-                "Disabling import-only DMA_BUF fallbacks: %s.",
-                hasGetMemoryFdProperties ? "failed to initialize /dev/udmabuf"
-                                         : "vkGetMemoryFdPropertiesKHR is unavailable");
-            mImageSupportInfo.DisableImportOnlyDmaBufFallbacks(supportsMemoryFdExport);
         }
     }
 
@@ -2166,7 +2167,9 @@ AHardwareBuffer* VkEmulation::takePendingDeferredLayoutAhb(
     mPendingDeferredLayoutAhbs.erase(it);
     return ahb;
 }
+#endif
 
+#if defined(__linux__)
 std::optional<VkEmulation::PreparedUdmabufImport> VkEmulation::prepareUdmabufDmaBufImportLocked(
     VulkanDispatch* vk, ColorBufferInfo* cbInfoPtr, VkDeviceSize minSize) {
     if (!mUdmabufCreator || !vk || !vk->vkGetMemoryFdPropertiesKHR || !cbInfoPtr) {
@@ -2283,14 +2286,17 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
     };
 #endif
 #ifdef __ANDROID__
-    // Declared here (not inside the AndroidAHB switch case) so they outlive the
-    // vkAllocateMemory call below: vk_append_struct() stores pointers to them in
+    // Declared here (not inside the AndroidAHB switch case) so it outlives the
+    // vkAllocateMemory call below: vk_append_struct() stores a pointer to it in
     // allocInfoChain, which is only consumed at allocation time.
     VkImportAndroidHardwareBufferInfoANDROID importAhbInfo = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
         .pNext = nullptr,
         .buffer = nullptr,
     };
+#endif
+#if defined(__linux__)
+    // Declared here so it outlives vkAllocateMemory when chained into allocInfoChain.
     VkImportMemoryFdInfoKHR importDmaBufFdInfo = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
         .pNext = nullptr,
@@ -2299,7 +2305,7 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
     };
     gfxstream::base::ManagedDescriptor importDmaBufFd;
     gfxstream::base::ManagedDescriptor exportDmaBufFd;
-    bool useAndroidDmaBufExport = false;
+    bool useDmaBufFallbackExport = false;
 #endif
 
     auto allocInfoChain = vk_make_chain_iterator(&allocInfo);
@@ -2314,6 +2320,36 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
         }
         vk_append_struct(&allocInfoChain, &dedicatedAllocInfo);
     }
+
+#if defined(__linux__)
+    auto prepareColorBufferDmaBufFallback = [&](ColorBufferInfo* cbInfoPtr) {
+        if (cbInfoPtr->dmaBufExportable) {
+            useDmaBufFallbackExport = true;
+            return true;
+        }
+        auto prepared = prepareUdmabufDmaBufImportLocked(vk, cbInfoPtr, info->size);
+        if (!prepared) {
+            GFXSTREAM_ERROR("ColorBuffer %u: DMA_BUF backing requested without export or udmabuf.",
+                            cbInfoPtr->handle);
+            return false;
+        }
+        info->typeIndex = prepared->memoryTypeIndex;
+        allocInfo.memoryTypeIndex = info->typeIndex;
+        // For dedicated image allocations, Vulkan requires allocationSize to match the
+        // image's VkMemoryRequirements::size even when the backing dmabuf is rounded up
+        // to host page size (VUID-VkMemoryDedicatedAllocateInfo-image-02964).
+        const VkDeviceSize effectiveSize =
+            (imageForDedicatedAllocation.hasValue() && info->size != 0) ? info->size
+                                                                        : prepared->size;
+        info->size = effectiveSize;
+        allocInfo.allocationSize = effectiveSize;
+        importDmaBufFd = std::move(prepared->importFd);
+        exportDmaBufFd = std::move(prepared->exportFd);
+        importDmaBufFdInfo.fd = *importDmaBufFd.get();
+        vk_append_struct(&allocInfoChain, &importDmaBufFdInfo);
+        return true;
+    };
+#endif
 
     switch (getExternalMemoryMode()) {
         // For host-allocation external memory mode, allocate host side memory first, then import
@@ -2455,35 +2491,20 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
             break;
         }
 #endif
+#if defined(__linux__)
+        case ExternalMemory::Mode::OpaqueFd: {
+            if (colorBufferInfo && (*colorBufferInfo)->useDmaBufBacking &&
+                !prepareColorBufferDmaBufFallback(*colorBufferInfo)) {
+                return false;
+            }
+            break;
+        }
+#endif
         case ExternalMemory::Mode::AndroidAHB: {
 #ifdef __ANDROID__
             if (colorBufferInfo && (*colorBufferInfo)->useDmaBufBacking) {
-                auto cbInfoPtr = *colorBufferInfo;
-                if (cbInfoPtr->dmaBufExportable) {
-                    useAndroidDmaBufExport = true;
-                } else {
-                    auto prepared = prepareUdmabufDmaBufImportLocked(vk, cbInfoPtr, info->size);
-                    if (!prepared) {
-                        GFXSTREAM_ERROR(
-                            "ColorBuffer %u: DMA_BUF backing requested without export or udmabuf.",
-                            cbInfoPtr->handle);
-                        return false;
-                    }
-                    info->typeIndex = prepared->memoryTypeIndex;
-                    allocInfo.memoryTypeIndex = info->typeIndex;
-                    // For dedicated image allocations, Vulkan requires allocationSize to match the
-                    // image's VkMemoryRequirements::size even when the backing dmabuf is rounded up
-                    // to host page size (VUID-VkMemoryDedicatedAllocateInfo-image-02964).
-                    const VkDeviceSize effectiveSize =
-                        (imageForDedicatedAllocation.hasValue() && info->size != 0)
-                            ? info->size
-                            : prepared->size;
-                    info->size = effectiveSize;
-                    allocInfo.allocationSize = effectiveSize;
-                    importDmaBufFd = std::move(prepared->importFd);
-                    exportDmaBufFd = std::move(prepared->exportFd);
-                    importDmaBufFdInfo.fd = *importDmaBufFd.get();
-                    vk_append_struct(&allocInfoChain, &importDmaBufFdInfo);
+                if (!prepareColorBufferDmaBufFallback(*colorBufferInfo)) {
+                    return false;
                 }
                 break;
             }
@@ -2606,15 +2627,17 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
     // ColorBuffers instead of export. Only AHB imports must skip vkMapMemory()
     // (VUID-vkMapMemory-memory-02389); HOST_VISIBLE udmabuf imports must still map into mappedPtr.
     bool isAndroidAhbImport = false;
-    bool isAndroidDmaBufImport = false;
+    bool isDmaBufImport = false;
 #ifdef __ANDROID__
     if (getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB) {
         isAndroidAhbImport = importAhbInfo.buffer != nullptr;
-        isAndroidDmaBufImport = importDmaBufFd.get().has_value();
     }
 #endif
-    const bool isAndroidExternalImport = isAndroidAhbImport || isAndroidDmaBufImport;
-    if (!deviceAlignment.hasValue() && isAndroidDmaBufImport && colorBufferInfo &&
+#if defined(__linux__)
+    isDmaBufImport = importDmaBufFd.get().has_value();
+#endif
+    const bool isExternalImport = isAndroidAhbImport || isDmaBufImport;
+    if (!deviceAlignment.hasValue() && isDmaBufImport && colorBufferInfo &&
         !info->dedicatedAllocation &&
         (*colorBufferInfo)->imageCreateInfoShallow.tiling !=
             VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
@@ -2624,10 +2647,9 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
     }
 
     if (mDeviceInfo.supportsExternalMemoryExport &&
-        getExternalMemoryMode() != ExternalMemory::Mode::HostAllocation &&
-        !isAndroidExternalImport) {
-#ifdef __ANDROID__
-        if (useAndroidDmaBufExport) {
+        getExternalMemoryMode() != ExternalMemory::Mode::HostAllocation && !isExternalImport) {
+#if defined(__linux__)
+        if (useDmaBufFallbackExport) {
             exportAi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
         } else
 #endif
@@ -2655,7 +2677,7 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
                             string_VkResult(allocRes));
             break;
         }
-#ifdef __ANDROID__
+#if defined(__linux__)
         // Vulkan takes ownership of an imported POSIX fd upon successful vkAllocateMemory.
         if (importDmaBufFd.get().has_value()) {
             (void)importDmaBufFd.release();
@@ -2706,7 +2728,7 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
 
             // Imported dmabuf fds are consumed by the first successful vkAllocateMemory call, so
             // do not retry with the already-transferred fd.
-            if (isAndroidDmaBufImport || allocationAttempts.size() >= kMaxAllocationAttempts) {
+            if (isDmaBufImport || allocationAttempts.size() >= kMaxAllocationAttempts) {
                 GFXSTREAM_DEBUG(
                     "allocExternalMemory: unable to allocate memory with CPU mapped ptr aligned to "
                     "page");
@@ -2732,7 +2754,7 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
         return false;
     }
 
-#ifdef __ANDROID__
+#if defined(__linux__)
     if (auto rawExportFd = exportDmaBufFd.release()) {
         info->handleInfo = ExternalHandleInfo{
             .handle = *rawExportFd,
@@ -2755,6 +2777,12 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
     switch (mDeviceInfo.externalMemoryMode) {
         case ExternalMemory::Mode::OpaqueFd:
         case ExternalMemory::Mode::DmaBuf: {
+            if (info->handleInfo &&
+                info->handleInfo->streamHandleType == STREAM_HANDLE_TYPE_MEM_DMABUF) {
+                validHandle = true;
+                exportRes = VK_SUCCESS;
+                break;
+            }
             streamHandleType = STREAM_HANDLE_TYPE_MEM_OPAQUE_FD;
             VkExternalMemoryHandleTypeFlagBits vkHandleType =
                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
@@ -2808,7 +2836,7 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
                  info->handleInfo->streamHandleType == STREAM_HANDLE_TYPE_MEM_DMABUF)) {
                 validHandle = true;
                 exportRes = VK_SUCCESS;
-            } else if (useAndroidDmaBufExport && vk->vkGetMemoryFdKHR) {
+            } else if (useDmaBufFallbackExport && vk->vkGetMemoryFdKHR) {
                 VkMemoryGetFdInfoKHR getFdInfo = {
                     .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
                     .pNext = nullptr,
