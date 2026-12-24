@@ -18,6 +18,7 @@
 #include "egl_global_info.h"
 #include "egl_os_api.h"
 #include "egl_pbuffer_surface.h"
+#include "gfxstream/common/logging.h"
 #include "thread_info.h"
 
 #include <common/gles_context.h>
@@ -133,9 +134,11 @@ EglContext::~EglContext()
                 m_config->nativeFormat(), &pbInfo);
         assert(pb);
         if (pb) {
-            const bool res = m_dpy->nativeType()->makeCurrent(pb, pb, m_native.get());
-            assert(res);
-            (void)res;
+            if (!m_dpy->nativeType()->makeCurrent(pb, pb, m_native.get())) {
+                GFXSTREAM_ERROR("Failed to make EGL context %p current to destroy it.", this);
+                // Do not delete the objects of this context in the one that is still current.
+                m_dpy->nativeType()->makeCurrent(nullptr, nullptr, nullptr);
+            }
             pbSurface->setNativePbuffer(pb);
         }
     }
@@ -161,9 +164,13 @@ EglContext::~EglContext()
     // restore the previous context
     //
     if (rebindCtx) {
-        m_dpy->nativeType()->makeCurrent(rebindRead.get() ? rebindRead->native() : nullptr,
-                                         rebindDraw.get() ? rebindDraw->native() : nullptr,
-                                         rebindCtx->nativeType());
+        if (!m_dpy->nativeType()->makeCurrent(rebindRead.get() ? rebindRead->native() : nullptr,
+                                              rebindDraw.get() ? rebindDraw->native() : nullptr,
+                                              rebindCtx->nativeType())) {
+            GFXSTREAM_ERROR("Failed to restore the previous EGL context %p.", rebindCtx);
+            // Do not keep the native context of this one current, it is about to be destroyed.
+            m_dpy->nativeType()->makeCurrent(nullptr, nullptr, nullptr);
+        }
     } else {
         m_dpy->nativeType()->makeCurrent(nullptr, nullptr, nullptr);
     }

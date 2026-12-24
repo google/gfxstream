@@ -41,6 +41,7 @@
 #include "gfxstream/host/testing/GLSnapshotTesting.h"
 #include "gfxstream/host/testing/GLTestUtils.h"
 #include "gfxstream/host/testing/OSWindow.h"
+#include "gfxstream/host/testing/OpenGLTestContext.h"
 #include "gfxstream/host/testing/SampleApplication.h"
 #include "gfxstream/host/testing/ShaderUtils.h"
 #include "gfxstream/host/window_operations.h"
@@ -821,6 +822,42 @@ TEST_F(FrameBufferTest, CreateBindEmulatedEglContext) {
     HandleType context = mFb->createEmulatedEglContext(0, 0, GLESApi_3_0);
     HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
     EXPECT_TRUE(mFb->bindContext(context, surface, surface));
+}
+
+using EglMakeCurrentTest = gl::GLTest;
+
+// Tests that a thread keeps its current context when it fails to bind another one, here because
+// that one is current on another thread. This needs a back end that refuses such a bind, like ANGLE
+// or WGL. It needs no FrameBuffer and no shader, so it also runs with the WGL back end
+// (ANDROID_EMU_TEST_WITH_HOST_GPU=1 on Windows).
+TEST_F(EglMakeCurrentTest, FailedBindKeepsCurrentContext) {
+    const EGLDispatch* egl = LazyLoadedEGLDispatch::get();
+    ASSERT_EQ(m_context, egl->eglGetCurrentContext());
+
+    std::thread([&] {
+        EGLSurface surface = gl::pbufferSurface(m_display, m_config, gl::kTestSurfaceSize[0],
+                                                gl::kTestSurfaceSize[1]);
+        EGLContext context = gl::createContext(m_display, m_config, 3, 0);
+        ASSERT_EQ((EGLBoolean)EGL_TRUE, egl->eglMakeCurrent(m_display, surface, surface, context));
+
+        EXPECT_EQ((EGLBoolean)EGL_FALSE,
+                  egl->eglMakeCurrent(m_display, m_surface, m_surface, m_context));
+        EXPECT_EQ(EGL_BAD_ACCESS, egl->eglGetError());
+        EXPECT_EQ(context, egl->eglGetCurrentContext());
+
+        // The context is not only recorded as current, it also still works.
+        gl->glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+        gl->glClear(GL_COLOR_BUFFER_BIT);
+        std::vector<uint8_t> pixel(4, 0x5a);
+        gl->glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data());
+        EXPECT_THAT(pixel, ::testing::ElementsAre(0, 255, 0, 255));
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl->glGetError());
+
+        EXPECT_EQ((EGLBoolean)EGL_TRUE,
+                  egl->eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+        gl::destroyContext(m_display, context);
+        gl::destroySurface(m_display, surface);
+    }).join();
 }
 
 // A basic blit test that simulates what the guest system does in one pass
