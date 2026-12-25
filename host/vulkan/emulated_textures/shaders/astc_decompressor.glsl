@@ -603,13 +603,20 @@ uvec4 astcDecodeTexel(const uvec2 posInBlock) {
 
     const uint endpointsStart = (numPartitions == 1) ? 17 : 29;
     const uint endpointsEnd = -2 * int(dualPlane) + startOfExtraCem;
-    const uint availableEndpointBits = endpointsEnd - endpointsStart;
-    // TODO(gregschlom): Do we need this: if (availableEndpointBits >= 128) return kErrorColor;
 
+    // Per spec (section C.2.24), it's also an error if there are fewer bits than the smallest color
+    // range (0-5) needs, which is ceil(13 * totalEndpoints / 5). The extra CEM and the dual plane
+    // selector can even overlap with the header, so that endpointsEnd < endpointsStart. Without
+    // this check, we would read beyond the end of the block, or find no encoding and index out of
+    // bounds. It also means that the last two entries of kColorEncodings are never used.
+    if (endpointsEnd < endpointsStart + (13 * totalEndpoints + 4) / 5) {
+        return kErrorColor;
+    }
+
+    const uint availableEndpointBits = endpointsEnd - endpointsStart;
     uint actualEndpointBits;
     const uvec3 endpointEncoding =
         getEndpointEncoding(availableEndpointBits, totalEndpoints, actualEndpointBits);
-    // TODO(gregschlom): Do we need this: if (endpointEncoding == uvec3(0)) return kErrorColor;
 
     // Number of endpoints pairs in this partition. (Between 1 and 4)
     // This is the n field from "Table C.2.17 - Color Endpoint Modes" divided by two
