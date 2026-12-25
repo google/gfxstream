@@ -564,6 +564,7 @@ cc_test(
         "testing/VkDecoderTestDispatch.h",
         "testing/VulkanTestHelper.cpp",
         "testing/VulkanTestHelper.h",
+        "//host/vulkan/emulated_textures:testing/AstcErrorColor_integrationtest.cpp",
         "//host/vulkan/emulated_textures:testing/ComputePipelineRestoration_integrationtest.cpp",
     ],
     copts = GFXSTREAM_HOST_COPTS,

@@ -7,6 +7,7 @@ package(
 )
 
 exports_files([
+    "testing/AstcErrorColor_integrationtest.cpp",
     "testing/ComputePipelineRestoration_integrationtest.cpp",
 ])
 

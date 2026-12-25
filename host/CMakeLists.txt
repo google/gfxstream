@@ -396,6 +396,7 @@ endfunction()
 
     add_executable(
             Vulkan_integrationtests
+            vulkan/emulated_textures/testing/AstcErrorColor_integrationtest.cpp
             vulkan/emulated_textures/testing/ComputePipelineRestoration_integrationtest.cpp
             vulkan/testing/VkDecoderTestDispatch.h
             vulkan/testing/VulkanTestHelper.cpp
