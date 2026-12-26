@@ -712,6 +712,11 @@ EglOsEglDisplay::createContext(EGLint profileMask,
 
     // Always GLES3
     std::vector<EGLint> attributes = { EGL_CONTEXT_CLIENT_VERSION, 3 };
+    // ANGLE can return an ES 3.0 context when only the major version is specified.
+    if (mGlesVersion == GlesVersion::ES31) {
+        attributes.push_back(EGL_CONTEXT_MINOR_VERSION_KHR);
+        attributes.push_back(1);
+    }
     auto exts = mDispatcher.eglQueryString(mDisplay, EGL_EXTENSIONS);
     auto vendor = mDispatcher.eglQueryString(mDisplay, EGL_VENDOR);
 
@@ -737,7 +742,6 @@ EglOsEglDisplay::createContext(EGLint profileMask,
 #endif
     attributes.push_back(EGL_NONE);
 
-    // TODO: support GLES3.1
     EglOsEglContext* nativeSharedCtx = (EglOsEglContext*)sharedContext;
     EGLContext newNativeCtx = mDispatcher.eglCreateContext(
             mDisplay, format->mConfigId,
