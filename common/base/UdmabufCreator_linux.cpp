@@ -13,8 +13,33 @@
 // limitations under the License.
 
 #include <fcntl.h>
+#include <linux/ioctl.h>
+#include <linux/types.h>
+#if defined(__has_include) && __has_include(<linux/dma-buf.h>)
 #include <linux/dma-buf.h>
+#else
+struct dma_buf_sync {
+    __u64 flags;
+};
+#define DMA_BUF_SYNC_READ (1 << 0)
+#define DMA_BUF_SYNC_WRITE (2 << 0)
+#define DMA_BUF_SYNC_START (0 << 2)
+#define DMA_BUF_SYNC_END (1 << 2)
+#define DMA_BUF_BASE 'b'
+#define DMA_BUF_IOCTL_SYNC _IOW(DMA_BUF_BASE, 0, struct dma_buf_sync)
+#endif
+#if defined(__has_include) && __has_include(<linux/udmabuf.h>)
 #include <linux/udmabuf.h>
+#else
+#define UDMABUF_FLAGS_CLOEXEC 0x01
+struct udmabuf_create {
+    __u32 memfd;
+    __u32 flags;
+    __u64 offset;
+    __u64 size;
+};
+#define UDMABUF_CREATE _IOW('u', 0x42, struct udmabuf_create)
+#endif
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -41,7 +66,7 @@ UdmabufCreator::UdmabufCreator() {}
 UdmabufCreator::~UdmabufCreator() {}
 
 bool UdmabufCreator::init() {
-    auto rawDescriptor = open("/dev/udmabuf", O_RDONLY);
+    auto rawDescriptor = open("/dev/udmabuf", O_RDONLY | O_CLOEXEC);
     if (rawDescriptor < 0) {
         return false;
     }
