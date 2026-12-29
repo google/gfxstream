@@ -16,6 +16,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <variant>
@@ -544,59 +545,7 @@ TEST(VirtioGpuResourceSecurityTest, RejectsPipeTransferReadAndWriteOutOfBoundsAn
     EXPECT_EQ(res.TransferWrite(0, &smallBox, std::nullopt), -EINVAL);
 }
 
-#ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
-TEST(VirtioGpuResourceSecurityTest, RejectsUndersizedLinearBackingOnBufferAndColorBufferTransfers) {
-    std::vector<uint8_t> smallBacking(4096, 0x42);
-    struct iovec iov = {.iov_base = smallBacking.data(), .iov_len = smallBacking.size()};
-    stream_renderer_box tinyBox = {.x = 0, .y = 0, .z = 0, .w = 16, .h = 1, .d = 1};
-
-    // 1. BUFFER resource with width=65536, height=65536 (4 GiB -> u32 wraps width*height to 0!)
-    // Without 64-bit bounds check in BOTH ReadFromBufferToLinear and WriteToBufferFromLinear,
-    // step-2 would pass requiredSize=0 / skip check and dereference FrameBuffer::getFB() OOB!
-    snapshot::VirtioGpuResourceSnapshot bufSnap;
-    bufSnap.set_id(10);
-    bufSnap.set_type(static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::BUFFER));
-    auto* bufCreate = bufSnap.mutable_create_args();
-    bufCreate->set_id(10);
-    bufCreate->set_target(0);
-    bufCreate->set_format(VIRGL_FORMAT_R8_UNORM);
-    bufCreate->set_bind(1U << 4);
-    bufCreate->set_width(65536);
-    bufCreate->set_height(65536);
-    bufCreate->set_depth(1);
-    bufCreate->set_array_size(1);
-
-    auto bufResOpt = VirtioGpuResource::Restore(bufSnap);
-    ASSERT_TRUE(bufResOpt.has_value());
-    bufResOpt->AttachIov(&iov, 1);
-    EXPECT_EQ(bufResOpt->TransferRead(0, &tinyBox, std::nullopt), -EINVAL);
-    EXPECT_EQ(bufResOpt->TransferWrite(0, &tinyBox, std::nullopt), -EINVAL);
-
-    // 2. COLOR_BUFFER resource with width=65536, height=65536 RGBA8 (16 GiB -> u32 wraps to 0!)
-    // Without 64-bit GetTransferSize + bounds check in BOTH ReadFromColorBufferToLinear and
-    // WriteToColorBufferFromLinear, step-2 would read/write 16 GiB past mLinear!
-    snapshot::VirtioGpuResourceSnapshot cbSnap;
-    cbSnap.set_id(11);
-    cbSnap.set_type(
-        static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::COLOR_BUFFER));
-    auto* cbCreate = cbSnap.mutable_create_args();
-    cbCreate->set_id(11);
-    cbCreate->set_target(2);
-    cbCreate->set_format(VIRGL_FORMAT_R8G8B8A8_UNORM);
-    cbCreate->set_bind(VIRGL_BIND_SAMPLER_VIEW);
-    cbCreate->set_width(65536);
-    cbCreate->set_height(65536);
-    cbCreate->set_depth(1);
-    cbCreate->set_array_size(1);
-
-    auto cbResOpt = VirtioGpuResource::Restore(cbSnap);
-    ASSERT_TRUE(cbResOpt.has_value());
-    cbResOpt->AttachIov(&iov, 1);
-    EXPECT_EQ(cbResOpt->TransferRead(0, &tinyBox, std::nullopt), -EINVAL);
-    EXPECT_EQ(cbResOpt->TransferWrite(0, &tinyBox, std::nullopt), -EINVAL);
-}
-
-class StubSnapshotRenderer final : public gfxstream::Renderer {
+class StubFrontendRenderer final : public gfxstream::Renderer {
   public:
     bool allowPauseAll = true;
     bool allowSave = true;
@@ -681,6 +630,58 @@ class StubSnapshotRenderer final : public gfxstream::Renderer {
     bool getShouldSkipDraw() const override { return false; }
 };
 
+#ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+TEST(VirtioGpuResourceSecurityTest, RejectsUndersizedLinearBackingOnBufferAndColorBufferTransfers) {
+    std::vector<uint8_t> smallBacking(4096, 0x42);
+    struct iovec iov = {.iov_base = smallBacking.data(), .iov_len = smallBacking.size()};
+    stream_renderer_box tinyBox = {.x = 0, .y = 0, .z = 0, .w = 16, .h = 1, .d = 1};
+
+    // 1. BUFFER resource with width=65536, height=65536 (4 GiB -> u32 wraps width*height to 0!)
+    // Without 64-bit bounds check in BOTH ReadFromBufferToLinear and WriteToBufferFromLinear,
+    // step-2 would pass requiredSize=0 / skip check and dereference FrameBuffer::getFB() OOB!
+    snapshot::VirtioGpuResourceSnapshot bufSnap;
+    bufSnap.set_id(10);
+    bufSnap.set_type(static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::BUFFER));
+    auto* bufCreate = bufSnap.mutable_create_args();
+    bufCreate->set_id(10);
+    bufCreate->set_target(0);
+    bufCreate->set_format(VIRGL_FORMAT_R8_UNORM);
+    bufCreate->set_bind(1U << 4);
+    bufCreate->set_width(65536);
+    bufCreate->set_height(65536);
+    bufCreate->set_depth(1);
+    bufCreate->set_array_size(1);
+
+    auto bufResOpt = VirtioGpuResource::Restore(bufSnap);
+    ASSERT_TRUE(bufResOpt.has_value());
+    bufResOpt->AttachIov(&iov, 1);
+    EXPECT_EQ(bufResOpt->TransferRead(0, &tinyBox, std::nullopt), -EINVAL);
+    EXPECT_EQ(bufResOpt->TransferWrite(0, &tinyBox, std::nullopt), -EINVAL);
+
+    // 2. COLOR_BUFFER resource with width=65536, height=65536 RGBA8 (16 GiB -> u32 wraps to 0!)
+    // Without 64-bit GetTransferSize + bounds check in BOTH ReadFromColorBufferToLinear and
+    // WriteToColorBufferFromLinear, step-2 would read/write 16 GiB past mLinear!
+    snapshot::VirtioGpuResourceSnapshot cbSnap;
+    cbSnap.set_id(11);
+    cbSnap.set_type(
+        static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::COLOR_BUFFER));
+    auto* cbCreate = cbSnap.mutable_create_args();
+    cbCreate->set_id(11);
+    cbCreate->set_target(2);
+    cbCreate->set_format(VIRGL_FORMAT_R8G8B8A8_UNORM);
+    cbCreate->set_bind(VIRGL_BIND_SAMPLER_VIEW);
+    cbCreate->set_width(65536);
+    cbCreate->set_height(65536);
+    cbCreate->set_depth(1);
+    cbCreate->set_array_size(1);
+
+    auto cbResOpt = VirtioGpuResource::Restore(cbSnap);
+    ASSERT_TRUE(cbResOpt.has_value());
+    cbResOpt->AttachIov(&iov, 1);
+    EXPECT_EQ(cbResOpt->TransferRead(0, &tinyBox, std::nullopt), -EINVAL);
+    EXPECT_EQ(cbResOpt->TransferWrite(0, &tinyBox, std::nullopt), -EINVAL);
+}
+
 TEST(VirtioGpuFrontendSnapshotTest, SnapshotCoordinatesAsgPrePostSaveAndHandlesErrors) {
     struct AsgState {
         int dummyConsumer = 0;
@@ -742,7 +743,7 @@ TEST(VirtioGpuFrontendSnapshotTest, SnapshotCoordinatesAsgPrePostSaveAndHandlesE
     createInfo.externalAddrSize = backing.size();
     ops.create_instance(createInfo);
 
-    auto renderer = std::make_shared<StubSnapshotRenderer>();
+    auto renderer = std::make_shared<StubFrontendRenderer>();
     renderer->onSave = [asgState] {
         asgState->asgPausedDuringRendererSave = asgState->asgPaused;
     };
@@ -1071,6 +1072,85 @@ TEST(VirtioGpuResourceSyncLinearTest, RejectsPipeAndMissingFrameBuffer) {
     bufResOpt->AttachIov(&iov, 1);
     EXPECT_EQ(bufResOpt->ReadToLinear(), -EINVAL);
 #endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+}
+
+TEST(VirtioGpuFrontendDuplicateIdTest, CreateResourceAndCreateBlobRejectDuplicateIds) {
+    auto renderer = std::make_shared<StubFrontendRenderer>();
+    VirtioGpuFrontend frontend;
+    ASSERT_EQ(frontend.init(renderer, nullptr, FeatureSet{}, [](void*, stream_renderer_fence*) {}),
+              0);
+    constexpr uint32_t kCtxId = 101;
+    ASSERT_EQ(frontend.createContext(kCtxId, 4, "test", 0), 0);
+
+    // createResource() rejects null args and duplicate resource IDs.
+    EXPECT_EQ(frontend.createResource(nullptr, nullptr, 0), -EINVAL);
+    struct stream_renderer_resource_create_args pipeArgs = {
+        .handle = 77,
+        .target = 0,
+        .format = VIRGL_FORMAT_R8_UNORM,
+        .bind = VIRGL_BIND_CUSTOM,
+        .width = 64,
+        .height = 1,
+        .depth = 1,
+        .array_size = 1,
+    };
+    ASSERT_EQ(frontend.createResource(&pipeArgs, nullptr, 0), 0);
+    EXPECT_EQ(frontend.createResource(&pipeArgs, nullptr, 0), -EINVAL);
+
+    // createBlob() rejects null args and cross-collisions with existing createResource() IDs
+    // without consuming the ExternalObjectManager mapping.
+    EXPECT_EQ(frontend.createBlob(kCtxId, 77, nullptr, nullptr), -EINVAL);
+
+    alignas(4096) uint8_t page1[4096] = {};
+    alignas(4096) uint8_t page2[4096] = {};
+    constexpr uint64_t kBlobId1 = 701;
+    constexpr uint64_t kBlobId2 = 702;
+    ExternalObjectManager::get()->addMapping(kCtxId, kBlobId1, page1,
+                                             STREAM_RENDERER_MAP_CACHE_CACHED);
+    struct stream_renderer_create_blob blobArgs1 = {
+        .blob_mem = STREAM_BLOB_MEM_HOST3D,
+        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+        .blob_id = kBlobId1,
+        .size = sizeof(page1),
+    };
+    EXPECT_EQ(frontend.createBlob(kCtxId, 77, &blobArgs1, nullptr), -EINVAL);
+
+    // Original mapping was not consumed by the rejected collision; a fresh ID succeeds.
+    ASSERT_EQ(frontend.createBlob(kCtxId, 78, &blobArgs1, nullptr), 0);
+    void* mappedAddr = nullptr;
+    uint64_t mappedSize = 0;
+    ASSERT_EQ(frontend.resourceMap(78, &mappedAddr, &mappedSize), 0);
+    EXPECT_EQ(mappedAddr, page1);
+    EXPECT_EQ(mappedSize, sizeof(page1));
+
+    // Duplicate createBlob() ID fails without overwriting resource 78 or consuming blob 702.
+    ExternalObjectManager::get()->addMapping(kCtxId, kBlobId2, page2,
+                                             STREAM_RENDERER_MAP_CACHE_CACHED);
+    struct stream_renderer_create_blob blobArgs2 = {
+        .blob_mem = STREAM_BLOB_MEM_HOST3D,
+        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+        .blob_id = kBlobId2,
+        .size = sizeof(page2),
+    };
+    EXPECT_EQ(frontend.createBlob(kCtxId, 78, &blobArgs2, nullptr), -EINVAL);
+
+    mappedAddr = nullptr;
+    mappedSize = 0;
+    ASSERT_EQ(frontend.resourceMap(78, &mappedAddr, &mappedSize), 0);
+    EXPECT_EQ(mappedAddr, page1);
+
+    // After unref, the ID can be reused and consumes the untouched mapping for blob 702.
+    frontend.unrefResource(78);
+    ASSERT_EQ(frontend.createBlob(kCtxId, 78, &blobArgs2, nullptr), 0);
+    mappedAddr = nullptr;
+    mappedSize = 0;
+    ASSERT_EQ(frontend.resourceMap(78, &mappedAddr, &mappedSize), 0);
+    EXPECT_EQ(mappedAddr, page2);
+    EXPECT_EQ(mappedSize, sizeof(page2));
+
+    frontend.unrefResource(78);
+    frontend.unrefResource(77);
+    ASSERT_EQ(frontend.destroyContext(kCtxId), 0);
 }
 
 }  // namespace

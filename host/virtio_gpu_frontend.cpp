@@ -475,6 +475,14 @@ void VirtioGpuFrontend::poll() { mVirtioGpuTimelines->poll(); }
 
 int VirtioGpuFrontend::createResource(struct stream_renderer_resource_create_args* args,
                                       struct iovec* iov, uint32_t num_iovs) {
+    if (!args) {
+        GFXSTREAM_ERROR("Failed to create resource: null args.");
+        return -EINVAL;
+    }
+    if (mResources.count(args->handle)) {
+        GFXSTREAM_ERROR("Failed to create resource %u: resource ID already in use.", args->handle);
+        return -EINVAL;
+    }
     auto resourceOpt = VirtioGpuResource::Create(args, iov, num_iovs);
     if (!resourceOpt) {
         GFXSTREAM_ERROR("Failed to create resource %u.", args->handle);
@@ -848,6 +856,10 @@ void VirtioGpuFrontend::flushResource(uint32_t res_handle) {
 int VirtioGpuFrontend::createBlob(uint32_t contextId, uint32_t resourceId,
                                   const struct stream_renderer_create_blob* createBlobArgs,
                                   const struct stream_renderer_handle* handle) {
+    if (!createBlobArgs) {
+        GFXSTREAM_ERROR("failed to create blob resource %u: null args.", resourceId);
+        return -EINVAL;
+    }
     auto contextIt = mContexts.find(contextId);
     if (contextIt == mContexts.end()) {
         GFXSTREAM_ERROR("failed to create blob resource %u: context %u missing.", resourceId,
@@ -855,6 +867,12 @@ int VirtioGpuFrontend::createBlob(uint32_t contextId, uint32_t resourceId,
         return -EINVAL;
     }
     auto& context = contextIt->second;
+
+    if (mResources.count(resourceId)) {
+        GFXSTREAM_ERROR("failed to create blob resource %u: resource ID already in use.",
+                        resourceId);
+        return -EINVAL;
+    }
 
     auto createArgs = context.TakePendingBlob(createBlobArgs->blob_id);
     if (createArgs) {
