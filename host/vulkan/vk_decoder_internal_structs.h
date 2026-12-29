@@ -34,6 +34,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -239,6 +240,73 @@ struct DirectMapState {
           hasDeallocationCallback(hasDeallocationCallback) {}
 };
 
+// Virtio-gpu host-memory resources (ExternalMemoryMapping) may outlive the
+// decoder's Vulkan objects when the guest frees/destroys Vulkan handles on the
+// render stream before the VMM unmaps/unrefs the virtio resource on controlq.
+// Keep native Vulkan handles, imported host heaps, validation callbacks, and
+// driver entry points alive independently of boxed handles and
+// VkDecoderGlobalState.
+struct VirtioInstance {
+    // Declared before destroy callbacks so it is destroyed after the callback
+    // members and stays alive throughout destroyDebugMessenger() and destroy().
+    std::unique_ptr<VVLContext> debugContext;
+    std::function<void()> destroyDebugMessenger;
+    std::function<void()> destroy;
+    std::atomic<bool> abandoned{false};
+
+    ~VirtioInstance() {
+        if (abandoned.load(std::memory_order_acquire)) {
+            // The leaked native instance/messenger may still invoke vk_debug_callback
+            // with pUserData pointing to debugContext.
+            (void)debugContext.release();
+            return;
+        }
+        if (destroyDebugMessenger) {
+            destroyDebugMessenger();
+        }
+        if (destroy) {
+            destroy();
+        }
+    }
+};
+
+struct VirtioDevice {
+    std::shared_ptr<VirtioInstance> instance;
+    std::function<void()> destroy;
+    std::atomic<bool> abandoned{false};
+
+    void abandon() {
+        abandoned.store(true, std::memory_order_release);
+        if (instance) {
+            instance->abandoned.store(true, std::memory_order_release);
+        }
+    }
+
+    ~VirtioDevice() {
+        if (!abandoned.load(std::memory_order_acquire) && destroy) {
+            destroy();
+        }
+    }
+};
+
+struct VirtioAllocation {
+    std::shared_ptr<VirtioDevice> device;
+    std::unique_ptr<gfxstream::base::HeapMemory> heap;
+    std::function<void()> release;
+
+    ~VirtioAllocation() {
+        if (!release) {
+            return;  // Registration failed; MemoryInfo still owns the allocation.
+        }
+        if (device && device->abandoned.load(std::memory_order_acquire)) {
+            // The driver may still be using imported pages after a failed wait.
+            (void)heap.release();
+            return;
+        }
+        release();  // Free imported device memory before releasing its host heap.
+    }
+};
+
 // We always map the whole size on host.
 // This makes it much easier to implement
 // the memory map API.
@@ -259,6 +327,9 @@ struct MemoryInfo {
     bool freeing = false;
     std::shared_ptr<DirectMapState> directMapState;
     bool virtioGpuMapped = false;
+    // When non-null, native unmap/free and any imported heapMemory ownership have moved
+    // to virtioAllocation so they outlive guest teardown until the virtio resource drops.
+    std::shared_ptr<VirtioAllocation> virtioAllocation;
     uint32_t caching = 0;
     uint64_t guestPhysAddr = 0;
     void* pageAlignedHva = nullptr;
@@ -325,6 +396,11 @@ struct InstanceInfo {
     std::string nonSnapshottableReason;
     std::unique_ptr<VVLContext> debugContext;
     VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
+    // Always allocated up front so concurrent destroyDevice() retains the parent
+    // owner across vkDeviceWaitIdle() even before the first raw virtio mapping
+    // populates its native teardown callbacks (debugContext, debugMessenger,
+    // vkDestroyInstance).
+    std::shared_ptr<VirtioInstance> virtioInstance = std::make_shared<VirtioInstance>();
     VkGuestCapabilityFlagsGOOGLE guestCapabilities = 0;
     // Boxed handles of the physical devices exposed to the guest for this
     // instance, in enumeration order. Populated on the first
@@ -374,6 +450,7 @@ struct ShadowSyncCommandPool {
 };
 
 struct DeviceInfo {
+    std::shared_ptr<VirtioDevice> virtioDevice;
     std::unordered_map<uint32_t, std::vector<VkQueue>> queues;
     std::vector<std::string> enabledExtensionNames;
     bool emulateTextureEtc2 = false;

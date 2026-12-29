@@ -695,6 +695,11 @@ int VirtioGpuResource::Map(void** outAddress, uint64_t* outSize) {
             return -EINVAL;
         }
         auto& memory = std::get<ExternalMemoryMapping>(*mBlobMemory);
+        if (!memory.canMap(mCreateBlobArgs->size)) {
+            GFXSTREAM_ERROR("failed to map resource %d: invalid host mapping for size %" PRIu64 ".",
+                            mId, mCreateBlobArgs->size);
+            return -EINVAL;
+        }
         hva = memory.addr;
         hvaSize = mCreateBlobArgs->size;
     } else {

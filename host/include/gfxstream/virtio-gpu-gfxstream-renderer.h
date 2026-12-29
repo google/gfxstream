@@ -176,7 +176,15 @@ VG_EXPORT void stream_renderer_teardown(void);
 VG_EXPORT int stream_renderer_resource_create(struct stream_renderer_resource_create_args* args,
                                               struct iovec* iov, uint32_t num_iovs);
 
+// Releases the frontend's reference to |res_handle|. For host-mapped blob resources, callers must
+// remove any hypervisor mapping of the host virtual address returned by
+// stream_renderer_resource_map() before calling stream_renderer_resource_unref(),
+// stream_renderer_teardown(), or stream_renderer_restore(), which may run deferred Vulkan
+// memory/device/instance teardown on the caller's thread.
 VG_EXPORT void stream_renderer_resource_unref(uint32_t res_handle);
+// Destroys the context |handle| and drops any remaining unclaimed host mappings for it (which may
+// run deferred Vulkan teardown on the caller's thread) without invalidating already-created
+// resources.
 VG_EXPORT void stream_renderer_context_destroy(uint32_t handle);
 
 struct stream_renderer_command {
@@ -235,6 +243,9 @@ VG_EXPORT int stream_renderer_create_blob(uint32_t ctx_id, uint32_t res_handle,
 VG_EXPORT int stream_renderer_export_blob(uint32_t res_handle,
                                           struct stream_renderer_handle* handle);
 
+// Returns the host virtual address and size backing |res_handle|. The backing remains valid until
+// stream_renderer_resource_unref(), stream_renderer_teardown(), or stream_renderer_restore()
+// (stream_renderer_resource_unmap() is a no-op).
 VG_EXPORT int stream_renderer_resource_map(uint32_t res_handle, void** hvaOut, uint64_t* sizeOut);
 VG_EXPORT int stream_renderer_resource_unmap(uint32_t res_handle);
 

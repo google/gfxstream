@@ -1110,8 +1110,10 @@ TEST(VirtioGpuFrontendDuplicateIdTest, CreateResourceAndCreateBlobRejectDuplicat
     alignas(4096) uint8_t page2[4096] = {};
     constexpr uint64_t kBlobId1 = 701;
     constexpr uint64_t kBlobId2 = 702;
-    ExternalObjectManager::get()->addMapping(kCtxId, kBlobId1, page1,
-                                             STREAM_RENDERER_MAP_CACHE_CACHED);
+    auto owner1 = std::shared_ptr<void>(page1, [](void*) {});
+    auto owner2 = std::shared_ptr<void>(page2, [](void*) {});
+    ASSERT_TRUE(ExternalObjectManager::get()->addMapping(
+        kCtxId, kBlobId1, page1, STREAM_RENDERER_MAP_CACHE_CACHED, sizeof(page1), owner1));
     struct stream_renderer_create_blob blobArgs1 = {
         .blob_mem = STREAM_BLOB_MEM_HOST3D,
         .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
@@ -1129,8 +1131,8 @@ TEST(VirtioGpuFrontendDuplicateIdTest, CreateResourceAndCreateBlobRejectDuplicat
     EXPECT_EQ(mappedSize, sizeof(page1));
 
     // Duplicate createBlob() ID fails without overwriting resource 78 or consuming blob 702.
-    ExternalObjectManager::get()->addMapping(kCtxId, kBlobId2, page2,
-                                             STREAM_RENDERER_MAP_CACHE_CACHED);
+    ASSERT_TRUE(ExternalObjectManager::get()->addMapping(
+        kCtxId, kBlobId2, page2, STREAM_RENDERER_MAP_CACHE_CACHED, sizeof(page2), owner2));
     struct stream_renderer_create_blob blobArgs2 = {
         .blob_mem = STREAM_BLOB_MEM_HOST3D,
         .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
@@ -1241,6 +1243,72 @@ TEST(VirtioGpuFrontendMappingCleanupTest,
     // ctx2's mapping survived ctx1 teardown and is dropped when ctx2 is destroyed.
     ASSERT_EQ(frontend.destroyContext(kCtx2), 0);
     EXPECT_TRUE(otherCtxDestroyed);
+}
+
+TEST(VirtioGpuResourceBlobOwnershipTest, MapValidatesBoundsBackingAndRetainsOwner) {
+    gfxstream::host::FeatureSet features;
+    constexpr uint32_t kCtxId = 91;
+    constexpr uint64_t kBlobId = 92;
+    constexpr uint32_t kResId = 93;
+
+    alignas(4096) uint8_t page[4096] = {};
+    bool backingDestroyed = false;
+    struct MappingCleanupGuard {
+        uint32_t ctxId;
+        ~MappingCleanupGuard() { ExternalObjectManager::get()->removeMappingsForContext(ctxId); }
+    } cleanupGuard{kCtxId};
+    std::shared_ptr<void> owner(page, [&](void*) { backingDestroyed = true; });
+
+    // addMapping() rejects invalid arguments (null backing / null addr / zero size).
+    EXPECT_FALSE(ExternalObjectManager::get()->addMapping(
+        kCtxId, kBlobId, page, STREAM_RENDERER_MAP_CACHE_CACHED, sizeof(page), nullptr));
+    EXPECT_FALSE(ExternalObjectManager::get()->addMapping(
+        kCtxId, kBlobId, nullptr, STREAM_RENDERER_MAP_CACHE_CACHED, sizeof(page), owner));
+    EXPECT_FALSE(ExternalObjectManager::get()->addMapping(
+        kCtxId, kBlobId, page, STREAM_RENDERER_MAP_CACHE_CACHED, 0, owner));
+
+    ASSERT_TRUE(ExternalObjectManager::get()->addMapping(
+        kCtxId, kBlobId, page, STREAM_RENDERER_MAP_CACHE_CACHED, sizeof(page), owner));
+    owner.reset();
+
+    // Oversized blob request must fail Map().
+    struct stream_renderer_create_blob oversizedArgs = {
+        .blob_mem = STREAM_BLOB_MEM_HOST3D,
+        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+        .blob_id = kBlobId,
+        .size = sizeof(page) * 2,
+    };
+    auto oversizedRes = VirtioGpuResource::Create(features, 4096, kCtxId, kResId, nullptr,
+                                                  &oversizedArgs, nullptr);
+    ASSERT_TRUE(oversizedRes.has_value());
+    void* addr = nullptr;
+    uint64_t size = 0;
+    EXPECT_EQ(-EINVAL, oversizedRes->Map(&addr, &size));
+    EXPECT_FALSE(backingDestroyed);
+    oversizedRes.reset();
+    EXPECT_TRUE(backingDestroyed);
+
+    // Valid owned mapping maps cleanly and retains owner until resource teardown.
+    backingDestroyed = false;
+    owner = std::shared_ptr<void>(page, [&](void*) { backingDestroyed = true; });
+    ASSERT_TRUE(ExternalObjectManager::get()->addMapping(
+        kCtxId, kBlobId, page, STREAM_RENDERER_MAP_CACHE_CACHED, sizeof(page), owner));
+    owner.reset();
+    struct stream_renderer_create_blob validSizeArgs = {
+        .blob_mem = STREAM_BLOB_MEM_HOST3D,
+        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+        .blob_id = kBlobId,
+        .size = sizeof(page),
+    };
+    auto validRes = VirtioGpuResource::Create(features, 4096, kCtxId, kResId, nullptr,
+                                              &validSizeArgs, nullptr);
+    ASSERT_TRUE(validRes.has_value());
+    ASSERT_EQ(0, validRes->Map(&addr, &size));
+    EXPECT_EQ(page, addr);
+    EXPECT_EQ(sizeof(page), size);
+    EXPECT_FALSE(backingDestroyed);
+    validRes.reset();
+    EXPECT_TRUE(backingDestroyed);
 }
 
 }  // namespace

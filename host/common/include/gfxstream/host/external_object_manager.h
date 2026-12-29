@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -143,6 +144,19 @@ struct HostMemInfo {
     uint32_t caching = 0;
     uint64_t size = 0;
     std::shared_ptr<void> backing;
+
+    bool canMap(uint64_t bytes) const {
+        if (!addr || !backing || !bytes || bytes > size) return false;
+#ifdef _WIN32
+        // Windows hypervisors (e.g. WHPX) map whole host pages into the guest.
+        if (bytes % kPageSize != 0 || reinterpret_cast<uintptr_t>(addr) % kPageSize != 0) {
+            return false;
+        }
+#endif
+        return true;
+    }
+
+    static constexpr uint64_t kPageSize = 4096;
 };
 
 struct GenericDescriptorInfo {
@@ -175,8 +189,15 @@ class ExternalObjectManager {
 
     static ExternalObjectManager* get();
 
-    bool addMapping(uint32_t ctx_id, uint64_t blobId, void* addr, uint32_t caching,
-                    uint64_t size = 0, std::shared_ptr<void> backing = nullptr);
+    // Registers a raw host mapping for (ctx_id, blobId). Rejects collisions with
+    // a distinct backing so an active pending mapping cannot be overwritten;
+    // re-registering the same backing updates its metadata idempotently.
+    [[nodiscard]] bool addMapping(uint32_t ctx_id, uint64_t blobId, void* addr, uint32_t caching,
+                                  uint64_t size, std::shared_ptr<void> backing);
+    void cancelMapping(uint32_t ctx_id, uint64_t blobId, const std::shared_ptr<void>& backing);
+    void cancelMappingsForBacking(
+        const std::shared_ptr<void>& backing,
+        std::optional<std::pair<uint32_t, uint64_t>> keepKey = std::nullopt);
     void removeMappingsForContext(uint32_t ctx_id);
     std::optional<HostMemInfo> removeMapping(uint32_t ctx_id, uint64_t blobId);
 
@@ -204,9 +225,15 @@ class ExternalObjectManager {
         }
     };
 
+    using HostMemKey = std::pair<uint32_t, uint64_t>;
+    void untrackHostMemKeyLocked(const void* backingPtr, const HostMemKey& key) REQUIRES(mMutex);
+
     std::mutex mMutex;
-    std::unordered_map<std::pair<uint32_t, uint64_t>, HostMemInfo, pair_hash> mHostMemInfos
-        GUARDED_BY(mMutex);
+    std::unordered_map<HostMemKey, HostMemInfo, pair_hash> mHostMemInfos GUARDED_BY(mMutex);
+    // Reverse index from backing.get() to still-pending keys in mHostMemInfos so cancelling
+    // unclaimed mappings for a backing is O(pending) without retaining claimed history.
+    std::unordered_map<const void*, std::unordered_set<HostMemKey, pair_hash>>
+        mHostMemKeysByBacking GUARDED_BY(mMutex);
     std::unordered_map<std::pair<uint32_t, uint64_t>, BlobDescriptorInfo, pair_hash>
         mBlobDescriptorInfos GUARDED_BY(mMutex);
     std::unordered_map<std::pair<uint32_t, uint64_t>, SyncDescriptorInfo, pair_hash>
