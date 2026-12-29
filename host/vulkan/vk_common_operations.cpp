@@ -7040,6 +7040,15 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForCompos
     compositorInfo->imageView = colorBufferInfo->imageView;
     compositorInfo->imageCreateInfoShallow = colorBufferInfo->imageCreateInfoShallow;
     compositorInfo->imageFormat = colorBufferInfo->format;
+    // A composition source is only read. Do not transition it from VK_IMAGE_LAYOUT_UNDEFINED, which
+    // allows the driver to discard what the guest rendered (see readColorBufferToBytesLocked()).
+    // The layout is unknown if the guest rendered to the ColorBuffer through its own VkImage and the
+    // host has not used it yet, for example with GuestVulkanOnly, where on_vkQueueSubmit() does not
+    // write back the layouts of the guest's barriers. Assume the default guest layout in that case,
+    // as readColorBufferPixelsScaledGpu() does.
+    if (!colorBufferIsTarget && colorBufferInfo->currentLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        colorBufferInfo->currentLayout = adjustImageLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
     compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
     compositorInfo->preBorrowQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
     if (colorBufferIsTarget && mDisplayVk && mDisplayVk->hasBoundSurface()) {
@@ -7088,6 +7097,10 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForDispla
     compositorInfo->imageView = colorBufferInfo->imageView;
     compositorInfo->imageCreateInfoShallow = colorBufferInfo->imageCreateInfoShallow;
     compositorInfo->imageFormat = colorBufferInfo->format;
+    // The displayed ColorBuffer is only read as well, see prepareColorBufferForComposition().
+    if (colorBufferInfo->currentLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        colorBufferInfo->currentLayout = adjustImageLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
     compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
     compositorInfo->preBorrowQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
 
