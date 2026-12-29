@@ -31,6 +31,7 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "core_profile_configs.h"
 #include "common/gl_library.h"
