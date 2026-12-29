@@ -45,8 +45,11 @@ bool Thread::start() {
     bool ret = true;
     mStarted = true;
     DWORD threadId = 0;
-    mThread = CreateThread(NULL, mStackSize, &Thread::thread_main, this, 0,
-                           &threadId);
+    // With this flag the size is how much to reserve for the stack, as it is with pthreads. Without
+    // it the size is how much to commit up front, and a size that reaches the executable's default
+    // reservation gives a stack that is fully committed and has no guard page.
+    mThread = CreateThread(NULL, mStackSize, &Thread::thread_main, this,
+                           STACK_SIZE_PARAM_IS_A_RESERVATION, &threadId);
     if (!mThread) {
         // don't reset mStarted: we're artifically limiting the user's
         // ability to retry the failed starts here.
