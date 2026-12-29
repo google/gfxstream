@@ -168,7 +168,6 @@ class VirtioGpuResource {
                         const std::vector<struct iovec>& iovs, TransferDirection direction);
 
     std::optional<VirtioGpuContextId> mCreateContextId;
-    std::shared_ptr<AlignedMemory> mOrphanedBlobMemory;
 
     // LINT.IfChange(virtio_gpu_resource)
     VirtioGpuResourceId mId = -1;

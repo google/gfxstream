@@ -695,6 +695,11 @@ int VirtioGpuResource::Map(void** outAddress, uint64_t* outSize) {
             return -EINVAL;
         }
         auto& memory = std::get<ExternalMemoryMapping>(*mBlobMemory);
+        if (!memory.canMap(mCreateBlobArgs->size)) {
+            GFXSTREAM_ERROR("failed to map resource %d: invalid host mapping for size %" PRIu64 ".",
+                            mId, mCreateBlobArgs->size);
+            return -EINVAL;
+        }
         hva = memory.addr;
         hvaSize = mCreateBlobArgs->size;
     } else {
@@ -1553,13 +1558,16 @@ std::optional<VirtioGpuResourceSnapshot> VirtioGpuResource::Snapshot() const {
                     ? static_cast<int>(snapshotDescriptorInfo.context_id())
                     : -1,
                 static_cast<unsigned long long>(snapshotDescriptorInfo.blob_id()));
-            resource.mOrphanedBlobMemory =
+            auto orphanedMemory =
                 std::make_shared<AlignedMemory>(65536, resource.mCreateBlobArgs->size);
-            if (resource.mOrphanedBlobMemory->addr) {
-                std::memset(resource.mOrphanedBlobMemory->addr, 0, resource.mCreateBlobArgs->size);
+            if (orphanedMemory->addr) {
+                std::memset(orphanedMemory->addr, 0, resource.mCreateBlobArgs->size);
+                void* const addr = orphanedMemory->addr;
                 resource.mBlobMemory.emplace(HostMemInfo{
-                    .addr = resource.mOrphanedBlobMemory->addr,
+                    .addr = addr,
                     .caching = STREAM_RENDERER_MAP_CACHE_CACHED,
+                    .size = resource.mCreateBlobArgs->size,
+                    .backing = std::move(orphanedMemory),
                 });
             }
         }

@@ -10799,6 +10799,8 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
             auto removedMap = ExternalObjectManager::get()->removeMapping(kContextId, blobId);
             ASSERT_TRUE(removedMap.has_value());
             EXPECT_EQ(mockMapPtr, removedMap->addr);
+            EXPECT_TRUE(removedMap->canMap(4096));
+            EXPECT_FALSE(removedMap->canMap(8192));
             EXPECT_EQ(std::make_pair(blobId, blobId), savedIds[boxedMemRaw]);
         }
 
@@ -24105,6 +24107,2023 @@ TEST(VkDecoderGlobalStateExternalBlobTest,
     state->on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
     state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
     EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+class VkDecoderGlobalStateVirtioMappingTest : public ::testing::Test {
+  protected:
+    struct TeardownHooks {
+        PFN_vkMapMemory realMap = nullptr;
+        PFN_vkUnmapMemory realUnmap = nullptr;
+        PFN_vkFreeMemory realFree = nullptr;
+        PFN_vkDeviceWaitIdle realWaitIdle = nullptr;
+        PFN_vkDestroyDevice realDestroyDevice = nullptr;
+        PFN_vkDestroyInstance realDestroyInstance = nullptr;
+        void* fixedMapPtr = nullptr;
+        bool failWaitIdle = false;
+        std::function<void()> onMap;
+        std::function<void()> onUnmap;
+        std::function<void()> onFree;
+        std::function<void()> onDestroyDevice;
+        std::function<void()> onDestroyInstance;
+        std::mutex orderMutex;
+        std::string order;
+
+        void appendOrder(char c) {
+            std::lock_guard<std::mutex> lock(orderMutex);
+            order += c;
+        }
+        std::string snapshotOrder() {
+            std::lock_guard<std::mutex> lock(orderMutex);
+            return order;
+        }
+    };
+
+    static inline TeardownHooks* sHooks = nullptr;
+
+    struct HookGuard {
+        explicit HookGuard(TeardownHooks* hooks) { sHooks = hooks; }
+        ~HookGuard() { sHooks = nullptr; }
+    };
+
+    void SetUp() override {
+        ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+            << "Failed to configure graphics test environment";
+        mGlobalVk =
+            vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+        ASSERT_NE(mGlobalVk, nullptr);
+        mBaselineHandles = sBoxedHandleManager.getHandlesCount();
+        mPrevNoCleanup = gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP");
+        gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+    }
+
+    void TearDown() override {
+        sHooks = nullptr;
+        mThreadInfo.reset();
+        if (mInitialized) {
+            VkDecoderGlobalState::reset();
+            mInitialized = false;
+        }
+        mVkEmu.reset();
+        gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", mPrevNoCleanup);
+    }
+
+    void initState(uint32_t contextId, gfxstream::host::FeatureSet features) {
+        mVkEmu = VkEmulation::create(mGlobalVk, &mGlobalState, features);
+        ASSERT_NE(mVkEmu, nullptr);
+        VkDecoderGlobalState::initialize(mVkEmu.get());
+        mInitialized = true;
+        mState = VkDecoderGlobalState::get();
+        ASSERT_NE(mState, nullptr);
+        mThreadInfo = std::make_unique<RenderThreadInfoVk>();
+        mThreadInfo->ctx_id = contextId;
+    }
+
+    gfxstream::host::FeatureSet makeBaseFeatures() {
+        gfxstream::host::FeatureSet features;
+        features.VirtioGpuNext.setEnabled(true);
+        features.ExternalBlob.setEnabled(false);
+        features.SystemBlob.setEnabled(false);
+        features.VulkanAllocateHostVisibleAsUdmabuf.setEnabled(false);
+        features.VulkanAllocateHostMemory.setEnabled(false);
+        return features;
+    }
+
+    void createInstanceAndPhysDev(const char* appName, VkInstance* outInstance,
+                                  VkPhysicalDevice* outPhysDev, uint32_t* outHostVisibleMemIdx,
+                                  std::vector<VkPhysicalDevice>* outAllPhysDevs = nullptr) {
+        const VkApplicationInfo appInfo = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = appName,
+            .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+            .pEngineName = "gfxstream",
+            .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+            .apiVersion = VK_API_VERSION_1_1,
+        };
+        const VkInstanceCreateInfo instanceCi = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &appInfo,
+        };
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateInstance(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          &instanceCi, nullptr, outInstance));
+        uint32_t physCount = 0;
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkEnumeratePhysicalDevices(&mPool, kInvalidSnapshotApiCallHandle,
+                                                        *outInstance, &physCount, nullptr));
+        ASSERT_GT(physCount, 0u);
+        std::vector<VkPhysicalDevice> physDevs(physCount, VK_NULL_HANDLE);
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkEnumeratePhysicalDevices(&mPool, kInvalidSnapshotApiCallHandle,
+                                                        *outInstance, &physCount, physDevs.data()));
+        *outPhysDev = physDevs[0];
+        if (outAllPhysDevs) {
+            *outAllPhysDevs = physDevs;
+        }
+
+        VkPhysicalDeviceMemoryProperties hostMemProps = {};
+        if (auto* instVk = dispatch_VkInstance(Boxed<VkInstance>(*outInstance));
+            instVk && instVk->vkGetPhysicalDeviceMemoryProperties) {
+            instVk->vkGetPhysicalDeviceMemoryProperties(
+                unbox_VkPhysicalDevice(Boxed<VkPhysicalDevice>(*outPhysDev)), &hostMemProps);
+        } else if (mGlobalVk->vkGetPhysicalDeviceMemoryProperties) {
+            mGlobalVk->vkGetPhysicalDeviceMemoryProperties(
+                unbox_VkPhysicalDevice(Boxed<VkPhysicalDevice>(*outPhysDev)), &hostMemProps);
+        }
+        mLastMemoryTypeCount = hostMemProps.memoryTypeCount;
+
+        VkPhysicalDeviceMemoryProperties memProps = {};
+        mState->on_vkGetPhysicalDeviceMemoryProperties(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       *outPhysDev, &memProps);
+        *outHostVisibleMemIdx = UINT32_MAX;
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+            if (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+                *outHostVisibleMemIdx = i;
+                break;
+            }
+        }
+        ASSERT_NE(UINT32_MAX, *outHostVisibleMemIdx);
+    }
+
+    void createDevice(VkPhysicalDevice physDev, VkDevice* outDevice) {
+        const float queuePriority = 1.0f;
+        const VkDeviceQueueCreateInfo queueCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = 0,
+            .queueCount = 1,
+            .pQueuePriorities = &queuePriority,
+        };
+        const VkDeviceCreateInfo deviceCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount = 1,
+            .pQueueCreateInfos = &queueCi,
+        };
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateDevice(&mPool, kInvalidSnapshotApiCallHandle,
+                                                        physDev, &deviceCi, nullptr, outDevice));
+    }
+
+    void installTeardownHooks(VkInstance boxedInstance, VkDevice boxedDevice, TeardownHooks* hooks,
+                              void* fixedMapPtr) {
+        VulkanDispatch* instVk = dispatch_VkInstance(Boxed<VkInstance>(boxedInstance));
+        VulkanDispatch* devVk = dispatch_VkDevice(Boxed<VkDevice>(boxedDevice));
+        ASSERT_NE(instVk, nullptr);
+        ASSERT_NE(devVk, nullptr);
+
+        hooks->fixedMapPtr = fixedMapPtr;
+        hooks->realMap = devVk->vkMapMemory;
+        hooks->realUnmap = devVk->vkUnmapMemory;
+        hooks->realFree = devVk->vkFreeMemory;
+        hooks->realWaitIdle = devVk->vkDeviceWaitIdle;
+        hooks->realDestroyDevice =
+            devVk->vkDestroyDevice ? devVk->vkDestroyDevice : mGlobalVk->vkDestroyDevice;
+        hooks->realDestroyInstance =
+            instVk->vkDestroyInstance ? instVk->vkDestroyInstance : mGlobalVk->vkDestroyInstance;
+
+        if (fixedMapPtr) {
+            devVk->vkMapMemory = [](VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize,
+                                    VkMemoryMapFlags, void** ppData) -> VkResult {
+                if (sHooks->onMap) sHooks->onMap();
+                *ppData = sHooks->fixedMapPtr;
+                return VK_SUCCESS;
+            };
+            devVk->vkUnmapMemory = [](VkDevice, VkDeviceMemory) {
+                if (sHooks->onUnmap) sHooks->onUnmap();
+                sHooks->appendOrder('U');
+            };
+        } else {
+            devVk->vkMapMemory = [](VkDevice d, VkDeviceMemory m, VkDeviceSize off, VkDeviceSize sz,
+                                    VkMemoryMapFlags flags, void** ppData) -> VkResult {
+                if (sHooks->onMap) sHooks->onMap();
+                return sHooks->realMap(d, m, off, sz, flags, ppData);
+            };
+            devVk->vkUnmapMemory = [](VkDevice d, VkDeviceMemory m) {
+                if (sHooks->onUnmap) sHooks->onUnmap();
+                sHooks->appendOrder('U');
+                sHooks->realUnmap(d, m);
+            };
+        }
+        devVk->vkFreeMemory = [](VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks* alloc) {
+            if (sHooks->onFree) sHooks->onFree();
+            sHooks->appendOrder('F');
+            sHooks->realFree(d, m, alloc);
+        };
+        devVk->vkDeviceWaitIdle = [](VkDevice d) -> VkResult {
+            if (sHooks->failWaitIdle) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            return sHooks->realWaitIdle ? sHooks->realWaitIdle(d) : VK_SUCCESS;
+        };
+        devVk->vkDestroyDevice = [](VkDevice d, const VkAllocationCallbacks* alloc) {
+            if (sHooks->onDestroyDevice) sHooks->onDestroyDevice();
+            sHooks->appendOrder('D');
+            sHooks->realDestroyDevice(d, alloc);
+        };
+        instVk->vkDestroyInstance = [](VkInstance i, const VkAllocationCallbacks* alloc) {
+            if (sHooks->onDestroyInstance) sHooks->onDestroyInstance();
+            sHooks->appendOrder('I');
+            sHooks->realDestroyInstance(i, alloc);
+        };
+    }
+
+    static uint32_t validMemoryTypeMask(uint32_t memoryTypeCount) {
+        if (memoryTypeCount == 0 || memoryTypeCount >= 32) {
+            return 0xFFFFFFFFu;
+        }
+        return (1u << memoryTypeCount) - 1u;
+    }
+
+    VulkanDispatch* mGlobalVk = nullptr;
+    uint64_t mBaselineHandles = 0;
+    uint32_t mLastMemoryTypeCount = 0;
+    std::string mPrevNoCleanup;
+    RecordingGlobalState mGlobalState;
+    std::unique_ptr<RenderThreadInfoVk> mThreadInfo;
+    std::unique_ptr<VkEmulation> mVkEmu;
+    VkDecoderGlobalState* mState = nullptr;
+    bool mInitialized = false;
+    gfxstream::base::BumpPool mPool;
+};
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest, VirtioMappingOutlivesDecoderResetAndEmulationTeardown) {
+    constexpr uint32_t kContextId = 31u;
+    constexpr uint64_t kBlobId = 701u;
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, makeBaseFeatures()));
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    ASSERT_NO_FATAL_FAILURE(
+        createInstanceAndPhysDev("VirtioMappingTest", &boxedInstance, &boxedPhysDev,
+                                 &hostVisibleMemIdx));
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice));
+
+    alignas(4096) uint8_t mockPage[4096] = {};
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    ASSERT_NO_FATAL_FAILURE(installTeardownHooks(boxedInstance, boxedDevice, &hooks, mockPage));
+
+    VkCreateBlobGOOGLE createBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = kBlobId,
+    };
+    VkMemoryAllocateInfo allocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &createBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &allocCi, nullptr, &boxedMem));
+    VkDeviceMemory unboxedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice, unboxedMem));
+
+    auto resourceMapping = ExternalObjectManager::get()->removeMapping(kContextId, kBlobId);
+    ASSERT_TRUE(resourceMapping.has_value());
+    EXPECT_EQ(mockPage, resourceMapping->addr);
+    EXPECT_TRUE(resourceMapping->canMap(4096));
+    EXPECT_FALSE(resourceMapping->canMap(8192));
+    EXPECT_FALSE(resourceMapping->canMap(0));
+
+    // Guest tears down memory, device, and instance while the virtio resource is still mapped.
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMem, nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+
+    // Tear down VkDecoderGlobalState and VkEmulation before releasing the resource mapping.
+    EXPECT_TRUE(hooks.order.empty());
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+    mThreadInfo.reset();
+    VkDecoderGlobalState::reset();
+    mInitialized = false;
+    mState = nullptr;
+    mVkEmu.reset();
+    EXPECT_TRUE(hooks.order.empty());
+
+    // Dropping the resource mapping executes deferred teardown in strict order.
+    resourceMapping.reset();
+    EXPECT_EQ("UFDI", hooks.order);
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest, RemapAfterResourceUnrefReusesOwnerAndRejectsZeroBlobId) {
+    constexpr uint32_t kContextId = 32u;
+    constexpr uint64_t kBlobId = 702u;
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, makeBaseFeatures()));
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    ASSERT_NO_FATAL_FAILURE(
+        createInstanceAndPhysDev("VirtioRemapTest", &boxedInstance, &boxedPhysDev,
+                                 &hostVisibleMemIdx));
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice));
+
+    alignas(4096) uint8_t mockPage[4096] = {};
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    ASSERT_NO_FATAL_FAILURE(installTeardownHooks(boxedInstance, boxedDevice, &hooks, mockPage));
+
+    // Memory allocated without VkCreateBlobGOOGLE (blobId == 0) must be rejected by vkGetBlobGOOGLE
+    // and rolled back without leaving a dangling mapping.
+    VkMemoryAllocateInfo zeroBlobAllocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedZeroBlobMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &zeroBlobAllocCi, nullptr,
+                                                      &boxedZeroBlobMem));
+    VkDeviceMemory unboxedZeroBlobMem =
+        unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedZeroBlobMem));
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED,
+              mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                         unboxedZeroBlobMem));
+    EXPECT_FALSE(ExternalObjectManager::get()->removeMapping(kContextId, 0).has_value());
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedZeroBlobMem,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedZeroBlobMem));
+
+    // Normal blob allocation: map, claim, drop (simulating guest map retry after RESOURCE_UNREF),
+    // and remap again reusing the same VirtioAllocation owner.
+    VkCreateBlobGOOGLE createBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = kBlobId,
+    };
+    VkMemoryAllocateInfo allocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &createBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &allocCi, nullptr, &boxedMem));
+    VkDeviceMemory unboxedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice, unboxedMem));
+    auto firstMapping = ExternalObjectManager::get()->removeMapping(kContextId, kBlobId);
+    ASSERT_TRUE(firstMapping.has_value());
+    std::weak_ptr<void> firstOwner = firstMapping->backing;
+    firstMapping.reset();
+
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice, unboxedMem));
+    auto secondMapping = ExternalObjectManager::get()->removeMapping(kContextId, kBlobId);
+    ASSERT_TRUE(secondMapping.has_value());
+    EXPECT_EQ(firstOwner.lock(), secondMapping->backing);
+
+    hooks.order.clear();
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMem, nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    EXPECT_TRUE(hooks.order.empty());
+
+    secondMapping.reset();
+    EXPECT_EQ("UFDI", hooks.order);
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest, UnclaimedMappingCancelledOnFreeMemoryFreesImmediately) {
+    constexpr uint32_t kContextId = 33u;
+    constexpr uint64_t kBlobId = 703u;
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, makeBaseFeatures()));
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    ASSERT_NO_FATAL_FAILURE(
+        createInstanceAndPhysDev("UnclaimedCancelTest", &boxedInstance, &boxedPhysDev,
+                                 &hostVisibleMemIdx));
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice));
+
+    alignas(4096) uint8_t mockPage[4096] = {};
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    ASSERT_NO_FATAL_FAILURE(installTeardownHooks(boxedInstance, boxedDevice, &hooks, mockPage));
+
+    VkCreateBlobGOOGLE createBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = kBlobId,
+    };
+    VkMemoryAllocateInfo allocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &createBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &allocCi, nullptr, &boxedMem));
+    VkDeviceMemory unboxedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice, unboxedMem));
+
+    // Guest frees memory before any virtio resource claims it: entry is cancelled and native
+    // unmap/free happen immediately while the device remains alive.
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMem, nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    EXPECT_FALSE(ExternalObjectManager::get()->removeMapping(kContextId, kBlobId).has_value());
+    EXPECT_EQ("UF", hooks.order);
+
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    EXPECT_EQ("UFDI", hooks.order);
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest, ResetAbandonsLiveMappingsAndCancelsUnclaimedEntries) {
+    constexpr uint32_t kContextId = 34u;
+    constexpr uint64_t kClaimedBlobId = 704u;
+    constexpr uint64_t kPendingBlobId = 705u;
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, makeBaseFeatures()));
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    std::vector<VkPhysicalDevice> allPhysDevs;
+    ASSERT_NO_FATAL_FAILURE(createInstanceAndPhysDev(
+        "ResetAbandonTest", &boxedInstance, &boxedPhysDev, &hostVisibleMemIdx, &allPhysDevs));
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice));
+    VkQueue boxedQueue = VK_NULL_HANDLE;
+    mState->on_vkGetDeviceQueue(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, 0, 0,
+                                &boxedQueue);
+
+    const VkInstance unboxedInstance = unbox_VkInstance(Boxed<VkInstance>(boxedInstance));
+    const VkDevice unboxedDevice = unbox_VkDevice(Boxed<VkDevice>(boxedDevice));
+
+    alignas(4096) uint8_t mockPage[4096] = {};
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    ASSERT_NO_FATAL_FAILURE(installTeardownHooks(boxedInstance, boxedDevice, &hooks, mockPage));
+
+    auto allocBlob = [&](uint64_t blobId, VkDeviceMemory* outBoxed, VkDeviceMemory* outUnboxed) {
+        VkCreateBlobGOOGLE createBlob = {
+            .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+            .blobMem = STREAM_BLOB_MEM_HOST3D,
+            .blobId = blobId,
+        };
+        VkMemoryAllocateInfo allocCi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &createBlob,
+            .allocationSize = 4096,
+            .memoryTypeIndex = hostVisibleMemIdx,
+        };
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          boxedDevice, &allocCi, nullptr,
+                                                          outBoxed));
+        *outUnboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(*outBoxed));
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                         boxedDevice, *outUnboxed));
+    };
+
+    VkDeviceMemory boxedClaimed = VK_NULL_HANDLE;
+    VkDeviceMemory unboxedClaimed = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(allocBlob(kClaimedBlobId, &boxedClaimed, &unboxedClaimed));
+    auto claimedMapping = ExternalObjectManager::get()->removeMapping(kContextId, kClaimedBlobId);
+    ASSERT_TRUE(claimedMapping.has_value());
+
+    VkDeviceMemory boxedPending = VK_NULL_HANDLE;
+    VkDeviceMemory unboxedPending = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(allocBlob(kPendingBlobId, &boxedPending, &unboxedPending));
+
+    // Resetting VkDecoderGlobalState with live handles must abandon all virtio owners and cancel
+    // unclaimed entries so dropping claimedMapping afterwards skips all native driver calls.
+    mThreadInfo.reset();
+    VkDecoderGlobalState::reset();
+    mInitialized = false;
+    mState = nullptr;
+    EXPECT_FALSE(ExternalObjectManager::get()->removeMapping(kContextId, kPendingBlobId).has_value());
+
+    claimedMapping.reset();
+    EXPECT_TRUE(hooks.order.empty());
+
+    // Manually clean up skipped native Vulkan objects and boxed handles.
+    hooks.realFree(unboxedDevice, unboxedClaimed, nullptr);
+    hooks.realFree(unboxedDevice, unboxedPending, nullptr);
+    if (hooks.realWaitIdle) (void)hooks.realWaitIdle(unboxedDevice);
+    hooks.realDestroyDevice(unboxedDevice, nullptr);
+    hooks.realDestroyInstance(unboxedInstance, nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedClaimed));
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedPending));
+    delete_VkQueue(Boxed<VkQueue>(boxedQueue));
+    delete_VkDevice(Boxed<VkDevice>(boxedDevice));
+    for (VkPhysicalDevice physDev : allPhysDevs) {
+        delete_VkPhysicalDevice(Boxed<VkPhysicalDevice>(physDev));
+    }
+    delete_VkInstance(Boxed<VkInstance>(boxedInstance));
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest, DirectDeviceFailedWaitIdleAbandonsVirtioOwners) {
+    constexpr uint32_t kContextId = 35u;
+    constexpr uint64_t kClaimedBlobId = 706u;
+    constexpr uint64_t kPendingBlobId = 707u;
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, makeBaseFeatures()));
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    ASSERT_NO_FATAL_FAILURE(
+        createInstanceAndPhysDev("DirectFailedIdleTest", &boxedInstance, &boxedPhysDev,
+                                 &hostVisibleMemIdx));
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice));
+    VkQueue boxedQueue = VK_NULL_HANDLE;
+    mState->on_vkGetDeviceQueue(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, 0, 0,
+                                &boxedQueue);
+
+    const VkInstance unboxedInstance = unbox_VkInstance(Boxed<VkInstance>(boxedInstance));
+    const VkDevice unboxedDevice = unbox_VkDevice(Boxed<VkDevice>(boxedDevice));
+
+    alignas(4096) uint8_t mockPage[4096] = {};
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    ASSERT_NO_FATAL_FAILURE(installTeardownHooks(boxedInstance, boxedDevice, &hooks, mockPage));
+
+    auto allocBlob = [&](uint64_t blobId, VkDeviceMemory* outBoxed, VkDeviceMemory* outUnboxed) {
+        VkCreateBlobGOOGLE createBlob = {
+            .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+            .blobMem = STREAM_BLOB_MEM_HOST3D,
+            .blobId = blobId,
+        };
+        VkMemoryAllocateInfo allocCi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &createBlob,
+            .allocationSize = 4096,
+            .memoryTypeIndex = hostVisibleMemIdx,
+        };
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          boxedDevice, &allocCi, nullptr,
+                                                          outBoxed));
+        *outUnboxed = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(*outBoxed));
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                         boxedDevice, *outUnboxed));
+    };
+
+    VkDeviceMemory boxedClaimed = VK_NULL_HANDLE;
+    VkDeviceMemory unboxedClaimed = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(allocBlob(kClaimedBlobId, &boxedClaimed, &unboxedClaimed));
+    auto claimedMapping = ExternalObjectManager::get()->removeMapping(kContextId, kClaimedBlobId);
+    ASSERT_TRUE(claimedMapping.has_value());
+
+    VkDeviceMemory boxedPending = VK_NULL_HANDLE;
+    VkDeviceMemory unboxedPending = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(allocBlob(kPendingBlobId, &boxedPending, &unboxedPending));
+
+    hooks.failWaitIdle = true;
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+
+    EXPECT_FALSE(ExternalObjectManager::get()->removeMapping(kContextId, kPendingBlobId).has_value());
+    claimedMapping.reset();
+    EXPECT_TRUE(hooks.order.empty());
+
+    // Manually clean up skipped native handles and boxed handles.
+    if (hooks.realWaitIdle) (void)hooks.realWaitIdle(unboxedDevice);
+    hooks.realFree(unboxedDevice, unboxedClaimed, nullptr);
+    hooks.realFree(unboxedDevice, unboxedPending, nullptr);
+    hooks.realDestroyDevice(unboxedDevice, nullptr);
+    hooks.realDestroyInstance(unboxedInstance, nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedClaimed));
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedPending));
+    delete_VkQueue(Boxed<VkQueue>(boxedQueue));
+    delete_VkDevice(Boxed<VkDevice>(boxedDevice));
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest, SiblingDeviceFailedWaitIdleAbandonsVirtioInstance) {
+    constexpr uint32_t kContextId = 36u;
+    constexpr uint64_t kBlobId = 708u;
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, makeBaseFeatures()));
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    ASSERT_NO_FATAL_FAILURE(
+        createInstanceAndPhysDev("SiblingAbandonTest", &boxedInstance, &boxedPhysDev,
+                                 &hostVisibleMemIdx));
+    VkDevice boxedDevice1 = VK_NULL_HANDLE;
+    VkDevice boxedDevice2 = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice1));
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice2));
+    VkQueue boxedQueue2 = VK_NULL_HANDLE;
+    mState->on_vkGetDeviceQueue(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice2, 0, 0,
+                                &boxedQueue2);
+
+    const VkInstance unboxedInstance = unbox_VkInstance(Boxed<VkInstance>(boxedInstance));
+    const VkDevice unboxedDevice2 = unbox_VkDevice(Boxed<VkDevice>(boxedDevice2));
+
+    alignas(4096) uint8_t mockPage[4096] = {};
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    ASSERT_NO_FATAL_FAILURE(installTeardownHooks(boxedInstance, boxedDevice1, &hooks, mockPage));
+
+    VulkanDispatch* dev2Vk = dispatch_VkDevice(Boxed<VkDevice>(boxedDevice2));
+    ASSERT_NE(dev2Vk, nullptr);
+    PFN_vkDeviceWaitIdle realWaitIdle2 = dev2Vk->vkDeviceWaitIdle;
+    PFN_vkDestroyDevice realDestroyDevice2 =
+        dev2Vk->vkDestroyDevice ? dev2Vk->vkDestroyDevice : mGlobalVk->vkDestroyDevice;
+    dev2Vk->vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_ERROR_OUT_OF_HOST_MEMORY; };
+
+    VkCreateBlobGOOGLE createBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = kBlobId,
+    };
+    VkMemoryAllocateInfo allocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &createBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedMem1 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice1, &allocCi, nullptr, &boxedMem1));
+    VkDeviceMemory unboxedMem1 = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem1));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice1, unboxedMem1));
+    auto resourceMapping = ExternalObjectManager::get()->removeMapping(kContextId, kBlobId);
+    ASSERT_TRUE(resourceMapping.has_value());
+
+    // Device 2 fails vkDeviceWaitIdle, leaking native device 2 and abandoning the parent instance.
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice2, nullptr);
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice1, unboxedMem1,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem1));
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice1, nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+
+    resourceMapping.reset();
+    EXPECT_EQ("UFD", hooks.order);
+
+    // Clean up skipped native device 2 + instance and boxed handles.
+    if (realWaitIdle2) (void)realWaitIdle2(unboxedDevice2);
+    realDestroyDevice2(unboxedDevice2, nullptr);
+    hooks.realDestroyInstance(unboxedInstance, nullptr);
+    delete_VkQueue(Boxed<VkQueue>(boxedQueue2));
+    delete_VkDevice(Boxed<VkDevice>(boxedDevice2));
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest, ImportedHeapMemoryOutlivesDecoderTeardown) {
+    constexpr uint32_t kContextId = 37u;
+    constexpr uint64_t kBlobId = 709u;
+    auto features = makeBaseFeatures();
+    features.VulkanAllocateHostMemory.setEnabled(true);
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, features));
+
+    if (!mVkEmu->supportsExternalMemoryHostProperties()) {
+        GTEST_SKIP() << "Host Vulkan driver does not support VK_EXT_external_memory_host";
+    }
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    ASSERT_NO_FATAL_FAILURE(
+        createInstanceAndPhysDev("ImportedHeapTest", &boxedInstance, &boxedPhysDev,
+                                 &hostVisibleMemIdx));
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice));
+
+    // Forward to the real vkGetMemoryHostPointerPropertiesEXT and only widen memoryTypeBits
+    // when the driver reports no usable bit in [0, memoryTypeCount) (bundled SwiftShader returns
+    // 0x2 with memoryTypeCount == 1), preserving valid multi-type discrete GPU behavior.
+    VulkanDispatch* devVk = dispatch_VkDevice(Boxed<VkDevice>(boxedDevice));
+    ASSERT_NE(devVk, nullptr);
+    struct HostPtrFallback {
+        PFN_vkGetMemoryHostPointerPropertiesEXT realFn = nullptr;
+        uint32_t validMask = 0xFFFFFFFFu;
+    };
+    static HostPtrFallback* sHostPtrFallback = nullptr;
+    HostPtrFallback hostPtrFallback{devVk->vkGetMemoryHostPointerPropertiesEXT,
+                                    validMemoryTypeMask(mLastMemoryTypeCount)};
+    sHostPtrFallback = &hostPtrFallback;
+    struct HostPtrFallbackGuard {
+        ~HostPtrFallbackGuard() { sHostPtrFallback = nullptr; }
+    } hostPtrFallbackGuard;
+    devVk->vkGetMemoryHostPointerPropertiesEXT =
+        [](VkDevice d, VkExternalMemoryHandleTypeFlagBits type, const void* ptr,
+           VkMemoryHostPointerPropertiesEXT* pProps) -> VkResult {
+        VkResult res = sHostPtrFallback->realFn
+                           ? sHostPtrFallback->realFn(d, type, ptr, pProps)
+                           : VK_SUCCESS;
+        if (res == VK_SUCCESS && (pProps->memoryTypeBits & sHostPtrFallback->validMask) == 0) {
+            pProps->memoryTypeBits = 0xFFFFFFFFu;
+        }
+        return res;
+    };
+
+    uint8_t* importedHeapAddr = nullptr;
+    uint8_t* mappedAddr = nullptr;
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    ASSERT_NO_FATAL_FAILURE(installTeardownHooks(boxedInstance, boxedDevice, &hooks, nullptr));
+    hooks.onUnmap = [&] {
+        ASSERT_NE(nullptr, mappedAddr);
+        EXPECT_EQ(0x5Au, mappedAddr[0]);
+        EXPECT_EQ(0xA5u, mappedAddr[4095]);
+    };
+    hooks.onFree = [&] {
+        // After vkUnmapMemory, check the original imported HeapMemory backing pointer (which
+        // must remain live until after vkFreeMemory completes per VK_EXT_external_memory_host).
+        ASSERT_NE(nullptr, importedHeapAddr);
+        EXPECT_EQ(0x5Au, importedHeapAddr[0]);
+        EXPECT_EQ(0xA5u, importedHeapAddr[4095]);
+    };
+
+    VkCreateBlobGOOGLE createBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = kBlobId,
+    };
+    VkMemoryAllocateInfo allocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &createBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &allocCi, nullptr, &boxedMem));
+    VkDeviceMemory unboxedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    // Capture the original HeapMemory pointer recorded at vkAllocateMemory before vkMapMemory.
+    importedHeapAddr = static_cast<uint8_t*>(mState->getMappedHostPointer(unboxedMem));
+    ASSERT_NE(nullptr, importedHeapAddr);
+
+    // vkGetBlobGOOGLE establishes a real Vulkan host mapping on imported HeapMemory so
+    // vkFlushMappedMemoryRanges / vkInvalidateMappedMemoryRanges remain valid per Vulkan spec.
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice, unboxedMem));
+    auto resourceMapping = ExternalObjectManager::get()->removeMapping(kContextId, kBlobId);
+    ASSERT_TRUE(resourceMapping.has_value());
+    ASSERT_NE(nullptr, resourceMapping->addr);
+    EXPECT_TRUE(resourceMapping->canMap(4096));
+
+    mappedAddr = static_cast<uint8_t*>(resourceMapping->addr);
+    mappedAddr[0] = 0x5Au;
+    mappedAddr[4095] = 0xA5u;
+
+    VkMappedMemoryRange flushRange = {
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = unboxedMem,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE,
+    };
+    EXPECT_EQ(VK_SUCCESS, devVk->vkFlushMappedMemoryRanges(
+                              unbox_VkDevice(Boxed<VkDevice>(boxedDevice)), 1, &flushRange));
+
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMem, nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+
+    EXPECT_TRUE(hooks.order.empty());
+    EXPECT_EQ(0x5Au, mappedAddr[0]);
+    EXPECT_EQ(0xA5u, mappedAddr[4095]);
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+
+    resourceMapping.reset();
+    EXPECT_EQ("UFDI", hooks.order);
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest,
+       HostMemoryAddressInfoPathRetainsOwnershipAndValidatesOutputs) {
+    constexpr uint32_t kContextId = 38u;
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, makeBaseFeatures()));
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    ASSERT_NO_FATAL_FAILURE(
+        createInstanceAndPhysDev("HostMemAddressInfoTest", &boxedInstance, &boxedPhysDev,
+                                 &hostVisibleMemIdx));
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice));
+
+    alignas(4096) uint8_t mockPage[4096] = {};
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    ASSERT_NO_FATAL_FAILURE(installTeardownHooks(boxedInstance, boxedDevice, &hooks, mockPage));
+
+    VkMemoryAllocateInfo allocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &allocCi, nullptr, &boxedMem));
+    VkDeviceMemory unboxedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+
+    uint64_t addrOut = 0;
+    uint64_t sizeOut = 0;
+
+    // Null pHostmemId must fail safely without dereferencing.
+    EXPECT_EQ(VK_ERROR_INITIALIZATION_FAILED,
+              mState->on_vkGetMemoryHostAddressInfoGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          boxedDevice, unboxedMem, &addrOut,
+                                                          &sizeOut, nullptr));
+
+    // Unaligned host pointer (lazily mapped via VkCreateBlobGOOGLE) must fail with a valid
+    // vkAllocateMemory VkResult (VK_ERROR_OUT_OF_HOST_MEMORY), roll back the temporary map, and
+    // leave *pHostmemId intact.
+    hooks.fixedMapPtr = mockPage + 64;
+    VkCreateBlobGOOGLE unalignedCreateBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = 799u,
+    };
+    VkMemoryAllocateInfo unalignedAllocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &unalignedCreateBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedUnalignedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &unalignedAllocCi, nullptr,
+                                                      &boxedUnalignedMem));
+    VkDeviceMemory unboxedUnalignedMem =
+        unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedUnalignedMem));
+    uint64_t failedHostmemId = 0xDEADBEEFull;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkGetMemoryHostAddressInfoGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          boxedDevice, unboxedUnalignedMem,
+                                                          &addrOut, &sizeOut, &failedHostmemId));
+    EXPECT_EQ(0xDEADBEEFull, failedHostmemId);
+    EXPECT_EQ("U", hooks.order);
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedUnalignedMem,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedUnalignedMem));
+    hooks.order.clear();
+
+    // Two consecutive calls before claiming must preserve BOTH outstanding hostmem IDs and share
+    // the same VirtioAllocation owner.
+    hooks.fixedMapPtr = mockPage;
+    uint64_t hostmemId1 = 0;
+    uint64_t hostmemId2 = 0;
+    ASSERT_EQ(VK_SUCCESS,
+              mState->on_vkGetMemoryHostAddressInfoGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          boxedDevice, unboxedMem, &addrOut,
+                                                          &sizeOut, &hostmemId1));
+    ASSERT_EQ(VK_SUCCESS,
+              mState->on_vkGetMemoryHostAddressInfoGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          boxedDevice, unboxedMem, &addrOut,
+                                                          &sizeOut, &hostmemId2));
+    ASSERT_NE(0u, hostmemId1);
+    ASSERT_NE(0u, hostmemId2);
+    ASSERT_NE(hostmemId1, hostmemId2);
+
+    auto mapping1 = ExternalObjectManager::get()->removeMapping(kContextId, hostmemId1);
+    auto mapping2 = ExternalObjectManager::get()->removeMapping(kContextId, hostmemId2);
+    ASSERT_TRUE(mapping1.has_value());
+    ASSERT_TRUE(mapping2.has_value());
+    EXPECT_EQ(mockPage, mapping1->addr);
+    EXPECT_TRUE(mapping1->canMap(4096));
+    ASSERT_NE(nullptr, mapping1->backing);
+    EXPECT_EQ(mapping1->backing, mapping2->backing);
+    mapping2.reset();
+
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMem, nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    EXPECT_TRUE(hooks.order.empty());
+
+    mapping1.reset();
+    EXPECT_EQ("UFDI", hooks.order);
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest,
+       ValidationContextAndMessengerOutliveDeferredDestroyInstance) {
+    constexpr uint32_t kContextId = 39u;
+    constexpr uint64_t kBlobId = 710u;
+
+    // Save/restore VVL process environment variables that VVLConfiguration::parse() may mutate.
+    struct VvlEnvGuard {
+        std::string prevAddLayerPath;
+        std::string prevLayerPath;
+        std::string prevInstanceLayers;
+        VvlEnvGuard()
+            : prevAddLayerPath(gfxstream::base::getEnvironmentVariable("VK_ADD_LAYER_PATH")),
+              prevLayerPath(gfxstream::base::getEnvironmentVariable("VK_LAYER_PATH")),
+              prevInstanceLayers(gfxstream::base::getEnvironmentVariable("VK_INSTANCE_LAYERS")) {}
+        ~VvlEnvGuard() {
+            gfxstream::base::setEnvironmentVariable("VK_ADD_LAYER_PATH", prevAddLayerPath);
+            gfxstream::base::setEnvironmentVariable("VK_LAYER_PATH", prevLayerPath);
+            gfxstream::base::setEnvironmentVariable("VK_INSTANCE_LAYERS", prevInstanceLayers);
+        }
+    } vvlEnvGuard;
+
+    auto features = makeBaseFeatures();
+    ASSERT_TRUE(features.VulkanValidation.parseValue("print"));
+    ASSERT_TRUE(features.VulkanValidationIncludeFilter.parseValue("vvlvirtiotest"));
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, features));
+
+    struct VvlHookState {
+        PFN_vkCreateInstance realCreateInstance = nullptr;
+        PFN_vkGetInstanceProcAddr realGetInstanceProcAddr = nullptr;
+        PFN_vkDebugUtilsMessengerCallbackEXT capturedCallback = nullptr;
+        void* capturedUserData = nullptr;
+        VkDebugUtilsMessengerEXT fakeMessenger =
+            reinterpret_cast<VkDebugUtilsMessengerEXT>(static_cast<uintptr_t>(0x1234u));
+        TeardownHooks* teardownHooks = nullptr;
+    };
+    static VvlHookState* sVvlHook = nullptr;
+    VvlHookState vvlHook;
+    vvlHook.realCreateInstance = mGlobalVk->vkCreateInstance;
+    vvlHook.realGetInstanceProcAddr = mGlobalVk->vkGetInstanceProcAddr;
+    sVvlHook = &vvlHook;
+    struct VvlHookGuard {
+        VulkanDispatch* vk;
+        PFN_vkCreateInstance origCreateInstance;
+        PFN_vkGetInstanceProcAddr origGetInstanceProcAddr;
+        ~VvlHookGuard() {
+            vk->vkCreateInstance = origCreateInstance;
+            vk->vkGetInstanceProcAddr = origGetInstanceProcAddr;
+            sVvlHook = nullptr;
+        }
+    } vvlGuard{mGlobalVk, mGlobalVk->vkCreateInstance, mGlobalVk->vkGetInstanceProcAddr};
+
+    // Hook vkCreateInstance + vkGetInstanceProcAddr after initState() so VkEmulation's internal
+    // instance is unaffected, while the guest instance gets a real non-null debugMessenger handle
+    // whose teardown runs through VirtioInstance::destroyDebugMessenger.
+    mGlobalVk->vkCreateInstance = [](const VkInstanceCreateInfo* pCreateInfo,
+                                     const VkAllocationCallbacks* pAllocator,
+                                     VkInstance* pInstance) -> VkResult {
+        VkInstanceCreateInfo filtered = *pCreateInfo;
+        const VkBaseInStructure* next = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+        while (next) {
+            if (next->sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT) {
+                const auto* debugCi =
+                    reinterpret_cast<const VkDebugUtilsMessengerCreateInfoEXT*>(next);
+                sVvlHook->capturedCallback = debugCi->pfnUserCallback;
+                sVvlHook->capturedUserData = debugCi->pUserData;
+            }
+            next = next->pNext;
+        }
+        std::vector<const char*> exts;
+        for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+            if (pCreateInfo->ppEnabledExtensionNames[i] &&
+                strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                       VK_EXT_DEBUG_UTILS_EXTENSION_NAME) != 0) {
+                exts.push_back(pCreateInfo->ppEnabledExtensionNames[i]);
+            }
+        }
+        filtered.pNext = nullptr;
+        filtered.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+        filtered.ppEnabledExtensionNames = exts.data();
+        return sVvlHook->realCreateInstance(&filtered, pAllocator, pInstance);
+    };
+    mGlobalVk->vkGetInstanceProcAddr = [](VkInstance instance, const char* pName) -> PFN_vkVoidFunction {
+        if (instance != VK_NULL_HANDLE && pName) {
+            if (strcmp(pName, "vkCreateDebugUtilsMessengerEXT") == 0) {
+                return reinterpret_cast<PFN_vkVoidFunction>(
+                    static_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+                        [](VkInstance, const VkDebugUtilsMessengerCreateInfoEXT* pCreateInfo,
+                           const VkAllocationCallbacks*,
+                           VkDebugUtilsMessengerEXT* pMessenger) -> VkResult {
+                            EXPECT_EQ(sVvlHook->capturedCallback, pCreateInfo->pfnUserCallback);
+                            EXPECT_EQ(sVvlHook->capturedUserData, pCreateInfo->pUserData);
+                            *pMessenger = sVvlHook->fakeMessenger;
+                            return VK_SUCCESS;
+                        }));
+            }
+            if (strcmp(pName, "vkDestroyDebugUtilsMessengerEXT") == 0) {
+                return reinterpret_cast<PFN_vkVoidFunction>(
+                    static_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+                        [](VkInstance, VkDebugUtilsMessengerEXT messenger,
+                           const VkAllocationCallbacks*) {
+                            EXPECT_EQ(sVvlHook->fakeMessenger, messenger);
+                            VkDebugUtilsMessengerCallbackDataEXT msg = {
+                                .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT,
+                                .pMessage = "deferred vkDestroyDebugUtilsMessengerEXT callback",
+                            };
+                            EXPECT_EQ(VK_FALSE,
+                                      sVvlHook->capturedCallback(
+                                          VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+                                          VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, &msg,
+                                          sVvlHook->capturedUserData));
+                            if (sVvlHook->teardownHooks) {
+                                sVvlHook->teardownHooks->appendOrder('M');
+                            }
+                        }));
+            }
+        }
+        return sVvlHook->realGetInstanceProcAddr(instance, pName);
+    };
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    ASSERT_NO_FATAL_FAILURE(
+        createInstanceAndPhysDev("VvlVirtioTest", &boxedInstance, &boxedPhysDev,
+                                 &hostVisibleMemIdx));
+    ASSERT_NE(nullptr, vvlHook.capturedCallback);
+    ASSERT_NE(nullptr, vvlHook.capturedUserData);
+
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice));
+
+    alignas(4096) uint8_t mockPage[4096] = {};
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    vvlHook.teardownHooks = &hooks;
+    ASSERT_NO_FATAL_FAILURE(installTeardownHooks(boxedInstance, boxedDevice, &hooks, mockPage));
+
+    // Simulate a VVL message fired during deferred vkDestroyInstance: pUserData (VVLContext) must
+    // still be live under ASAN after on_vkDestroyInstance() has returned and freed InstanceInfo.
+    hooks.onDestroyInstance = [&] {
+        VkDebugUtilsMessengerCallbackDataEXT msg = {
+            .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT,
+            .pMessage = "deferred vkDestroyInstance validation callback test",
+        };
+        EXPECT_EQ(VK_FALSE,
+                  vvlHook.capturedCallback(VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+                                           VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, &msg,
+                                           vvlHook.capturedUserData));
+    };
+
+    VkCreateBlobGOOGLE createBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = kBlobId,
+    };
+    VkMemoryAllocateInfo allocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &createBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &allocCi, nullptr, &boxedMem));
+    VkDeviceMemory unboxedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice, unboxedMem));
+    auto resourceMapping = ExternalObjectManager::get()->removeMapping(kContextId, kBlobId);
+    ASSERT_TRUE(resourceMapping.has_value());
+
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMem, nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    // Neither debugMessenger nor VkInstance may be destroyed while resourceMapping holds the ref.
+    EXPECT_TRUE(hooks.order.empty());
+
+    // Dropping the resource runs deferred teardown in strict U -> F -> D -> M -> I order while
+    // VVLContext remains alive through both M and I.
+    resourceMapping.reset();
+    EXPECT_EQ("UFDMI", hooks.order);
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest, SnapshotSaveAndLoadRestoresVirtioMappingOwnership) {
+    constexpr uint32_t kContextId = 40u;
+    constexpr uint64_t kBlobId = 711u;
+    auto features = makeBaseFeatures();
+    features.VulkanSnapshots.setEnabled(true);
+    features.VulkanQueueSubmitWithCommands.setEnabled(false);
+    // Use VulkanAllocateHostMemory when available so replayed vkAllocateMemory + vkMapMemory
+    // returns a guaranteed page-aligned host pointer.
+    features.VulkanAllocateHostMemory.setEnabled(true);
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, features));
+    if (!mVkEmu->supportsExternalMemoryHostProperties()) {
+        GTEST_SKIP() << "Host Vulkan driver does not support VK_EXT_external_memory_host";
+    }
+
+    // Intercept vkGetDeviceProcAddr("vkGetMemoryHostPointerPropertiesEXT") across both pre-save
+    // and post-load device creation, forwarding to the real driver and only widening
+    // memoryTypeBits when no returned bit falls within [0, memoryTypeCount) (bundled SwiftShader).
+    struct HostPtrPropsHook {
+        PFN_vkGetInstanceProcAddr realGetInstanceProcAddr = nullptr;
+        PFN_vkGetDeviceProcAddr realGetDeviceProcAddr = nullptr;
+        PFN_vkGetMemoryHostPointerPropertiesEXT realGetHostPtrProps = nullptr;
+        uint32_t validMask = 0xFFFFFFFFu;
+    };
+    static HostPtrPropsHook* sHostPtrHook = nullptr;
+    HostPtrPropsHook hostPtrHook;
+    hostPtrHook.realGetInstanceProcAddr = mGlobalVk->vkGetInstanceProcAddr;
+    sHostPtrHook = &hostPtrHook;
+    struct HostPtrHookGuard {
+        VulkanDispatch* vk;
+        PFN_vkGetInstanceProcAddr origGipa;
+        ~HostPtrHookGuard() {
+            vk->vkGetInstanceProcAddr = origGipa;
+            sHostPtrHook = nullptr;
+        }
+    } hostPtrGuard{mGlobalVk, mGlobalVk->vkGetInstanceProcAddr};
+
+    mGlobalVk->vkGetInstanceProcAddr = [](VkInstance instance,
+                                          const char* pName) -> PFN_vkVoidFunction {
+        if (instance != VK_NULL_HANDLE && pName && strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+            auto realGdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+                sHostPtrHook->realGetInstanceProcAddr(instance, pName));
+            if (realGdpa) {
+                sHostPtrHook->realGetDeviceProcAddr = realGdpa;
+                return reinterpret_cast<PFN_vkVoidFunction>(static_cast<PFN_vkGetDeviceProcAddr>(
+                    [](VkDevice device, const char* fnName) -> PFN_vkVoidFunction {
+                        if (fnName && strcmp(fnName, "vkGetMemoryHostPointerPropertiesEXT") == 0) {
+                            sHostPtrHook->realGetHostPtrProps =
+                                reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+                                    sHostPtrHook->realGetDeviceProcAddr(device, fnName));
+                            return reinterpret_cast<PFN_vkVoidFunction>(
+                                static_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+                                    [](VkDevice d, VkExternalMemoryHandleTypeFlagBits type,
+                                       const void* ptr,
+                                       VkMemoryHostPointerPropertiesEXT* pProps) -> VkResult {
+                                        VkResult res = sHostPtrHook->realGetHostPtrProps
+                                                           ? sHostPtrHook->realGetHostPtrProps(
+                                                                 d, type, ptr, pProps)
+                                                           : VK_SUCCESS;
+                                        if (res == VK_SUCCESS &&
+                                            (pProps->memoryTypeBits & sHostPtrHook->validMask) ==
+                                                0) {
+                                            pProps->memoryTypeBits = 0xFFFFFFFFu;
+                                        }
+                                        return res;
+                                    }));
+                        }
+                        return sHostPtrHook->realGetDeviceProcAddr(device, fnName);
+                    }));
+            }
+        }
+        return sHostPtrHook->realGetInstanceProcAddr(instance, pName);
+    };
+
+    VkDecoder decoder;
+    auto procResources = ProcessResources::create();
+    GfxApiLogger logger;
+    std::atomic<bool> shouldExit{false};
+    VkDecoderContext ctx = {
+        .processName = "virtio-snapshot-test",
+        .gfxApiLogger = &logger,
+        .shouldExit = &shouldExit,
+    };
+
+    auto sendPacket = [&](uint32_t opcode, const std::function<void(VulkanStream&)>& writePayload) {
+        RecordingIOStream payloadIo;
+        VulkanStream payloadStream(&payloadIo, features);
+        writePayload(payloadStream);
+        payloadStream.commitWrite();
+
+        const uint32_t packetLen = static_cast<uint32_t>(8 + payloadIo.bytes().size());
+        std::vector<uint8_t> pkt(packetLen);
+        std::memcpy(pkt.data(), &opcode, 4);
+        std::memcpy(pkt.data() + 4, &packetLen, 4);
+        if (!payloadIo.bytes().empty()) {
+            std::memcpy(pkt.data() + 8, payloadIo.bytes().data(), payloadIo.bytes().size());
+        }
+
+        RecordingIOStream replyIo;
+        const size_t consumed =
+            decoder.decode(pkt.data(), pkt.size(), &replyIo, procResources.get(), ctx);
+        EXPECT_EQ(pkt.size(), consumed);
+        return replyIo.bytes();
+    };
+
+    VkApplicationInfo appInfo = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "VirtioSnapshotTest",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .pEngineName = "gfxstream",
+        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion = VK_API_VERSION_1_1,
+    };
+    VkInstanceCreateInfo instCi = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &appInfo,
+    };
+    auto reply = sendPacket(OP_vkCreateInstance, [&](VulkanStream& s) {
+        marshal_VkInstanceCreateInfo(&s, VK_STRUCTURE_TYPE_MAX_ENUM, &instCi);
+        s.putBe64(0);
+        s.putBe64(0);
+    });
+    uint64_t instRaw = 0;
+    VkResult vkRes = VK_ERROR_UNKNOWN;
+    ASSERT_GE(reply.size(), sizeof(instRaw) + sizeof(vkRes));
+    std::memcpy(&instRaw, reply.data(), sizeof(instRaw));
+    std::memcpy(&vkRes, reply.data() + sizeof(instRaw), sizeof(vkRes));
+    ASSERT_EQ(VK_SUCCESS, vkRes);
+
+    reply = sendPacket(OP_vkEnumeratePhysicalDevices, [&](VulkanStream& s) {
+        s.write(&instRaw, sizeof(instRaw));
+        s.putBe64(1);
+        uint32_t one = 1;
+        s.write(&one, sizeof(one));
+        s.putBe64(1);
+        s.putBe64(0);
+    });
+    uint64_t physDevRaw = 0;
+    ASSERT_GE(reply.size(), 8u + 4u + 8u + sizeof(physDevRaw));
+    std::memcpy(&physDevRaw, reply.data() + 8 + 4 + 8, sizeof(physDevRaw));
+
+    VkPhysicalDeviceMemoryProperties hostMemProps = {};
+    if (auto* instVk = dispatch_VkInstance(Boxed<VkInstance>::fromRaw(instRaw));
+        instVk && instVk->vkGetPhysicalDeviceMemoryProperties) {
+        instVk->vkGetPhysicalDeviceMemoryProperties(
+            unbox_VkPhysicalDevice(Boxed<VkPhysicalDevice>::fromRaw(physDevRaw)), &hostMemProps);
+    } else if (mGlobalVk->vkGetPhysicalDeviceMemoryProperties) {
+        mGlobalVk->vkGetPhysicalDeviceMemoryProperties(
+            unbox_VkPhysicalDevice(Boxed<VkPhysicalDevice>::fromRaw(physDevRaw)), &hostMemProps);
+    }
+    hostPtrHook.validMask = validMemoryTypeMask(hostMemProps.memoryTypeCount);
+
+    VkPhysicalDeviceMemoryProperties memProps = {};
+    mState->on_vkGetPhysicalDeviceMemoryProperties(
+        &mPool, kInvalidSnapshotApiCallHandle, reinterpret_cast<VkPhysicalDevice>(physDevRaw),
+        &memProps);
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+        if (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+            hostVisibleMemIdx = i;
+            break;
+        }
+    }
+    ASSERT_NE(UINT32_MAX, hostVisibleMemIdx);
+
+    float priority = 1.0f;
+    VkDeviceQueueCreateInfo qCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = 0,
+        .queueCount = 1,
+        .pQueuePriorities = &priority,
+    };
+    VkDeviceCreateInfo devCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &qCi,
+    };
+    reply = sendPacket(OP_vkCreateDevice, [&](VulkanStream& s) {
+        s.write(&physDevRaw, sizeof(physDevRaw));
+        marshal_VkDeviceCreateInfo(&s, VK_STRUCTURE_TYPE_MAX_ENUM, &devCi);
+        s.putBe64(0);
+        s.putBe64(0);
+    });
+    uint64_t devRaw = 0;
+    ASSERT_GE(reply.size(), sizeof(devRaw) + sizeof(vkRes));
+    std::memcpy(&devRaw, reply.data(), sizeof(devRaw));
+    std::memcpy(&vkRes, reply.data() + sizeof(devRaw), sizeof(vkRes));
+    ASSERT_EQ(VK_SUCCESS, vkRes);
+
+    // 1. Deferred-mapping path: VkCreateBlobGOOGLE + OP_vkGetBlobGOOGLE (recorded and replayed).
+    VkCreateBlobGOOGLE createBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = kBlobId,
+    };
+    VkMemoryAllocateInfo blobAllocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &createBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    reply = sendPacket(OP_vkAllocateMemory, [&](VulkanStream& s) {
+        s.write(&devRaw, sizeof(devRaw));
+        marshal_VkMemoryAllocateInfo(&s, VK_STRUCTURE_TYPE_MAX_ENUM, &blobAllocCi);
+        s.putBe64(0);
+        s.putBe64(0);
+    });
+    uint64_t blobMemRaw = 0;
+    ASSERT_GE(reply.size(), sizeof(blobMemRaw) + sizeof(vkRes));
+    std::memcpy(&blobMemRaw, reply.data(), sizeof(blobMemRaw));
+    std::memcpy(&vkRes, reply.data() + sizeof(blobMemRaw), sizeof(vkRes));
+    ASSERT_EQ(VK_SUCCESS, vkRes);
+
+    reply = sendPacket(OP_vkGetBlobGOOGLE, [&](VulkanStream& s) {
+        s.write(&devRaw, sizeof(devRaw));
+        s.write(&blobMemRaw, sizeof(blobMemRaw));
+    });
+    ASSERT_GE(reply.size(), sizeof(vkRes));
+    std::memcpy(&vkRes, reply.data(), sizeof(vkRes));
+    ASSERT_EQ(VK_SUCCESS, vkRes);
+    auto preSaveBlobMapping = ExternalObjectManager::get()->removeMapping(kContextId, kBlobId);
+    ASSERT_TRUE(preSaveBlobMapping.has_value());
+    static_cast<uint8_t*>(preSaveBlobMapping->addr)[0] = 0x3Cu;
+
+    // 2. Eager hostmemId path: vkGetMemoryHostAddressInfoGOOGLE (not replayed; restored by load()).
+    VkMemoryAllocateInfo eagerAllocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    reply = sendPacket(OP_vkAllocateMemory, [&](VulkanStream& s) {
+        s.write(&devRaw, sizeof(devRaw));
+        marshal_VkMemoryAllocateInfo(&s, VK_STRUCTURE_TYPE_MAX_ENUM, &eagerAllocCi);
+        s.putBe64(0);
+        s.putBe64(0);
+    });
+    uint64_t eagerMemRaw = 0;
+    ASSERT_GE(reply.size(), sizeof(eagerMemRaw) + sizeof(vkRes));
+    std::memcpy(&eagerMemRaw, reply.data(), sizeof(eagerMemRaw));
+    std::memcpy(&vkRes, reply.data() + sizeof(eagerMemRaw), sizeof(vkRes));
+    ASSERT_EQ(VK_SUCCESS, vkRes);
+
+    uint64_t addrOut = 0;
+    uint64_t sizeOut = 0;
+    uint64_t savedHostmemId = 0;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetMemoryHostAddressInfoGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle,
+                              reinterpret_cast<VkDevice>(devRaw),
+                              unbox_VkDeviceMemory(Boxed<VkDeviceMemory>::fromRaw(eagerMemRaw)),
+                              &addrOut, &sizeOut, &savedHostmemId));
+    ASSERT_NE(0u, savedHostmemId);
+    auto preSaveEagerMapping =
+        ExternalObjectManager::get()->removeMapping(kContextId, savedHostmemId);
+    ASSERT_TRUE(preSaveEagerMapping.has_value());
+    static_cast<uint8_t*>(preSaveEagerMapping->addr)[0] = 0x7Eu;
+
+    // Save snapshot, release pre-save resources, and tear down original Vulkan objects.
+    gfxstream::host::MemStream snapshotStream;
+    ASSERT_TRUE(mState->save(&snapshotStream));
+    preSaveBlobMapping.reset();
+    preSaveEagerMapping.reset();
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle,
+                               reinterpret_cast<VkDevice>(devRaw), nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle,
+                                 reinterpret_cast<VkInstance>(instRaw), nullptr);
+
+    // Load snapshot and verify both raw mappings are restored with valid VirtioAllocation owners
+    // and preserved memory contents.
+    ASSERT_TRUE(mState->load(&snapshotStream, logger));
+
+    auto restoredBlobMapping = ExternalObjectManager::get()->removeMapping(kContextId, kBlobId);
+    ASSERT_TRUE(restoredBlobMapping.has_value());
+    EXPECT_TRUE(restoredBlobMapping->canMap(4096));
+    EXPECT_EQ(0x3Cu, static_cast<uint8_t*>(restoredBlobMapping->addr)[0]);
+
+    auto restoredEagerMapping =
+        ExternalObjectManager::get()->removeMapping(kContextId, savedHostmemId);
+    ASSERT_TRUE(restoredEagerMapping.has_value());
+    EXPECT_TRUE(restoredEagerMapping->canMap(4096));
+    EXPECT_EQ(0x7Eu, static_cast<uint8_t*>(restoredEagerMapping->addr)[0]);
+
+    // Verify restored mappings outlive guest teardown and tear down cleanly when resources drop.
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle,
+                               reinterpret_cast<VkDevice>(devRaw), nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle,
+                                 reinterpret_cast<VkInstance>(instRaw), nullptr);
+    EXPECT_EQ(0x3Cu, static_cast<uint8_t*>(restoredBlobMapping->addr)[0]);
+    EXPECT_EQ(0x7Eu, static_cast<uint8_t*>(restoredEagerMapping->addr)[0]);
+
+    restoredBlobMapping.reset();
+    restoredEagerMapping.reset();
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest,
+       CoherentEmulationRollsBackUnalignedTempMapAndAllowsRetry) {
+    constexpr uint32_t kContextId = 41u;
+    constexpr uint64_t kBlobId = 712u;
+    auto features = makeBaseFeatures();
+    features.VulkanDisableCoherentMemoryAndEmulate.setEnabled(true);
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, features));
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    ASSERT_NO_FATAL_FAILURE(
+        createInstanceAndPhysDev("CoherentRollbackTest", &boxedInstance, &boxedPhysDev,
+                                 &hostVisibleMemIdx));
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice));
+
+    alignas(4096) uint8_t mockPage[4096] = {};
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    ASSERT_NO_FATAL_FAILURE(
+        installTeardownHooks(boxedInstance, boxedDevice, &hooks, mockPage + 64));
+
+    VkCreateBlobGOOGLE createBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = kBlobId,
+    };
+    VkMemoryAllocateInfo allocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &createBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &allocCi, nullptr, &boxedMem));
+    VkDeviceMemory unboxedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+
+    // Unaligned map must roll back vkMapMemory even under VulkanDisableCoherentMemoryAndEmulate.
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED,
+              mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                         unboxedMem));
+    EXPECT_EQ("U", hooks.order);
+    EXPECT_EQ(nullptr, mState->getMappedHostPointer(unboxedMem));
+    hooks.order.clear();
+
+    // Retrying with an aligned mapping succeeds cleanly.
+    hooks.fixedMapPtr = mockPage;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice, unboxedMem));
+    auto mapping = ExternalObjectManager::get()->removeMapping(kContextId, kBlobId);
+    ASSERT_TRUE(mapping.has_value());
+    EXPECT_EQ(mockPage, mapping->addr);
+
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMem, nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    EXPECT_TRUE(hooks.order.empty());
+    mapping.reset();
+    EXPECT_EQ("UFDI", hooks.order);
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest,
+       ConcurrentDestroyDeviceWithLazyVirtioInstanceAbandonsParent) {
+    constexpr uint32_t kContextId = 42u;
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, makeBaseFeatures()));
+
+    // Cover both orderings while Device B is blocked in failing vkDeviceWaitIdle before any
+    // virtio mapping exists on the instance:
+    //   false: B fails and joins before A's resource mapping drops.
+    //   true:  A's resource mapping drops BEFORE B's failing wait returns.
+    for (bool unrefBeforeWaitReturns : {false, true}) {
+        SCOPED_TRACE(unrefBeforeWaitReturns ? "unrefBeforeWaitReturns" : "waitReturnsBeforeUnref");
+        const uint64_t kBlobId = unrefBeforeWaitReturns ? 714u : 713u;
+
+        VkInstance boxedInstance = VK_NULL_HANDLE;
+        VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+        uint32_t hostVisibleMemIdx = UINT32_MAX;
+        ASSERT_NO_FATAL_FAILURE(
+            createInstanceAndPhysDev("ConcurrentLazyAbandonTest", &boxedInstance, &boxedPhysDev,
+                                     &hostVisibleMemIdx));
+        VkDevice boxedDeviceA = VK_NULL_HANDLE;
+        VkDevice boxedDeviceB = VK_NULL_HANDLE;
+        ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDeviceA));
+        ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDeviceB));
+        VkQueue boxedQueueB = VK_NULL_HANDLE;
+        mState->on_vkGetDeviceQueue(&mPool, kInvalidSnapshotApiCallHandle, boxedDeviceB, 0, 0,
+                                    &boxedQueueB);
+
+        const VkInstance unboxedInstance = unbox_VkInstance(Boxed<VkInstance>(boxedInstance));
+        const VkDevice unboxedDeviceB = unbox_VkDevice(Boxed<VkDevice>(boxedDeviceB));
+
+        alignas(4096) uint8_t mockPage[4096] = {};
+        TeardownHooks hooks;
+        HookGuard hookGuard(&hooks);
+        ASSERT_NO_FATAL_FAILURE(
+            installTeardownHooks(boxedInstance, boxedDeviceA, &hooks, mockPage));
+
+        struct BarrierState {
+            std::promise<void> waitIdleEntered;
+            std::promise<void> releaseWaitIdle;
+            std::shared_future<void> releaseFuture;
+            bool released = false;
+            void release() {
+                if (!released) {
+                    released = true;
+                    releaseWaitIdle.set_value();
+                }
+            }
+        };
+        static BarrierState* sBarrier = nullptr;
+        BarrierState barrier;
+        barrier.releaseFuture = barrier.releaseWaitIdle.get_future().share();
+        sBarrier = &barrier;
+        struct BarrierGuard {
+            BarrierState* state;
+            std::thread* worker;
+            ~BarrierGuard() {
+                state->release();
+                if (worker && worker->joinable()) {
+                    worker->join();
+                }
+                sBarrier = nullptr;
+            }
+        };
+
+        VulkanDispatch* devBVk = dispatch_VkDevice(Boxed<VkDevice>(boxedDeviceB));
+        ASSERT_NE(devBVk, nullptr);
+        PFN_vkDeviceWaitIdle realWaitIdleB = devBVk->vkDeviceWaitIdle;
+        PFN_vkDestroyDevice realDestroyDeviceB =
+            devBVk->vkDestroyDevice ? devBVk->vkDestroyDevice : mGlobalVk->vkDestroyDevice;
+        devBVk->vkDeviceWaitIdle = [](VkDevice) -> VkResult {
+            sBarrier->waitIdleEntered.set_value();
+            sBarrier->releaseFuture.wait();
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+
+        // Thread B begins destroying Device B BEFORE any virtio mapping exists on the instance.
+        std::thread destroyBThread([&] {
+            gfxstream::base::BumpPool threadPool;
+            mState->on_vkDestroyDevice(&threadPool, kInvalidSnapshotApiCallHandle, boxedDeviceB,
+                                       nullptr);
+        });
+        BarrierGuard barrierGuard{&barrier, &destroyBThread};
+        barrier.waitIdleEntered.get_future().wait();
+
+        // While B is blocked in failing vkDeviceWaitIdle, Device A registers a mapping, claims a
+        // resource, and tears down Device A + Instance (erasing mInstanceInfo and mPhysdevInfo).
+        VkCreateBlobGOOGLE createBlob = {
+            .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+            .blobMem = STREAM_BLOB_MEM_HOST3D,
+            .blobId = kBlobId,
+        };
+        VkMemoryAllocateInfo allocCi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &createBlob,
+            .allocationSize = 4096,
+            .memoryTypeIndex = hostVisibleMemIdx,
+        };
+        VkDeviceMemory boxedMemA = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          boxedDeviceA, &allocCi, nullptr,
+                                                          &boxedMemA));
+        VkDeviceMemory unboxedMemA = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMemA));
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                         boxedDeviceA, unboxedMemA));
+        auto resourceMapping = ExternalObjectManager::get()->removeMapping(kContextId, kBlobId);
+        ASSERT_TRUE(resourceMapping.has_value());
+
+        mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDeviceA, unboxedMemA,
+                                nullptr);
+        delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMemA));
+        mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDeviceA, nullptr);
+        mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+
+        if (unrefBeforeWaitReturns) {
+            // Releasing A's resource while B is still in vkDeviceWaitIdle must tear down A's
+            // memory and device ("UFD"), but keep the native instance alive because B retains the
+            // parent VirtioInstance.
+            resourceMapping.reset();
+            EXPECT_EQ("UFD", hooks.snapshotOrder());
+            barrier.release();
+            destroyBThread.join();
+            EXPECT_EQ("UFD", hooks.snapshotOrder());
+        } else {
+            barrier.release();
+            destroyBThread.join();
+            resourceMapping.reset();
+            EXPECT_EQ("UFD", hooks.snapshotOrder());
+        }
+
+        if (realWaitIdleB) (void)realWaitIdleB(unboxedDeviceB);
+        realDestroyDeviceB(unboxedDeviceB, nullptr);
+        hooks.realDestroyInstance(unboxedInstance, nullptr);
+        delete_VkQueue(Boxed<VkQueue>(boxedQueueB));
+        delete_VkDevice(Boxed<VkDevice>(boxedDeviceB));
+        EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+    }
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest,
+       CollidingAddMappingWithDistinctBackingIsRejectedPreservingFirst) {
+    constexpr uint32_t kContextId = 43u;
+    constexpr uint64_t kCollidingBlobId = 714u;
+    struct ContextCleanupGuard {
+        uint32_t ctxId;
+        ~ContextCleanupGuard() { ExternalObjectManager::get()->removeMappingsForContext(ctxId); }
+    } cleanupGuard{kContextId};
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, makeBaseFeatures()));
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    ASSERT_NO_FATAL_FAILURE(
+        createInstanceAndPhysDev("CollisionRejectTest", &boxedInstance, &boxedPhysDev,
+                                 &hostVisibleMemIdx));
+    VkDevice boxedDevice1 = VK_NULL_HANDLE;
+    VkDevice boxedDevice2 = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice1));
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice2));
+
+    alignas(4096) uint8_t mockPage1[4096] = {};
+    alignas(4096) uint8_t mockPage2[4096] = {};
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    ASSERT_NO_FATAL_FAILURE(installTeardownHooks(boxedInstance, boxedDevice1, &hooks, mockPage1));
+
+    VulkanDispatch* dev2Vk = dispatch_VkDevice(Boxed<VkDevice>(boxedDevice2));
+    ASSERT_NE(dev2Vk, nullptr);
+    struct Dev2MapState {
+        void* page = nullptr;
+        int mapCount = 0;
+        int unmapCount = 0;
+    };
+    static Dev2MapState* sDev2 = nullptr;
+    Dev2MapState dev2State{mockPage2, 0, 0};
+    sDev2 = &dev2State;
+    struct Dev2Guard {
+        ~Dev2Guard() { sDev2 = nullptr; }
+    } dev2Guard;
+    dev2Vk->vkMapMemory = [](VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize,
+                             VkMemoryMapFlags, void** ppData) -> VkResult {
+        ++sDev2->mapCount;
+        *ppData = sDev2->page;
+        return VK_SUCCESS;
+    };
+    dev2Vk->vkUnmapMemory = [](VkDevice, VkDeviceMemory) { ++sDev2->unmapCount; };
+
+    VkCreateBlobGOOGLE createBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = kCollidingBlobId,
+    };
+    VkMemoryAllocateInfo allocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &createBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedMem1 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice1, &allocCi, nullptr, &boxedMem1));
+    VkDeviceMemory unboxedMem1 = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem1));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice1, unboxedMem1));
+    // Re-registering the same allocation on the same key is idempotent.
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice1, unboxedMem1));
+
+    // A distinct allocation registering the same pending (ctxId, blobId) must be rejected and
+    // roll back its temporary vkMapMemory, leaving Device 1's pending entry intact.
+    VkDeviceMemory boxedMem2 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice2, &allocCi, nullptr, &boxedMem2));
+    VkDeviceMemory unboxedMem2 = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem2));
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED,
+              mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice2,
+                                         unboxedMem2));
+    EXPECT_EQ(1, dev2State.mapCount);
+    EXPECT_EQ(1, dev2State.unmapCount);
+    EXPECT_EQ(nullptr, mState->getMappedHostPointer(unboxedMem2));
+
+    // Claiming returns Device 1's original mapping, and Device 2 can then register cleanly.
+    auto claimed1 = ExternalObjectManager::get()->removeMapping(kContextId, kCollidingBlobId);
+    ASSERT_TRUE(claimed1.has_value());
+    EXPECT_EQ(mockPage1, claimed1->addr);
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice2, unboxedMem2));
+    auto claimed2 = ExternalObjectManager::get()->removeMapping(kContextId, kCollidingBlobId);
+    ASSERT_TRUE(claimed2.has_value());
+    EXPECT_EQ(mockPage2, claimed2->addr);
+
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice1, unboxedMem1,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem1));
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice1, nullptr);
+    EXPECT_TRUE(hooks.order.empty());
+    claimed1.reset();
+    EXPECT_EQ("UFD", hooks.order);
+
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice2, unboxedMem2,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem2));
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice2, nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    EXPECT_EQ("UFD", hooks.order);
+    claimed2.reset();
+    EXPECT_EQ("UFDI", hooks.order);
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest, DirectMapAndInvalidRawBlobRejections) {
+    constexpr uint32_t kContextId = 44u;
+    constexpr uint64_t kBlobId = 715u;
+    auto features = makeBaseFeatures();
+    features.GlDirectMem.setEnabled(true);
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, features));
+
+    struct DeallocEntry {
+        void* context;
+        uint64_t gpa;
+        address_space_device_deallocation_callback_t cb;
+    };
+    static std::vector<DeallocEntry> sDeallocCallbacks;
+    sDeallocCallbacks.clear();
+
+    const gfxstream_vm_ops prevVmOps = get_gfxstream_vm_operations();
+    const address_space_device_control_ops prevAsgOps = get_gfxstream_address_space_ops();
+    struct OpsRestoreGuard {
+        gfxstream_vm_ops vmOps;
+        address_space_device_control_ops asgOps;
+        ~OpsRestoreGuard() {
+            for (const auto& entry : sDeallocCallbacks) {
+                if (entry.cb) {
+                    entry.cb(entry.context, entry.gpa);
+                }
+            }
+            sDeallocCallbacks.clear();
+            set_gfxstream_address_space_ops(asgOps);
+            set_gfxstream_vm_operations(vmOps);
+        }
+    } opsRestoreGuard{prevVmOps, prevAsgOps};
+    gfxstream_vm_ops testVmOps = prevVmOps;
+    testVmOps.map_user_memory = [](uint64_t, void*, uint64_t) {};
+    testVmOps.unmap_user_memory = [](uint64_t, uint64_t) {};
+    set_gfxstream_vm_operations(testVmOps);
+    address_space_device_control_ops testAsgOps = prevAsgOps;
+    testAsgOps.register_deallocation_callback =
+        [](void* context, uint64_t gpa, address_space_device_deallocation_callback_t cb) {
+            sDeallocCallbacks.push_back({context, gpa, cb});
+        };
+    set_gfxstream_address_space_ops(testAsgOps);
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    ASSERT_NO_FATAL_FAILURE(
+        createInstanceAndPhysDev("MutualExclusionTest", &boxedInstance, &boxedPhysDev,
+                                 &hostVisibleMemIdx));
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice));
+
+    alignas(4096) uint8_t mockPage[4096] = {};
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    ASSERT_NO_FATAL_FAILURE(installTeardownHooks(boxedInstance, boxedDevice, &hooks, mockPage));
+
+    // 1. Direct-map must reject already virtio-gpu-mapped memory.
+    VkCreateBlobGOOGLE createBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = kBlobId,
+    };
+    VkMemoryAllocateInfo allocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &createBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &allocCi, nullptr, &boxedMem));
+    VkDeviceMemory unboxedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     boxedDevice, unboxedMem));
+
+    uint64_t gpa = 0x8100'0000ULL;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           boxedDevice, unboxedMem, &gpa));
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMem, nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+
+    // 2. Reverse direction: raw vkGetMemoryHostAddressInfoGOOGLE / vkGetBlobGOOGLE must reject
+    //    already direct-mapped memory.
+    VkMemoryAllocateInfo directAllocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedDirectMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &directAllocCi, nullptr,
+                                                      &boxedDirectMem));
+    VkDeviceMemory unboxedDirectMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedDirectMem));
+    uint64_t directGpa = 0x8200'0000ULL;
+    ASSERT_EQ(VK_SUCCESS,
+              mState->on_vkMapMemoryIntoAddressSpaceGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           boxedDevice, unboxedDirectMem,
+                                                           &directGpa));
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED,
+              mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                         unboxedDirectMem));
+    uint64_t addrOut = 0;
+    uint64_t sizeOut = 0;
+    uint64_t hostmemIdOut = 999u;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              mState->on_vkGetMemoryHostAddressInfoGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          boxedDevice, unboxedDirectMem, &addrOut,
+                                                          &sizeOut, &hostmemIdOut));
+    EXPECT_EQ(999u, hostmemIdOut);
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedDirectMem,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedDirectMem));
+
+    // 3. VkCreateBlobGOOGLE{blobId=0} (needUnmap == false) must be rejected BEFORE calling
+    //    vkMapMemory (avoiding wasted driver calls and VUID violations on invalid raw blobs).
+    int mapCalls = 0;
+    hooks.onMap = [&] { ++mapCalls; };
+    VkCreateBlobGOOGLE zeroIdBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = 0,
+    };
+    VkMemoryAllocateInfo zeroIdAllocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &zeroIdBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedZeroIdMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &zeroIdAllocCi, nullptr,
+                                                      &boxedZeroIdMem));
+    VkDeviceMemory unboxedZeroIdMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedZeroIdMem));
+    EXPECT_EQ(0, mapCalls);
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED,
+              mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                         unboxedZeroIdMem));
+    EXPECT_EQ(0, mapCalls);
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedZeroIdMem,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedZeroIdMem));
+
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest, HostAllocationBufferRejectionOnRawMappingPath) {
+    constexpr uint32_t kContextId = 46u;
+    constexpr uint64_t kBlobId = 716u;
+    auto features = makeBaseFeatures();
+    ASSERT_TRUE(features.VulkanExternalMemoryMode.parseValue("HostAllocation"));
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, features));
+    if (mVkEmu->getExternalMemoryMode() != ExternalMemory::Mode::HostAllocation) {
+        GTEST_SKIP() << "Host Vulkan driver does not use ExternalMemory::Mode::HostAllocation";
+    }
+
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+    uint32_t hostVisibleMemIdx = UINT32_MAX;
+    ASSERT_NO_FATAL_FAILURE(
+        createInstanceAndPhysDev("HostAllocBufferRejectionTest", &boxedInstance, &boxedPhysDev,
+                                 &hostVisibleMemIdx));
+    VkDevice boxedDevice = VK_NULL_HANDLE;
+    ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice));
+
+    VulkanDispatch* devVk = dispatch_VkDevice(Boxed<VkDevice>(boxedDevice));
+    ASSERT_NE(devVk, nullptr);
+    struct HostPtrFallback {
+        PFN_vkGetMemoryHostPointerPropertiesEXT realFn = nullptr;
+        uint32_t validMask = 0xFFFFFFFFu;
+    };
+    static HostPtrFallback* sHostPtrFallback = nullptr;
+    HostPtrFallback hostPtrFallback{devVk->vkGetMemoryHostPointerPropertiesEXT,
+                                    validMemoryTypeMask(mLastMemoryTypeCount)};
+    sHostPtrFallback = &hostPtrFallback;
+    struct HostPtrFallbackGuard {
+        ~HostPtrFallbackGuard() { sHostPtrFallback = nullptr; }
+    } hostPtrFallbackGuard;
+    devVk->vkGetMemoryHostPointerPropertiesEXT =
+        [](VkDevice d, VkExternalMemoryHandleTypeFlagBits type, const void* ptr,
+           VkMemoryHostPointerPropertiesEXT* pProps) -> VkResult {
+        VkResult res = sHostPtrFallback->realFn
+                           ? sHostPtrFallback->realFn(d, type, ptr, pProps)
+                           : VK_SUCCESS;
+        if (res == VK_SUCCESS && (pProps->memoryTypeBits & sHostPtrFallback->validMask) == 0) {
+            pProps->memoryTypeBits = 0xFFFFFFFFu;
+        }
+        return res;
+    };
+
+    TeardownHooks hooks;
+    HookGuard hookGuard(&hooks);
+    ASSERT_NO_FATAL_FAILURE(installTeardownHooks(boxedInstance, boxedDevice, &hooks, nullptr));
+    int mapCalls = 0;
+    hooks.onMap = [&] { ++mapCalls; };
+
+    constexpr uint32_t kBufferHandle = 888u;
+    ASSERT_TRUE(mVkEmu->setupVkBuffer(4096, kBufferHandle, /*vulkanOnly=*/true,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
+    VkImportBufferGOOGLE importBuf = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_BUFFER_GOOGLE,
+        .buffer = kBufferHandle,
+    };
+    VkCreateBlobGOOGLE bufBlob = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .pNext = &importBuf,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = kBlobId,
+    };
+    VkMemoryAllocateInfo bufAllocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &bufBlob,
+        .allocationSize = 4096,
+        .memoryTypeIndex = hostVisibleMemIdx,
+    };
+    VkDeviceMemory boxedBufMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &bufAllocCi, nullptr,
+                                                      &boxedBufMem));
+    VkDeviceMemory unboxedBufMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedBufMem));
+    // Rejection must happen before vkMapMemory (preventing VUID-vkMapMemory-memory-00682 on
+    // non-host-visible BufferVk allocations as well as wasted map/unmap pairs).
+    const int mapCallsBefore = mapCalls;
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED,
+              mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                         unboxedBufMem));
+    EXPECT_EQ(mapCallsBefore, mapCalls);
+    EXPECT_FALSE(ExternalObjectManager::get()->removeMapping(kContextId, kBlobId).has_value());
+
+    mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedBufMem,
+                            nullptr);
+    delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedBufMem));
+    mVkEmu->teardownVkBuffer(kBufferHandle);
+
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
+    EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST_F(VkDecoderGlobalStateVirtioMappingTest, MultithreadedResourceUnrefVsVulkanTeardown) {
+    constexpr uint32_t kContextId = 45u;
+    ASSERT_NO_FATAL_FAILURE(initState(kContextId, makeBaseFeatures()));
+
+    alignas(4096) uint8_t mockPage[4096] = {};
+    // 3 deterministic deferred-teardown boundaries (release resource after vkFreeMemory,
+    // after vkDestroyDevice, after vkDestroyInstance) + 12 concurrent race iterations.
+    for (int iter = 0; iter < 15; ++iter) {
+        VkInstance boxedInstance = VK_NULL_HANDLE;
+        VkPhysicalDevice boxedPhysDev = VK_NULL_HANDLE;
+        uint32_t hostVisibleMemIdx = UINT32_MAX;
+        ASSERT_NO_FATAL_FAILURE(
+            createInstanceAndPhysDev("MultithreadedTeardownTest", &boxedInstance, &boxedPhysDev,
+                                     &hostVisibleMemIdx));
+        VkDevice boxedDevice = VK_NULL_HANDLE;
+        ASSERT_NO_FATAL_FAILURE(createDevice(boxedPhysDev, &boxedDevice));
+
+        TeardownHooks hooks;
+        HookGuard hookGuard(&hooks);
+        ASSERT_NO_FATAL_FAILURE(
+            installTeardownHooks(boxedInstance, boxedDevice, &hooks, mockPage));
+
+        const uint64_t blobId = 800u + static_cast<uint64_t>(iter);
+        VkCreateBlobGOOGLE createBlob = {
+            .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+            .blobMem = STREAM_BLOB_MEM_HOST3D,
+            .blobId = blobId,
+        };
+        VkMemoryAllocateInfo allocCi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &createBlob,
+            .allocationSize = 4096,
+            .memoryTypeIndex = hostVisibleMemIdx,
+        };
+        VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          boxedDevice, &allocCi, nullptr,
+                                                          &boxedMem));
+        VkDeviceMemory unboxedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                         boxedDevice, unboxedMem));
+        auto resourceMapping = ExternalObjectManager::get()->removeMapping(kContextId, blobId);
+        ASSERT_TRUE(resourceMapping.has_value());
+
+        std::promise<void> triggerUnref;
+        std::future<void> triggerFuture = triggerUnref.get_future();
+        std::thread unrefThread([&] {
+            triggerFuture.wait();
+            resourceMapping.reset();
+        });
+        if (iter == 0) {
+            mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMem,
+                                    nullptr);
+            delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+            triggerUnref.set_value();
+            mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+            mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance,
+                                         nullptr);
+        } else if (iter == 1) {
+            mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMem,
+                                    nullptr);
+            delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+            mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+            triggerUnref.set_value();
+            mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance,
+                                         nullptr);
+        } else if (iter == 2) {
+            mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMem,
+                                    nullptr);
+            delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+            mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+            mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance,
+                                         nullptr);
+            EXPECT_TRUE(hooks.snapshotOrder().empty());
+            triggerUnref.set_value();
+        } else {
+            triggerUnref.set_value();
+            mState->on_vkFreeMemory(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMem,
+                                    nullptr);
+            delete_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+            mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
+            mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance,
+                                         nullptr);
+        }
+        unrefThread.join();
+
+        EXPECT_EQ("UFDI", hooks.snapshotOrder());
+        EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+    }
 }
 
 }  // namespace
