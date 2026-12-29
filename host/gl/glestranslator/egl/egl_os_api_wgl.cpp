@@ -1178,7 +1178,18 @@ public:
 
         const WglExtensionsDispatch* dispatch = mDispatch;
 
+        // A failed bind can leave this thread without a current context, for
+        // example when the new context is current on another thread. Remember
+        // the current one, so that it can be bound again.
+        const HGLRC prevContext = dispatch->wglGetCurrentContext();
+        const HDC prevDraw = dispatch->wglGetCurrentDC();
+        HDC prevRead = prevDraw;
+        if (prevContext && dispatch->wglMakeContextCurrent && dispatch->wglGetCurrentReadDC) {
+            prevRead = dispatch->wglGetCurrentReadDC();
+        }
+
         bool ret = false;
+        DWORD error = ERROR_SUCCESS;
         if (hdcRead == hdcDraw){
             // The following loop is a work-around for a problem when
             // occasionally the rendering is incorrect after hibernating and
@@ -1197,28 +1208,61 @@ public:
             //
 
             int count = 100;
-            while (!dispatch->wglMakeCurrent(hdcDraw, hdcContext)
-                   && --count > 0
-                   && !GetLastError()) {
+            while (true) {
+                // An earlier call on this thread may have left an error.
+                SetLastError(ERROR_SUCCESS);
+                ret = dispatch->wglMakeCurrent(hdcDraw, hdcContext);
+                if (ret) {
+                    break;
+                }
+                error = GetLastError();
+                if (!hdcContext && !dispatch->wglGetCurrentContext()) {
+                    // Releasing also fails if there is no current context,
+                    // which is the wanted result.
+                    ret = true;
+                    break;
+                }
+                if (error != ERROR_SUCCESS || --count <= 0) {
+                    break;
+                }
                 Sleep(16);
             }
-            if (count <= 0) {
-                D("Error: wglMakeCurrent() failed, error %d\n", (int)GetLastError());
-                return false;
-            }
-            ret = true;
         } else if (!dispatch->wglMakeContextCurrent) {
             return false;
         } else {
+            SetLastError(ERROR_SUCCESS);
             ret = dispatch->wglMakeContextCurrent(
                     hdcDraw, hdcRead, hdcContext);
+            if (!ret) {
+                error = GetLastError();
+            }
         }
 
-        if (ret) {
-            if (readWinSurface) readWinSurface->onMakeCurrent();
-            if (drawWinSurface) drawWinSurface->onMakeCurrent();
+        if (!ret) {
+            const char* prevState = prevContext ? "kept" : "none";
+            if (prevContext && (dispatch->wglGetCurrentContext() != prevContext ||
+                                dispatch->wglGetCurrentDC() != prevDraw)) {
+                const bool restored =
+                    prevRead && prevRead != prevDraw
+                        ? dispatch->wglMakeContextCurrent(prevDraw, prevRead, prevContext)
+                        : dispatch->wglMakeCurrent(prevDraw, prevContext);
+                prevState = restored ? "restored" : "lost";
+            }
+            // sGlobalLock guards the counter.
+            static uint64_t sMakeCurrentFailures = 0;
+            ++sMakeCurrentFailures;
+            if (shouldLogFailure(sMakeCurrentFailures)) {
+                GFXSTREAM_WARNING("Failed to make WGL context %p current (error 0x%lx, previous "
+                                  "context: %s, %llu failures so far)",
+                                  hdcContext, error, prevState,
+                                  (unsigned long long)sMakeCurrentFailures);
+            }
+            return false;
         }
-        return ret;
+
+        if (readWinSurface) readWinSurface->onMakeCurrent();
+        if (drawWinSurface) drawWinSurface->onMakeCurrent();
+        return true;
     }
 
     virtual void swapBuffers(EglOS::Surface* srfc) {
