@@ -37,6 +37,7 @@
 #include "gfxstream/virtio-gpu-gfxstream-renderer.h"
 #include "gfxstream/host/address_space_graphics.h"
 #include "gfxstream/host/address_space_operations.h"
+#include "gfxstream/host/external_object_manager.h"
 #include "render-utils/address_space_operations.h"
 #include "virtgpu_gfxstream_protocol.h"
 #include "virtio_gpu_format_utils.h"
@@ -1075,11 +1076,15 @@ TEST(VirtioGpuResourceSyncLinearTest, RejectsPipeAndMissingFrameBuffer) {
 }
 
 TEST(VirtioGpuFrontendDuplicateIdTest, CreateResourceAndCreateBlobRejectDuplicateIds) {
+    constexpr uint32_t kCtxId = 101;
+    struct ContextCleanupGuard {
+        uint32_t ctxId;
+        ~ContextCleanupGuard() { ExternalObjectManager::get()->removeMappingsForContext(ctxId); }
+    } cleanupGuard{kCtxId};
     auto renderer = std::make_shared<StubFrontendRenderer>();
     VirtioGpuFrontend frontend;
     ASSERT_EQ(frontend.init(renderer, nullptr, FeatureSet{}, [](void*, stream_renderer_fence*) {}),
               0);
-    constexpr uint32_t kCtxId = 101;
     ASSERT_EQ(frontend.createContext(kCtxId, 4, "test", 0), 0);
 
     // createResource() rejects null args and duplicate resource IDs.
@@ -1151,6 +1156,91 @@ TEST(VirtioGpuFrontendDuplicateIdTest, CreateResourceAndCreateBlobRejectDuplicat
     frontend.unrefResource(78);
     frontend.unrefResource(77);
     ASSERT_EQ(frontend.destroyContext(kCtxId), 0);
+}
+
+TEST(VirtioGpuFrontendMappingCleanupTest,
+     DestroyContextRemovesUnclaimedMappingsWithoutDisturbingActiveResources) {
+    constexpr uint32_t kCtx1 = 111;
+    constexpr uint32_t kCtx2 = 112;
+    alignas(4096) uint8_t claimedPage[4096] = {};
+    alignas(4096) uint8_t unclaimedPage[4096] = {};
+    alignas(4096) uint8_t collidingPage[4096] = {};
+    alignas(4096) uint8_t otherCtxPage[4096] = {};
+
+    bool claimedDestroyed = false;
+    bool unclaimedDestroyed = false;
+    bool collidingDestroyed = false;
+    bool otherCtxDestroyed = false;
+
+    auto* manager = ExternalObjectManager::get();
+    struct ContextCleanupGuard {
+        ExternalObjectManager* mgr;
+        uint32_t ctx1;
+        uint32_t ctx2;
+        ~ContextCleanupGuard() {
+            mgr->removeMappingsForContext(ctx1);
+            mgr->removeMappingsForContext(ctx2);
+        }
+    } cleanupGuard{manager, kCtx1, kCtx2};
+
+    auto renderer = std::make_shared<StubFrontendRenderer>();
+    VirtioGpuFrontend frontend;
+    ASSERT_EQ(frontend.init(renderer, nullptr, FeatureSet{}, [](void*, stream_renderer_fence*) {}),
+              0);
+    ASSERT_EQ(frontend.createContext(kCtx1, 4, "ctx1", 0), 0);
+    ASSERT_EQ(frontend.createContext(kCtx2, 4, "ctx2", 0), 0);
+    ASSERT_TRUE(manager->addMapping(
+        kCtx1, 1, claimedPage, STREAM_RENDERER_MAP_CACHE_CACHED, sizeof(claimedPage),
+        std::shared_ptr<void>(claimedPage, [&](void*) { claimedDestroyed = true; })));
+    auto unclaimedOwner =
+        std::shared_ptr<void>(unclaimedPage, [&](void*) { unclaimedDestroyed = true; });
+    ASSERT_TRUE(manager->addMapping(kCtx1, 2, unclaimedPage, STREAM_RENDERER_MAP_CACHE_CACHED,
+                                    sizeof(unclaimedPage), unclaimedOwner));
+    // Re-registering the same backing for the same key is idempotent.
+    ASSERT_TRUE(manager->addMapping(kCtx1, 2, unclaimedPage, STREAM_RENDERER_MAP_CACHE_CACHED,
+                                    sizeof(unclaimedPage), unclaimedOwner));
+    unclaimedOwner.reset();
+    // Colliding on an existing pending key with a distinct backing is rejected, preserving the
+    // original unclaimed entry.
+    EXPECT_FALSE(manager->addMapping(
+        kCtx1, 2, collidingPage, STREAM_RENDERER_MAP_CACHE_CACHED, sizeof(collidingPage),
+        std::shared_ptr<void>(collidingPage, [&](void*) { collidingDestroyed = true; })));
+    EXPECT_TRUE(collidingDestroyed);
+    EXPECT_FALSE(unclaimedDestroyed);
+
+    ASSERT_TRUE(manager->addMapping(
+        kCtx2, 2, otherCtxPage, STREAM_RENDERER_MAP_CACHE_CACHED, sizeof(otherCtxPage),
+        std::shared_ptr<void>(otherCtxPage, [&](void*) { otherCtxDestroyed = true; })));
+
+    // Claim blob 1 into an active resource on ctx1; leave blob 2 unclaimed.
+    struct stream_renderer_create_blob blobArgs = {
+        .blob_mem = STREAM_BLOB_MEM_HOST3D,
+        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+        .blob_id = 1,
+        .size = sizeof(claimedPage),
+    };
+    ASSERT_EQ(frontend.createBlob(kCtx1, 201, &blobArgs, nullptr), 0);
+
+    // destroyContext(ctx1) drops ctx1's unclaimed mapping, preserves ctx2's mapping,
+    // and keeps the already-claimed active resource 201 alive.
+    ASSERT_EQ(frontend.destroyContext(kCtx1), 0);
+    EXPECT_TRUE(unclaimedDestroyed);
+    EXPECT_FALSE(claimedDestroyed);
+    EXPECT_FALSE(otherCtxDestroyed);
+    EXPECT_FALSE(manager->removeMapping(kCtx1, 2).has_value());
+
+    void* addr = nullptr;
+    uint64_t size = 0;
+    ASSERT_EQ(frontend.resourceMap(201, &addr, &size), 0);
+    EXPECT_EQ(addr, claimedPage);
+    EXPECT_EQ(size, sizeof(claimedPage));
+
+    frontend.unrefResource(201);
+    EXPECT_TRUE(claimedDestroyed);
+
+    // ctx2's mapping survived ctx1 teardown and is dropped when ctx2 is destroyed.
+    ASSERT_EQ(frontend.destroyContext(kCtx2), 0);
+    EXPECT_TRUE(otherCtxDestroyed);
 }
 
 }  // namespace

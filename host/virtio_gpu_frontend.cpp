@@ -188,6 +188,7 @@ int VirtioGpuFrontend::destroyContext(VirtioGpuCtxId contextId) {
     auto& context = contextIt->second;
 
     context.Destroy(get_gfxstream_address_space_ops());
+    ExternalObjectManager::get()->removeMappingsForContext(contextId);
 
     mContexts.erase(contextIt);
     return 0;

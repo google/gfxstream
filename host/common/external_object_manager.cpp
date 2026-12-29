@@ -13,7 +13,11 @@
 // limitations under the License.
 #include "gfxstream/host/external_object_manager.h"
 
+#include <cinttypes>
 #include <utility>
+#include <vector>
+
+#include "gfxstream/common/logging.h"
 
 namespace gfxstream {
 namespace host {
@@ -26,16 +30,56 @@ static ExternalObjectManager* sMapping() {
 // static
 ExternalObjectManager* ExternalObjectManager::get() { return sMapping(); }
 
-void ExternalObjectManager::addMapping(uint32_t ctxId, uint64_t blobId, void* addr,
-                                       uint32_t caching) {
+bool ExternalObjectManager::addMapping(uint32_t ctxId, uint64_t blobId, void* addr,
+                                       uint32_t caching, uint64_t size,
+                                       std::shared_ptr<void> backing) {
     struct HostMemInfo info = {
         .addr = addr,
         .caching = caching,
+        .size = size,
+        .backing = std::move(backing),
     };
 
+    bool conflict = false;
     auto key = std::make_pair(ctxId, blobId);
-    std::lock_guard<std::mutex> lock(mMutex);
-    mHostMemInfos.insert(std::make_pair(key, info));
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (auto it = mHostMemInfos.find(key); it != mHostMemInfos.end()) {
+            if (!info.backing || it->second.backing != info.backing) {
+                conflict = true;
+            } else {
+                it->second.addr = info.addr;
+                it->second.caching = info.caching;
+                it->second.size = info.size;
+                return true;
+            }
+        } else {
+            mHostMemInfos.emplace(key, std::move(info));
+            return true;
+        }
+    }
+    if (conflict) {
+        GFXSTREAM_ERROR("Refusing to overwrite existing host mapping for ctx %u blob %" PRIu64
+                        " with a different backing.",
+                        ctxId, blobId);
+        return false;
+    }
+    return true;
+}
+
+void ExternalObjectManager::removeMappingsForContext(uint32_t ctxId) {
+    std::vector<HostMemInfo> removed;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        for (auto it = mHostMemInfos.begin(); it != mHostMemInfos.end();) {
+            if (it->first.first == ctxId) {
+                removed.push_back(std::move(it->second));
+                it = mHostMemInfos.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 }
 
 std::optional<HostMemInfo> ExternalObjectManager::removeMapping(uint32_t ctxId, uint64_t blobId) {
@@ -43,7 +87,7 @@ std::optional<HostMemInfo> ExternalObjectManager::removeMapping(uint32_t ctxId, 
     std::lock_guard<std::mutex> lock(mMutex);
     auto found = mHostMemInfos.find(key);
     if (found != mHostMemInfos.end()) {
-        std::optional<HostMemInfo> ret = found->second;
+        auto ret = std::move(found->second);
         mHostMemInfos.erase(found);
         return ret;
     }

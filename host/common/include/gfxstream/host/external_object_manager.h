@@ -16,6 +16,8 @@
 #include <inttypes.h>
 
 #include <atomic>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -137,8 +139,10 @@ struct ExternalHandleInfo {
 // A struct describing the information about host memory associated
 // with a host memory id. Used with virtio-gpu-next.
 struct HostMemInfo {
-    void* addr;
-    uint32_t caching;
+    void* addr = nullptr;
+    uint32_t caching = 0;
+    uint64_t size = 0;
+    std::shared_ptr<void> backing;
 };
 
 struct GenericDescriptorInfo {
@@ -171,7 +175,9 @@ class ExternalObjectManager {
 
     static ExternalObjectManager* get();
 
-    void addMapping(uint32_t ctx_id, uint64_t blobId, void* addr, uint32_t caching);
+    bool addMapping(uint32_t ctx_id, uint64_t blobId, void* addr, uint32_t caching,
+                    uint64_t size = 0, std::shared_ptr<void> backing = nullptr);
+    void removeMappingsForContext(uint32_t ctx_id);
     std::optional<HostMemInfo> removeMapping(uint32_t ctx_id, uint64_t blobId);
 
     void addBlobDescriptorInfo(uint32_t ctx_id, uint64_t blobId, BlobDescriptorValueType descriptor,
